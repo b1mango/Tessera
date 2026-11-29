@@ -311,6 +311,20 @@ struct TrashServiceTests {
         #expect(service.rejection(for: service.log.fileURL) == .protectedAuditLog)
         #expect(service.rejection(for: logs) == .protectedAuditLog)
         #expect(service.rejection(for: auditRoot) == .protectedAuditLog)
+
+        // When operations.jsonl itself is a symlink, the target's parent directory is protected too.
+        let realAuditDir = temp.url.appendingPathComponent("real-audit-dir", isDirectory: true)
+        let realAuditFile = try temp.file("real-audit-dir/real.jsonl", bytes: 0)
+        let symlinkLogs = auditRoot.appendingPathComponent("symlink-logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinkLogs, withIntermediateDirectories: true)
+        let symlinkService = TrashService(
+            log: OperationLog(directory: symlinkLogs),
+            home: temp.url.appendingPathComponent("home").path,
+            selfBundle: temp.url.appendingPathComponent("Tessera.app"))
+        try FileManager.default.createSymbolicLink(
+            atPath: symlinkService.log.fileURL.path, withDestinationPath: realAuditFile.path)
+        #expect(symlinkService.rejection(for: realAuditFile) == .protectedAuditLog)
+        #expect(symlinkService.rejection(for: realAuditDir) == .protectedAuditLog)
     }
 
     @Test func refusesCaseAliasesAndIntermediateSymlinksIntoProtectedTrees() throws {

@@ -290,12 +290,19 @@ struct TrashService {
 
         // Stage into a unique unguessable sibling name inside the pinned parent.
         let stagingName = ".tessera-rm-\(UUID().uuidString)"
+        let stagedFullPath = parentPath == "/" ? "/\(stagingName)" : "\(parentPath)/\(stagingName)"
         guard renameatx_np(parentFD, leafName, parentFD, stagingName, UInt32(RENAME_EXCL)) == 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
 
-        func rollbackStaged() {
-            _ = renameatx_np(parentFD, stagingName, parentFD, leafName, UInt32(RENAME_EXCL))
+        /// Attempts atomic rollback back to `leafName`. If the original name was
+        /// already reclaimed or rollback fails, surfaces the exact `stagedFullPath`
+        /// so neither user nor audit log loses track of the staged item.
+        func rollbackOrReport(_ cause: Error) -> Error {
+            if renameatx_np(parentFD, stagingName, parentFD, leafName, UInt32(RENAME_EXCL)) == 0 {
+                return cause
+            }
+            return TrashRejection.stagingCleanupFailed(stagedFullPath, describeError(cause))
         }
 
         if !isDir {
@@ -305,24 +312,24 @@ struct TrashService {
                 stagedStat.st_ino == expected.inode,
                 (stagedStat.st_mode & S_IFMT) != S_IFDIR
             else {
-                rollbackStaged()
-                throw TrashRejection.identityChanged
+                throw rollbackOrReport(TrashRejection.identityChanged)
             }
             if unlinkat(parentFD, stagingName, 0) != 0 {
-                let err = errno
-                rollbackStaged()
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+                let err = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                throw rollbackOrReport(err)
             }
             return
         }
 
         // Open the staged directory first, then verify `fstat(stagedFD)` on the
         // opened descriptor itself so no name swap can redirect traversal.
-        let stagedFD = openat(parentFD, stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        var stagedFD = openat(parentFD, stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard stagedFD >= 0 else {
-            let err = errno
-            rollbackStaged()
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+            let err = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            throw rollbackOrReport(err)
+        }
+        defer {
+            if stagedFD >= 0 { close(stagedFD) }
         }
 
         var stagedStat = stat()
@@ -331,29 +338,28 @@ struct TrashService {
             stagedStat.st_ino == expected.inode
         else {
             close(stagedFD)
-            rollbackStaged()
-            throw TrashRejection.identityChanged
+            stagedFD = -1
+            throw rollbackOrReport(TrashRejection.identityChanged)
         }
 
         // Preflight read-only walk: reject BEFORE unlinking anything if any
-        // nested subdirectory crosses onto another mounted volume.
+        // nested subdirectory crosses onto another mounted volume or cannot be read.
         do {
             try verifySameFilesystem(dirFD: stagedFD, expectedDevice: expected.device)
         } catch {
             close(stagedFD)
-            rollbackStaged()
-            throw error
+            stagedFD = -1
+            throw rollbackOrReport(error)
         }
 
-        let stagedFullPath = parentPath == "/" ? "/\(stagingName)" : "\(parentPath)/\(stagingName)"
         do {
             try removeDirectoryContents(dirFD: stagedFD, expectedDevice: expected.device)
             close(stagedFD)
+            stagedFD = -1
             if unlinkat(parentFD, stagingName, AT_REMOVEDIR) != 0 {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
         } catch {
-            close(stagedFD)
             // Surface the exact staged path if partial removal left remnants under the staging name.
             throw TrashRejection.stagingCleanupFailed(stagedFullPath, describeError(error))
         }
@@ -371,7 +377,13 @@ struct TrashService {
         defer { closedir(dir) }
         rewinddir(dir)
 
-        while let entryPtr = readdir(dir) {
+        while true {
+            errno = 0
+            guard let entryPtr = readdir(dir) else {
+                let err = errno
+                if err != 0 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(err)) }
+                break
+            }
             let entryName = withUnsafePointer(to: entryPtr.pointee.d_name) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
             }
@@ -417,7 +429,13 @@ struct TrashService {
         defer { closedir(dir) }
         rewinddir(dir)
 
-        while let entryPtr = readdir(dir) {
+        while true {
+            errno = 0
+            guard let entryPtr = readdir(dir) else {
+                let err = errno
+                if err != 0 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(err)) }
+                break
+            }
             let entryName = withUnsafePointer(to: entryPtr.pointee.d_name) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
             }
@@ -437,23 +455,15 @@ struct TrashService {
                 guard childFD >= 0 else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
+                defer { close(childFD) }
                 var openStat = stat()
                 guard fstat(childFD, &openStat) == 0 else {
-                    let err = errno
-                    close(childFD)
-                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
                 guard openStat.st_dev == expectedDevice else {
-                    close(childFD)
                     throw TrashRejection.crossesMountPoint
                 }
-                do {
-                    try removeDirectoryContents(dirFD: childFD, expectedDevice: expectedDevice)
-                    close(childFD)
-                } catch {
-                    close(childFD)
-                    throw error
-                }
+                try removeDirectoryContents(dirFD: childFD, expectedDevice: expectedDevice)
                 if unlinkat(dirFD, entryName, AT_REMOVEDIR) != 0 {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
@@ -588,6 +598,10 @@ struct TrashService {
                     parentResolved == "/"
                         ? "/\(auditLogURL.lastPathComponent)"
                         : "\(parentResolved)/\(auditLogURL.lastPathComponent)")
+                // Also resolve `operations.jsonl` itself if it is a symlink so its target
+                // file and every ancestor directory of the target are protected too.
+                let fullyResolved = auditLogURL.resolvingSymlinksInPath().standardizedFileURL.path
+                auditPaths.insert(fullyResolved)
             }
         }
         if resolveLinks {
