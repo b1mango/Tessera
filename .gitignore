@@ -7,3 +7,9 @@
 target/
 node_modules/
 dist/
+core/include/
+mac/.build/
+mac/.swiftpm/
+build/
+*.xcodeproj/
+*.xcworkspace/

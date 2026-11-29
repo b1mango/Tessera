@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  macos:
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - run: cargo fmt --all -- --check
+        working-directory: core
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+        working-directory: core
+      - run: cargo build --workspace
+        working-directory: core
+      - run: cargo test --workspace
+        working-directory: core
+      - run: cargo run -p tessera-bench -- --smoke
+        working-directory: core
+      - run: swift build
+        working-directory: mac
+        env:
+          TESSERA_CORE_LIB_DIR: ${{ github.workspace }}/core/target/debug
+      - run: swift test
+        working-directory: mac
+        env:
+          TESSERA_CORE_LIB_DIR: ${{ github.workspace }}/core/target/debug
+
+  windows-core:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo check --workspace --all-targets
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
