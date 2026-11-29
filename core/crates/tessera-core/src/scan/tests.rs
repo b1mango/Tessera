@@ -88,7 +88,7 @@ fn hardlinks_count_the_allocation_and_logical_size_once() {
         .tree
         .nodes()
         .iter()
-        .filter(|node| node.kind == NodeKind::File)
+        .filter(|node| node.kind() == NodeKind::File)
         .map(|node| node.alloc_size)
         .sum();
     assert_eq!(file_alloc, fs::metadata(original).unwrap().blocks() * 512);
@@ -184,7 +184,7 @@ fn directory_symlink_does_not_recurse() {
     assert_eq!(result.stats.symlinks, 1);
     let (dir, _) = result.tree.children(0).next().unwrap();
     let (link, node) = result.tree.children(dir).next().unwrap();
-    assert_eq!(node.kind, NodeKind::Symlink);
+    assert_eq!(node.kind(), NodeKind::Symlink);
     assert_eq!(result.tree.children(link).count(), 0);
 }
 

@@ -1,11 +1,23 @@
-use std::ptr;
+use std::{
+    ffi::{CStr, c_char},
+    path::Path,
+    ptr,
+    sync::{Arc, Mutex},
+};
 
-use crate::{Layout, Tree};
+use crate::{
+    Layout, LayoutOptions, Tree, cache,
+    scan::{self, ScanOptions, ScanSession},
+    watch::{ChangeSet, Watcher},
+};
 
 pub const TS_ABI_VERSION: u32 = 1;
 pub const TS_RECT_FLAG_DIR: u8 = 1 << 0;
 pub const TS_RECT_FLAG_CLEANABLE: u8 = 1 << 1;
 pub const TS_RECT_FLAG_SELECTED: u8 = 1 << 2;
+pub const TS_RECT_FLAG_AGGREGATE: u8 = 1 << 3;
+pub const TS_RECT_FLAG_NO_PERMISSION: u8 = 1 << 4;
+pub const TS_RECT_FLAG_DATALESS: u8 = 1 << 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,8 +35,11 @@ pub struct TsRect {
 const _: () = assert!(std::mem::size_of::<TsRect>() == 24);
 const _: () = assert!(std::mem::align_of::<TsRect>() == 4);
 
-pub struct TsTree(Tree);
-pub struct TsLayout(Layout);
+#[derive(PartialEq, Eq)]
+struct ViewKey(u32, u32, u32, u16, u32);
+
+pub struct TsTree(Arc<Tree>, Mutex<Option<(ViewKey, Arc<Layout>)>>);
+pub struct TsLayout(Arc<Layout>);
 
 // This module is private to Rust consumers. The C API requires live handles
 // from this library and uses the ts_ prefix for its exported symbols.
@@ -36,18 +51,18 @@ pub extern "C" fn ts_abi_version() -> u32 {
 /// Creates a tree. Release it with ts_tree_free.
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_tree_demo_create() -> *mut TsTree {
-    Box::into_raw(Box::new(TsTree(Tree::demo())))
+    tree_handle(Arc::new(Tree::demo()))
 }
 
 /// Returns the number of nodes, or 0 for NULL. A non-NULL tree must be live.
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_tree_node_count(tree: *const TsTree) -> u32 {
-    // SAFETY: A non-null tree is a live handle from ts_tree_demo_create and
+    // SAFETY: A non-null tree is a live tree handle and
     // must stay live and immutable for the duration of this call.
     unsafe { tree.as_ref() }.map_or(0, |tree| tree.0.node_count())
 }
 
-/// Releases a live tree created by ts_tree_demo_create, once. NULL is allowed.
+/// Releases a live tree handle, once. NULL is allowed.
 /// The caller must ensure there are no active readers of the tree.
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_tree_free(tree: *mut TsTree) {
@@ -67,13 +82,13 @@ pub extern "C" fn ts_layout_compute(
     width: f32,
     height: f32,
 ) -> *mut TsLayout {
-    // SAFETY: A non-null tree is a live handle from ts_tree_demo_create and
+    // SAFETY: A non-null tree is a live tree handle and
     // must stay live and immutable for the duration of this call.
     let Some(tree) = (unsafe { tree.as_ref() }) else {
         return ptr::null_mut();
     };
     match Layout::compute(&tree.0, root, width, height) {
-        Ok(layout) => Box::into_raw(Box::new(TsLayout(layout))),
+        Ok(layout) => Box::into_raw(Box::new(TsLayout(Arc::new(layout)))),
         Err(_) => ptr::null_mut(),
     }
 }
@@ -105,9 +120,574 @@ pub extern "C" fn ts_layout_free(layout: *mut TsLayout) {
     }
 }
 
+pub const TS_SCAN_RUNNING: u8 = 0;
+pub const TS_SCAN_COMPLETE: u8 = 1;
+pub const TS_SCAN_CANCELLED: u8 = 2;
+pub const TS_SCAN_FAILED: u8 = 3;
+
+pub const TS_WATCH_ERROR: i32 = -1;
+pub const TS_WATCH_IDLE: i32 = 0;
+pub const TS_WATCH_UPDATED: i32 = 1;
+
+pub struct TsScan(ScanSession);
+pub struct TsWatch {
+    stream: Watcher,
+    snapshot: Arc<Tree>,
+    retry: Option<ChangeSet>,
+    options: ScanOptions,
+}
+
+/// Borrowed UTF-8 with an explicit byte length and no NUL termination guarantee.
+#[repr(C)]
+pub struct TsStr {
+    pub data: *const u8,
+    pub len: usize,
+}
+
+impl TsStr {
+    const EMPTY: Self = Self {
+        data: ptr::null(),
+        len: 0,
+    };
+    fn borrowed(text: &str) -> Self {
+        Self {
+            data: text.as_ptr(),
+            len: text.len(),
+        }
+    }
+}
+
+#[repr(C)]
+pub struct TsNodeInfo {
+    pub alloc_size: u64,
+    pub logical_size: u64,
+    pub parent: u32,
+    pub first_child: u32,
+    pub next_sibling: u32,
+    pub file_count: u32,
+    pub mtime: u32,
+    pub flags: u16,
+    pub kind: u8,
+    pub category: u8,
+}
+
+#[repr(C)]
+pub struct TsScanProgress {
+    pub generation: u64,
+    pub files: u64,
+    pub dirs: u64,
+    pub alloc_bytes: u64,
+    pub state: u8,
+    pub reserved: [u8; 7],
+}
+
+#[repr(C)]
+pub struct TsSuggestion {
+    pub id: TsStr,
+    pub name_zh: TsStr,
+    pub name_en: TsStr,
+    pub reason_zh: TsStr,
+    pub reason_en: TsStr,
+    pub regenerate_how_zh: TsStr,
+    pub regenerate_how_en: TsStr,
+    pub node_ids: *const u32,
+    pub node_count: usize,
+    pub alloc_size: u64,
+    pub category: u8,
+    pub cleanable: bool,
+    pub regenerable: bool,
+    pub reserved: [u8; 5],
+}
+
+#[repr(C)]
+pub struct TsAggregate {
+    pub count: u32,
+    pub parent: u32,
+    pub alloc_size: u64,
+}
+
+fn tree_handle(tree: Arc<Tree>) -> *mut TsTree {
+    Box::into_raw(Box::new(TsTree(tree, Mutex::new(None))))
+}
+
+/// Start a background scan of a NUL-terminated UTF-8 path. Zero threads selects
+/// the platform default. Release a successful handle with ts_scan_free.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_scan_start(
+    path: *const c_char,
+    threads: u32,
+    use_private_size: bool,
+) -> *mut TsScan {
+    // SAFETY: A non-null path is readable through its terminator for this call.
+    let Some(path) = (unsafe { c_path(path) }) else {
+        return ptr::null_mut();
+    };
+    let options = ScanOptions {
+        threads: (threads != 0).then_some(threads as usize),
+        use_private_size,
+        ..ScanOptions::default()
+    };
+    scan::start_scan(path, options).map_or(ptr::null_mut(), |session| {
+        Box::into_raw(Box::new(TsScan(session)))
+    })
+}
+
+/// Read one consistent generation. Optional, non-null outputs must be writable
+/// and disjoint from each other and the session. out_tree receives an owned
+/// snapshot (free with ts_tree_free), or NULL when a snapshot is unavailable.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_scan_poll(
+    session: *const TsScan,
+    out: *mut TsScanProgress,
+    out_tree: *mut *mut TsTree,
+) -> bool {
+    // SAFETY: The non-null session remains live, and the C caller provides separate outputs.
+    let session = unsafe {
+        write_output(out_tree, ptr::null_mut());
+        session.as_ref()
+    };
+    let Some(session) = session else {
+        return false;
+    };
+    let progress = session.0.poll();
+    // SAFETY: The disjoint output storage remains writable for the duration of this call.
+    unsafe {
+        write_output(
+            out,
+            TsScanProgress {
+                generation: progress.generation,
+                files: progress.files,
+                dirs: progress.dirs,
+                alloc_bytes: progress.alloc_bytes,
+                state: match progress.state {
+                    scan::ScanState::Running => TS_SCAN_RUNNING,
+                    scan::ScanState::Complete => TS_SCAN_COMPLETE,
+                    scan::ScanState::Cancelled => TS_SCAN_CANCELLED,
+                    scan::ScanState::Failed => TS_SCAN_FAILED,
+                },
+                reserved: [0; 7],
+            },
+        );
+        if !out_tree.is_null() {
+            out_tree.write(progress.snapshot.map_or(ptr::null_mut(), tree_handle));
+        }
+    }
+    true
+}
+
+/// Return the byte length of the failure message (zero if unavailable).
+/// If out is non-null and capacity is sufficient, copy that many bytes into
+/// the caller's buffer. The UTF-8 output is not NUL-terminated.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_scan_error_copy(
+    session: *const TsScan,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    // SAFETY: A non-null session stays alive until this call returns.
+    let Some(session) = (unsafe { session.as_ref() }) else {
+        return 0;
+    };
+    let Some(message) = session.0.poll().error else {
+        return 0;
+    };
+    if !out.is_null() && capacity >= message.len() {
+        // SAFETY: out is writable for capacity bytes and separate from the session's error buffer.
+        unsafe {
+            ptr::copy_nonoverlapping(message.as_ptr(), out, message.len());
+        }
+    }
+    message.len()
+}
+
+/// Request cancellation of a live session. NULL is allowed.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_scan_cancel(session: *const TsScan) {
+    // SAFETY: A non-null session remains live during this call.
+    if let Some(session) = unsafe { session.as_ref() } {
+        session.0.cancel();
+    }
+}
+
+/// Cancel and join a session. Free the handle once, after its last reader.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_scan_free(session: *mut TsScan) {
+    if !session.is_null() {
+        // SAFETY: The caller transfers the original Box pointer once, after its last reader.
+        unsafe { drop(Box::from_raw(session)) };
+    }
+}
+
+/// Load a snapshot from a NUL-terminated UTF-8 path. Free with ts_tree_free.
+/// Returns NULL for a missing, incompatible, or unreadable cache.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_cache_load(path: *const c_char) -> *mut TsTree {
+    // SAFETY: A non-null path is readable through its terminator for this call.
+    let Some(path) = (unsafe { c_path(path) }) else {
+        return ptr::null_mut();
+    };
+    cache::load(path).map_or(ptr::null_mut(), |tree| tree_handle(Arc::new(tree)))
+}
+
+/// Save a complete snapshot at a NUL-terminated UTF-8 path.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_cache_save(tree: *const TsTree, path: *const c_char) -> bool {
+    // SAFETY: A non-null tree stays live and a non-null path is readable through its terminator.
+    match unsafe { (tree.as_ref(), c_path(path)) } {
+        (Some(tree), Some(path)) => cache::save(&tree.0, path).is_ok(),
+        _ => false,
+    }
+}
+
+/// Copy one node into caller storage. Absent node links are UINT32_MAX.
+/// Kind values 0 through 3 represent directory, file, symlink, and other.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_tree_node(tree: *const TsTree, id: u32, out: *mut TsNodeInfo) -> bool {
+    // SAFETY: A non-null tree stays live and immutable throughout the call.
+    let Some(node) = (unsafe { tree.as_ref() }).and_then(|tree| tree.0.node(id)) else {
+        return false;
+    };
+    if out.is_null() {
+        return false;
+    }
+    // SAFETY: out is caller-owned writable storage separate from the tree.
+    unsafe {
+        out.write(TsNodeInfo {
+            alloc_size: node.alloc_size,
+            logical_size: node.logical_size,
+            parent: node.parent,
+            first_child: node.first_child,
+            next_sibling: node.next_sibling,
+            file_count: node.file_count,
+            mtime: node.mtime,
+            flags: node.flags,
+            kind: node.kind,
+            category: node.category,
+        });
+    }
+    true
+}
+
+/// Borrow the canonical UTF-8 root path until ts_tree_free. Returns {NULL, 0}
+/// for a missing tree or a root that cannot be represented in UTF-8.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_tree_root_path(tree: *const TsTree) -> TsStr {
+    // SAFETY: The caller keeps the tree live until the last use of the returned string.
+    (unsafe { tree.as_ref() })
+        .and_then(|tree| tree.0.root_path().to_str())
+        .map_or(TsStr::EMPTY, TsStr::borrowed)
+}
+
+/// Borrow a node name until ts_tree_free. A missing node returns {NULL, 0}.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_tree_node_name(tree: *const TsTree, id: u32) -> TsStr {
+    // SAFETY: The caller keeps the tree live until the last use of the returned string.
+    (unsafe { tree.as_ref() })
+        .and_then(|tree| tree.0.name(id))
+        .map_or(TsStr::EMPTY, TsStr::borrowed)
+}
+
+/// Count suggestion groups in an immutable tree, or return 0 for NULL.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_tree_suggestion_count(tree: *const TsTree) -> usize {
+    // SAFETY: A non-null tree stays live until this call returns.
+    (unsafe { tree.as_ref() }).map_or(0, |tree| tree.0.suggestions().len())
+}
+
+/// Copy a suggestion group. Strings and IDs are borrowed until ts_tree_free.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_tree_suggestion(
+    tree: *const TsTree,
+    index: usize,
+    out: *mut TsSuggestion,
+) -> bool {
+    // SAFETY: The caller keeps the tree live until the last use of the returned sizes and buffers.
+    let Some(suggestion) =
+        (unsafe { tree.as_ref() }).and_then(|tree| tree.0.suggestions().get(index))
+    else {
+        return false;
+    };
+    if out.is_null() {
+        return false;
+    }
+    let rule = suggestion.rule;
+    // SAFETY: out is caller-owned writable storage separate from the tree.
+    unsafe {
+        out.write(TsSuggestion {
+            id: TsStr::borrowed(&rule.id),
+            name_zh: TsStr::borrowed(&rule.name_zh),
+            name_en: TsStr::borrowed(&rule.name_en),
+            reason_zh: TsStr::borrowed(&rule.reason_zh),
+            reason_en: TsStr::borrowed(&rule.reason_en),
+            regenerate_how_zh: TsStr::borrowed(&rule.regenerate_how_zh),
+            regenerate_how_en: TsStr::borrowed(&rule.regenerate_how_en),
+            node_ids: suggestion.node_ids.as_ptr(),
+            node_count: suggestion.node_ids.len(),
+            alloc_size: suggestion.alloc_size,
+            category: rule.category as u8,
+            cleanable: rule.cleanable,
+            regenerable: rule.regenerable,
+            reserved: [0; 5],
+        });
+    }
+    true
+}
+
+/// Compute an independent layout with a depth limit (0 = unlimited) and
+/// small-block threshold in points (0 = disabled, normally 4).
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_layout_compute_view(
+    tree: *const TsTree,
+    root: u32,
+    width: f32,
+    height: f32,
+    max_depth: u16,
+    min_size_pt: f32,
+) -> *mut TsLayout {
+    // SAFETY: A non-null tree stays live and immutable throughout the call.
+    let Some(tree) = (unsafe { tree.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    let key = ViewKey(
+        root,
+        width.to_bits(),
+        height.to_bits(),
+        max_depth,
+        min_size_pt.to_bits(),
+    );
+    let mut cached = tree
+        .1
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((cached_key, layout)) = cached.as_ref()
+        && *cached_key == key
+    {
+        return Box::into_raw(Box::new(TsLayout(Arc::clone(layout))));
+    }
+    let options = LayoutOptions {
+        max_depth,
+        min_size_pt,
+    };
+    let Ok(layout) = Layout::compute_with_options(&tree.0, root, width, height, options) else {
+        return ptr::null_mut();
+    };
+    let layout = Arc::new(layout);
+    *cached = Some((key, Arc::clone(&layout)));
+    Box::into_raw(Box::new(TsLayout(layout)))
+}
+
+/// Copy aggregate metadata for a rectangle index. Returns false if absent.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_layout_aggregate(
+    layout: *const TsLayout,
+    index: usize,
+    out: *mut TsAggregate,
+) -> bool {
+    // SAFETY: A non-null layout stays live and immutable throughout the call.
+    let Some(aggregate) = (unsafe { layout.as_ref() }).and_then(|layout| layout.0.aggregate(index))
+    else {
+        return false;
+    };
+    if out.is_null() {
+        return false;
+    }
+    // SAFETY: out is caller-owned writable storage separate from the layout.
+    unsafe {
+        out.write(TsAggregate {
+            count: aggregate.count,
+            parent: aggregate.parent,
+            alloc_size: aggregate.alloc_size,
+        });
+    }
+    true
+}
+
+/// Start macOS replay from a complete tree. The watcher retains that snapshot.
+/// Call start, refresh and free on one thread. Match the original scan's
+/// private-size policy.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_watch_start(tree: *const TsTree, use_private_size: bool) -> *mut TsWatch {
+    // SAFETY: A non-null tree stays live and immutable throughout the call.
+    let Some(tree) = (unsafe { tree.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    if tree.0.incomplete || tree.0.nodes().is_empty() {
+        return ptr::null_mut();
+    }
+    Watcher::start(tree.0.root_path(), tree.0.metadata().event_id).map_or(
+        ptr::null_mut(),
+        |stream| {
+            Box::into_raw(Box::new(TsWatch {
+                stream,
+                snapshot: Arc::clone(&tree.0),
+                retry: None,
+                options: ScanOptions {
+                    use_private_size,
+                    ..ScanOptions::default()
+                },
+            }))
+        },
+    )
+}
+
+/// Poll and refresh synchronously on the watcher's owning thread. On
+/// TS_WATCH_UPDATED, free the returned tree with ts_tree_free. Other results
+/// write NULL. A failed refresh retains the event batch for the next retry.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_watch_refresh(
+    watcher: *mut TsWatch,
+    flush: bool,
+    out_tree: *mut *mut TsTree,
+) -> i32 {
+    if out_tree.is_null() {
+        return TS_WATCH_ERROR;
+    }
+    // SAFETY: out_tree is writable and separate from the exclusively borrowed watch handle.
+    let watcher = unsafe {
+        out_tree.write(ptr::null_mut());
+        watcher.as_mut()
+    };
+    let Some(watcher) = watcher else {
+        return TS_WATCH_ERROR;
+    };
+    let changes = watcher
+        .retry
+        .take()
+        .unwrap_or_else(|| watcher.stream.poll(flush));
+    if changes.is_empty()
+        && (!changes.history_done
+            || changes.event_id == 0
+            || changes.event_id == watcher.snapshot.metadata().event_id)
+    {
+        return TS_WATCH_IDLE;
+    }
+    match watcher.snapshot.refresh(&changes, watcher.options) {
+        Ok(result) => {
+            watcher.snapshot = Arc::new(result.tree);
+            // SAFETY: out_tree is still writable and does not alias the watcher.
+            unsafe {
+                out_tree.write(tree_handle(Arc::clone(&watcher.snapshot)));
+            }
+            TS_WATCH_UPDATED
+        }
+        Err(_) => {
+            watcher.retry = Some(changes);
+            TS_WATCH_ERROR
+        }
+    }
+}
+
+/// Stop and free a watcher once on its owning thread. NULL is allowed.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_watch_free(watcher: *mut TsWatch) {
+    if !watcher.is_null() {
+        // SAFETY: The owning thread transfers its original Box pointer with no active calls.
+        unsafe {
+            drop(Box::from_raw(watcher));
+        }
+    }
+}
+
+unsafe fn c_path<'a>(path: *const c_char) -> Option<&'a Path> {
+    if path.is_null() {
+        return None;
+    }
+    // SAFETY: The caller guarantees NUL termination and validity through the borrow.
+    let text = unsafe { CStr::from_ptr(path) }.to_str().ok()?;
+    (!text.is_empty()).then(|| Path::new(text))
+}
+
+unsafe fn write_output<T>(out: *mut T, value: T) {
+    if !out.is_null() {
+        // SAFETY: The caller guarantees that out is writable, aligned and does not alias live borrows.
+        unsafe {
+            out.write(value);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_layout_buffers_are_reused_and_outlive_the_tree() {
+        let tree = tree_handle(Arc::new(Tree::synthetic(10_000)));
+        let first = ts_layout_compute_view(tree, 1, 20.0, 20.0, 0, 4.0);
+        let second = ts_layout_compute_view(tree, 1, 20.0, 20.0, 0, 4.0);
+        assert!(!first.is_null() && !second.is_null());
+        let mut len = 0;
+        let rects = ts_layout_rects(first, &mut len);
+        assert_eq!(len, 2);
+        assert_eq!(rects, ts_layout_rects(second, ptr::null_mut()));
+        ts_layout_free(first);
+        ts_tree_free(tree);
+        let mut aggregate = TsAggregate {
+            count: 0,
+            parent: 0,
+            alloc_size: 0,
+        };
+        assert!(ts_layout_aggregate(second, 1, &mut aggregate));
+        assert_eq!(aggregate.parent, 1);
+        assert!(aggregate.count > 1 && aggregate.alloc_size > 0);
+        assert!(!ts_layout_aggregate(second, 0, &mut aggregate));
+        ts_layout_free(second);
+    }
+
+    #[test]
+    fn scan_ffi_transfers_owned_tree_and_roundtrips_cache() {
+        use std::{
+            ffi::CString,
+            fs,
+            mem::MaybeUninit,
+            thread,
+            time::{Duration, Instant},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("example.rs"), [3; 4096]).unwrap();
+        let root_path = CString::new(root.to_str().unwrap()).unwrap();
+        let session = ts_scan_start(root_path.as_ptr(), 1, false);
+        assert!(!session.is_null());
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let tree = loop {
+            let mut tree = ptr::null_mut();
+            let mut progress = MaybeUninit::<TsScanProgress>::uninit();
+            assert!(ts_scan_poll(session, progress.as_mut_ptr(), &mut tree));
+            // SAFETY: A successful poll initialized all fields of progress.
+            let progress = unsafe { progress.assume_init() };
+            if progress.state == TS_SCAN_COMPLETE {
+                break tree;
+            }
+            ts_tree_free(tree);
+            assert_eq!(progress.state, TS_SCAN_RUNNING);
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        };
+        ts_scan_free(session);
+        assert_eq!(ts_tree_node_count(tree), 2);
+        assert_eq!(ts_tree_suggestion_count(tree), 1);
+        let mut suggestion = MaybeUninit::<TsSuggestion>::uninit();
+        assert!(ts_tree_suggestion(tree, 0, suggestion.as_mut_ptr()));
+        // SAFETY: The call initialized the result. The tree still owns the returned buffers.
+        let suggestion = unsafe { suggestion.assume_init() };
+        assert!(suggestion.cleanable);
+        assert_eq!(suggestion.node_count, 1);
+        let name = ts_tree_node_name(tree, 1);
+        // SAFETY: The referenced name remains valid until the tree is freed.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(name.data, name.len) },
+            b"example.rs"
+        );
+        let cache = temp.path().join("cache.tsnap");
+        let cache = CString::new(cache.to_str().unwrap()).unwrap();
+        assert!(ts_cache_save(tree, cache.as_ptr()));
+        ts_tree_free(tree);
+        let tree = ts_cache_load(cache.as_ptr());
+        assert_eq!(ts_tree_node_count(tree), 2);
+        ts_tree_free(tree);
+    }
 
     #[test]
     fn rect_matches_the_c_abi() {

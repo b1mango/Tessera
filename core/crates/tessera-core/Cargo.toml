@@ -10,7 +10,11 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 thiserror = "2"
 rayon = "1"
-
+bytemuck = { version = "1", features = ["derive"] }
+crc32fast = "1"
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+tempfile = "3"
 
 [build-dependencies]
 cbindgen = { version = "0.29.4", default-features = false }

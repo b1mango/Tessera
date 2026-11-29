@@ -9,6 +9,9 @@ impl Scanner {
 
     pub(super) fn read_dir(&self, job: &DirJob, batch: &mut Batch, cx: &Context) -> io::Result<()> {
         for dir_entry in fs::read_dir(&job.path)? {
+            if cx.is_cancelled() {
+                break;
+            }
             let dir_entry = dir_entry?;
             let meta = match dir_entry.metadata() {
                 Ok(meta) => meta,
@@ -32,7 +35,7 @@ impl Scanner {
                 batch.stats.skipped_mounts += 1;
                 continue;
             }
-            batch.add(&job.path, &dir_entry.file_name(), entry, cx)?;
+            batch.add(job, &dir_entry.file_name(), entry, cx)?;
         }
         Ok(())
     }

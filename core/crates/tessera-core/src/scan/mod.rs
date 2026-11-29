@@ -22,14 +22,18 @@ use std::{
     io,
     mem::size_of,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Instant, UNIX_EPOCH},
 };
 
 use rayon::{ScopeFifo, ThreadPoolBuilder};
 use thiserror::Error;
 
-const NONE: u32 = u32::MAX;
+mod session;
+pub use session::{ScanProgress, ScanSession, ScanState, start_scan};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ScanOptions {
@@ -88,10 +92,12 @@ pub enum ScanError {
     Workers(#[from] rayon::ThreadPoolBuildError),
     #[error("scan exceeds the node or name pool index limit")]
     TreeTooLarge,
+    #[error("scan cancelled")]
+    Cancelled,
 }
 
 impl ScanError {
-    fn at(path: &Path, source: io::Error) -> Self {
+    pub(crate) fn at(path: &Path, source: io::Error) -> Self {
         Self::Io {
             path: path.into(),
             source,
@@ -99,164 +105,15 @@ impl ScanError {
     }
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NodeKind {
-    Directory,
-    File,
-    Symlink,
-    Other,
-}
-
-pub const NO_PERMISSION: u16 = 1 << 0;
-pub const DATALESS: u16 = 1 << 1;
-pub const HARDLINK_DUPLICATE: u16 = 1 << 2;
-pub const CLONE: u16 = 1 << 3;
-
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct ScannedNode {
-    pub alloc_size: u64,
-    pub logical_size: u64,
-    parent: u32,
-    first_child: u32,
-    next_sibling: u32,
-    name_offset: u32,
-    pub file_count: u32,
-    pub mtime: u32,
-    name_len: u16,
-    pub flags: u16,
-    pub kind: NodeKind,
-}
-
-const _: () = assert!(size_of::<ScannedNode>() <= 48);
-
-impl ScannedNode {
-    pub fn parent(&self) -> Option<u32> {
-        (self.parent != NONE).then_some(self.parent)
-    }
-}
-
-#[derive(Default)]
-pub struct ScannedTree {
-    nodes: Vec<ScannedNode>,
-    names: String,
-}
-
-impl ScannedTree {
-    pub const ROOT: u32 = 0;
-
-    pub fn nodes(&self) -> &[ScannedNode] {
-        &self.nodes
-    }
-
-    pub fn node(&self, id: u32) -> Option<&ScannedNode> {
-        self.nodes.get(id as usize)
-    }
-
-    pub fn name(&self, id: u32) -> Option<&str> {
-        let node = self.node(id)?;
-        let start = node.name_offset as usize;
-        self.names.get(start..start + usize::from(node.name_len))
-    }
-
-    pub fn children(&self, id: u32) -> impl Iterator<Item = (u32, &ScannedNode)> {
-        let mut next = self.node(id).map_or(NONE, |node| node.first_child);
-        std::iter::from_fn(move || {
-            let id = next;
-            let child = self.node(id)?;
-            next = child.next_sibling;
-            Some((id, child))
-        })
-    }
-
-    fn add(&mut self, name: &str, entry: Entry) -> io::Result<()> {
-        let name_offset = u32::try_from(self.names.len()).map_err(io::Error::other)?;
-        let name_len = u16::try_from(name.len()).map_err(io::Error::other)?;
-        self.names.push_str(name);
-        self.nodes.push(ScannedNode {
-            alloc_size: entry.alloc,
-            logical_size: entry.logical,
-            parent: NONE,
-            first_child: NONE,
-            next_sibling: NONE,
-            name_offset,
-            file_count: u32::from(entry.kind == NodeKind::File),
-            mtime: entry.mtime,
-            name_len,
-            flags: entry.flags,
-            kind: entry.kind,
-        });
-        Ok(())
-    }
-
-    fn append_children(&mut self, parent: u32, batch: &ScannedTree) -> Result<u32, ScanError> {
-        let first = self.nodes.len();
-        let end = first
-            .checked_add(batch.nodes.len())
-            .ok_or(ScanError::TreeTooLarge)?;
-        if end > NONE as usize {
-            return Err(ScanError::TreeTooLarge);
-        }
-        let name_base = self.names.len();
-        if name_base.saturating_add(batch.names.len()) > u32::MAX as usize {
-            return Err(ScanError::TreeTooLarge);
-        }
-        self.names.push_str(&batch.names);
-        self.nodes.extend(
-            batch
-                .nodes
-                .iter()
-                .enumerate()
-                .map(|(i, &node)| ScannedNode {
-                    parent,
-                    name_offset: node.name_offset + name_base as u32,
-                    next_sibling: if first + i + 1 == end {
-                        NONE
-                    } else {
-                        (first + i + 1) as u32
-                    },
-                    ..node
-                }),
-        );
-        if first < end {
-            self.nodes[parent as usize].first_child = first as u32;
-        }
-        Ok(first as u32)
-    }
-
-    fn finish(&mut self) {
-        // Parents always precede children, even when workers interleave batches.
-        let mut children = Vec::new();
-        for id in (0..self.nodes.len()).rev() {
-            let node = self.nodes[id];
-            if node.parent != NONE {
-                let parent = &mut self.nodes[node.parent as usize];
-                parent.alloc_size = parent.alloc_size.saturating_add(node.alloc_size);
-                parent.logical_size = parent.logical_size.saturating_add(node.logical_size);
-                parent.file_count = parent.file_count.saturating_add(node.file_count);
-            }
-            if node.first_child == NONE
-                || self.nodes[node.first_child as usize].next_sibling == NONE
-            {
-                continue;
-            }
-            children.clear();
-            children.extend(
-                self.children(id as u32)
-                    .map(|(id, node)| (id, node.alloc_size)),
-            );
-            children.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            self.nodes[id].first_child = children[0].0;
-            for pair in children.windows(2) {
-                self.nodes[pair[0].0 as usize].next_sibling = pair[1].0;
-            }
-            if let Some(&(last, _)) = children.last() {
-                self.nodes[last as usize].next_sibling = NONE;
-            }
-        }
-    }
-}
+pub use crate::tree::{
+    CLONE, DATALESS, HARDLINK_DUPLICATE, NO_PERMISSION, Node as ScannedNode, NodeKind,
+    Tree as ScannedTree,
+};
+use crate::{
+    classify::{Classification, classify, classify_root},
+    tree::{HAS_HARDLINKS, Node},
+    watch,
+};
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -272,6 +129,15 @@ struct Entry {
 }
 
 impl Entry {
+    fn node(self, classification: Classification) -> Node {
+        let mut node = Node::leaf(self.kind, classification);
+        node.alloc_size = self.alloc;
+        node.logical_size = self.logical;
+        node.flags |= self.flags;
+        node.mtime = self.mtime;
+        node
+    }
+
     fn from_metadata(meta: &Metadata) -> Self {
         let file_type = meta.file_type();
         let kind = if file_type.is_symlink() {
@@ -353,6 +219,7 @@ struct DirJob {
     id: u32,
     path: PathBuf,
     dev: u64,
+    classification: Classification,
 }
 
 #[derive(Default)]
@@ -366,18 +233,30 @@ impl Batch {
     fn reset(&mut self) {
         self.tree.nodes.clear();
         self.tree.names.clear();
+        self.tree.names_lossy = false;
         self.dirs.clear();
         self.stats = ScanStats::default();
     }
 
     fn add(
         &mut self,
-        parent: &Path,
+        job: &DirJob,
         name: &OsStr,
         mut entry: Entry,
         cx: &Context,
     ) -> io::Result<()> {
+        let display_name = name.to_string_lossy();
+        self.tree.names_lossy |= name.to_str().is_none();
+        let classification = classify(
+            &job.path,
+            &display_name,
+            entry.kind == NodeKind::Directory,
+            job.classification,
+        );
         if entry.kind == NodeKind::File {
+            if entry.nlink > 1 {
+                entry.flags |= HAS_HARDLINKS;
+            }
             if entry.flags & DATALESS != 0 {
                 self.stats.dataless_files += 1;
             }
@@ -411,7 +290,8 @@ impl Batch {
                     let id = u32::try_from(self.tree.nodes.len()).map_err(io::Error::other)?;
                     self.dirs.push(DirJob {
                         id,
-                        path: parent.join(name),
+                        path: job.path.join(name),
+                        classification,
                         dev: entry.dev,
                     });
                 }
@@ -420,15 +300,24 @@ impl Batch {
             NodeKind::Symlink => self.stats.symlinks += 1,
             NodeKind::Other => {}
         }
-        self.tree.add(&name.to_string_lossy(), entry)
+        self.stats.alloc_bytes = self.stats.alloc_bytes.saturating_add(entry.alloc);
+        self.tree.add(&display_name, entry.node(classification))
     }
 }
 
-struct Context {
+struct Context<'a> {
     options: ScanOptions,
     platform: platform::Scanner,
     hardlinks: Hardlinks,
     output: Mutex<Output>,
+    cancelled: Option<&'a AtomicBool>,
+}
+
+impl Context<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+            .is_some_and(|cancelled| cancelled.load(Ordering::Relaxed))
+    }
 }
 
 struct Output {
@@ -441,12 +330,15 @@ thread_local! {
     static BATCH: RefCell<Batch> = RefCell::new(Batch::default());
 }
 
-fn scan_dir<'scope>(scope: &ScopeFifo<'scope>, cx: &'scope Context, job: DirJob) {
+fn scan_dir<'scope>(scope: &ScopeFifo<'scope>, cx: &'scope Context<'_>, job: DirJob) {
+    if cx.is_cancelled() {
+        return;
+    }
     BATCH.with_borrow_mut(|batch| {
         batch.reset();
         let result = cx.platform.read_dir(&job, batch, cx);
         let mut output = lock(&cx.output);
-        if output.error.is_some() {
+        if output.error.is_some() || cx.is_cancelled() {
             return;
         }
         if let Err(err) = result {
@@ -467,13 +359,14 @@ fn scan_dir<'scope>(scope: &ScopeFifo<'scope>, cx: &'scope Context, job: DirJob)
             }
         }
         let first = match output.tree.append_children(job.id, &batch.tree) {
-            Ok(first) => first,
-            Err(err) => {
-                output.error = Some(err);
+            Some(first) => first,
+            None => {
+                output.error = Some(ScanError::TreeTooLarge);
                 return;
             }
         };
         let stats = &mut output.stats;
+        stats.alloc_bytes = stats.alloc_bytes.saturating_add(batch.stats.alloc_bytes);
         stats.dirs += batch.stats.dirs;
         stats.files += batch.stats.files;
         stats.symlinks += batch.stats.symlinks;
@@ -507,12 +400,27 @@ pub fn default_threads() -> usize {
 
 /// Scan a directory. Directory symlinks are recorded as leaves.
 pub fn scan(path: impl AsRef<Path>, options: ScanOptions) -> Result<ScanResult, ScanError> {
+    scan_inner(path.as_ref(), options, None)
+}
+
+fn scan_inner(
+    path: &Path,
+    options: ScanOptions,
+    session: Option<&session::Shared>,
+) -> Result<ScanResult, ScanError> {
     let start = Instant::now();
-    let path = path.as_ref();
     if options.threads == Some(0) {
         return Err(ScanError::InvalidThreadCount);
     }
     let path = fs::canonicalize(path).map_err(|err| ScanError::at(path, err))?;
+    if session.is_some_and(session::Shared::is_cancelled) {
+        return Err(ScanError::Cancelled);
+    }
+    let snapshot_meta = crate::cache::SnapshotMetadata {
+        event_id: watch::current_event_id().unwrap_or(0),
+        volume_uuid: volume_uuid(&path).unwrap_or([0; 16]),
+        scanned_at: crate::cache::timestamp(),
+    };
     let meta = fs::symlink_metadata(&path).map_err(|err| ScanError::at(&path, err))?;
     if !meta.is_dir() {
         return Err(ScanError::at(&path, io::ErrorKind::NotADirectory.into()));
@@ -524,6 +432,7 @@ pub fn scan(path: impl AsRef<Path>, options: ScanOptions) -> Result<ScanResult, 
         tree: ScannedTree::default(),
         stats: ScanStats {
             dirs: 1,
+            alloc_bytes: entry.alloc,
             private_bytes: options.use_private_size.then_some(entry.alloc),
             ..ScanStats::default()
         },
@@ -533,9 +442,13 @@ pub fn scan(path: impl AsRef<Path>, options: ScanOptions) -> Result<ScanResult, 
         .file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy();
+    let classification = classify_root(&path);
+    output.tree.root = path.clone();
+    output.tree.metadata = snapshot_meta;
+    output.tree.names_lossy = path.to_str().is_none();
     output
         .tree
-        .add(&name, entry)
+        .add(&name, entry.node(classification))
         .map_err(|err| ScanError::at(&path, err))?;
     if entry.flags & DATALESS != 0 {
         output.stats.skipped_dataless_dirs = 1;
@@ -545,26 +458,38 @@ pub fn scan(path: impl AsRef<Path>, options: ScanOptions) -> Result<ScanResult, 
             platform,
             hardlinks: Hardlinks::default(),
             output: Mutex::new(output),
+            cancelled: session.map(|s| &s.cancelled),
         };
         let pool = ThreadPoolBuilder::new()
             .num_threads(options.threads.unwrap_or_else(default_threads))
             .build()?;
-        pool.scope_fifo(|scope| {
-            scan_dir(
-                scope,
-                &cx,
-                DirJob {
-                    id: 0,
-                    path,
-                    dev: entry.dev,
-                },
-            )
-        });
+        let traverse = || {
+            pool.scope_fifo(|scope| {
+                scan_dir(
+                    scope,
+                    &cx,
+                    DirJob {
+                        id: 0,
+                        path,
+                        dev: entry.dev,
+                        classification,
+                    },
+                );
+            })
+        };
+        if let Some(session) = session {
+            session::during_scan(session, &cx.output, traverse);
+        } else {
+            traverse();
+        }
         drop(pool);
         output = cx
             .output
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    if session.is_some_and(session::Shared::is_cancelled) {
+        return Err(ScanError::Cancelled);
     }
     if let Some(error) = output.error {
         return Err(error);
@@ -591,3 +516,19 @@ pub fn process_footprint_bytes() -> Option<u64> {
     #[cfg(not(target_os = "macos"))]
     None
 }
+
+/// Current volume UUID when exposed by the platform.
+pub fn volume_uuid(path: &Path) -> Option<[u8; 16]> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::volume_uuid(path).ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos::disable_file_cache;

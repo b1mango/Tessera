@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 tessera-core = { path = "../tessera-core" }
+tempfile = "3"

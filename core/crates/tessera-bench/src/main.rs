@@ -3,8 +3,10 @@ use std::{env, error::Error, process::ExitCode, time::Instant};
 use tessera_core::{Layout, Tree};
 
 mod scan_cmd;
+mod verify_m2;
 
-const USAGE: &str = "Usage: tessera-bench [--smoke | --version | -h | --help]";
+const USAGE: &str =
+    "Usage: tessera-bench [--smoke | scan <dir> | verify-m2 <dir> | --version | -h | --help]";
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
@@ -26,6 +28,9 @@ fn main() -> ExitCode {
             (Some(arg), None) if arg == "--help" || arg == "-h" => {
                 println!("{USAGE}\n\n--smoke    Compute and validate demo treemaps.");
                 Ok(())
+            }
+            (Some(arg), Some(dir)) if arg == "verify-m2" && args.next().is_none() => {
+                verify_m2::run(std::path::Path::new(&dir))
             }
             (Some(arg), None) if arg == "--version" => {
                 println!("tessera-bench {}", env!("CARGO_PKG_VERSION"));

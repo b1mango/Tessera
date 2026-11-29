@@ -1,21 +1,110 @@
-use crate::{TS_RECT_FLAG_CLEANABLE, TS_RECT_FLAG_DIR};
+use std::{
+    cmp::Reverse,
+    io,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
-const NONE: u32 = u32::MAX;
+use bytemuck::{Pod, Zeroable};
+
+use crate::{
+    TS_RECT_FLAG_CLEANABLE, TS_RECT_FLAG_DATALESS, TS_RECT_FLAG_DIR, TS_RECT_FLAG_NO_PERMISSION,
+    classify::{self, Classification, Suggestion},
+};
+
+pub(crate) const NONE: u32 = u32::MAX;
 const GIB: u64 = 1 << 30;
 const DIR: u8 = TS_RECT_FLAG_DIR;
 const CLEAN: u8 = TS_RECT_FLAG_CLEANABLE;
 
-/// A read-only snapshot with stable node IDs.
-pub struct Tree {
-    nodes: Vec<Node>,
+pub const NO_PERMISSION: u16 = TS_RECT_FLAG_NO_PERMISSION as u16;
+pub const DATALESS: u16 = TS_RECT_FLAG_DATALESS as u16;
+pub const HARDLINK_DUPLICATE: u16 = 1 << 8;
+pub const CLONE: u16 = 1 << 9;
+pub(crate) const HAS_HARDLINKS: u16 = 1 << 10;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    Directory,
+    File,
+    Symlink,
+    Other,
 }
 
-pub(crate) struct Node {
+/// Fixed-width snapshot record. All fields are plain integers and all 48 bytes are explicit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Node {
     pub alloc_size: u64,
-    pub color: u8,
-    pub flags: u8,
-    first_child: u32,
-    next_sibling: u32,
+    pub logical_size: u64,
+    pub(crate) parent: u32,
+    pub(crate) first_child: u32,
+    pub(crate) next_sibling: u32,
+    pub(crate) name_offset: u32,
+    pub file_count: u32,
+    pub mtime: u32,
+    pub(crate) name_len: u16,
+    pub flags: u16,
+    pub(crate) kind: u8,
+    pub category: u8,
+    pub(crate) rule: u8,
+    pub(crate) reserved: u8,
+}
+
+const _: () = assert!(size_of::<Node>() == 48);
+
+impl Node {
+    pub fn parent(&self) -> Option<u32> {
+        node_id(self.parent)
+    }
+    pub fn first_child(&self) -> Option<u32> {
+        node_id(self.first_child)
+    }
+    pub fn next_sibling(&self) -> Option<u32> {
+        node_id(self.next_sibling)
+    }
+    pub fn kind(&self) -> NodeKind {
+        match self.kind {
+            0 => NodeKind::Directory,
+            1 => NodeKind::File,
+            2 => NodeKind::Symlink,
+            _ => NodeKind::Other,
+        }
+    }
+
+    pub(crate) fn leaf(kind: NodeKind, classification: Classification) -> Self {
+        Self {
+            parent: NONE,
+            first_child: NONE,
+            next_sibling: NONE,
+            flags: u16::from(
+                (if kind == NodeKind::Directory { DIR } else { 0 })
+                    | classify::cleanable_flag(classification),
+            ),
+            kind: kind as u8,
+            category: classification.category as u8,
+            rule: classification.rule,
+            file_count: u32::from(kind == NodeKind::File),
+            ..Self::zeroed()
+        }
+    }
+}
+
+fn node_id(id: u32) -> Option<u32> {
+    (id != NONE).then_some(id)
+}
+
+/// Immutable after construction. IDs and borrowed strings are scoped to this snapshot.
+#[derive(Clone, Default)]
+pub struct Tree {
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) names: String,
+    pub(crate) root: PathBuf,
+    pub(crate) names_lossy: bool,
+    pub(crate) incomplete: bool,
+    pub(crate) metadata: crate::cache::SnapshotMetadata,
+    suggestions: OnceLock<Vec<Suggestion>>,
 }
 
 // Parent ID, directly allocated GiB, category, flags. Parents precede their
@@ -58,45 +147,305 @@ const DEMO: &[(u32, u64, u8, u8)] = &[
     (17, 4, 0, 0),          // 34: Tools repository
 ];
 
-impl Tree {
-    pub fn demo() -> Self {
-        let mut nodes: Vec<_> = DEMO
-            .iter()
-            .map(|&(_, gib, color, flags)| Node {
-                alloc_size: gib * GIB,
-                color,
-                flags,
-                first_child: NONE,
-                next_sibling: NONE,
-            })
-            .collect();
+const DEMO_NAMES: &[&str] = &[
+    "Disk",
+    "Media",
+    "Applications",
+    "Developer",
+    "System",
+    "Sync drive",
+    "Caches",
+    "Documents",
+    "Miscellaneous archive",
+    "Video collection",
+    "Photo library",
+    "Music archive",
+    "Video editor",
+    "Design suite",
+    "Game",
+    "Toolchains",
+    "Build products",
+    "Repositories",
+    "System image",
+    "System data",
+    "Synced photos",
+    "Synced documents",
+    "Package cache",
+    "Media cache",
+    "Browser cache",
+    "Work archive",
+    "Reference library",
+    "Personal archive",
+    "Photo originals",
+    "Photo edits",
+    "Debug artifacts",
+    "Release artifacts",
+    "Build intermediates",
+    "Main repository",
+    "Tools repository",
+];
 
-        // Visit leaves before parents and prepend children to preserve order.
-        for (id, &(parent, ..)) in DEMO.iter().enumerate().skip(1).rev() {
-            let parent = parent as usize;
-            nodes[id].next_sibling = nodes[parent].first_child;
-            nodes[parent].first_child = id as u32;
-            nodes[parent].alloc_size += nodes[id].alloc_size;
+impl Tree {
+    pub const ROOT: u32 = 0;
+
+    pub fn demo() -> Self {
+        let mut tree = Self {
+            root: PathBuf::from("/Disk"),
+            ..Self::default()
+        };
+        for (&(parent, gib, category, flags), &name) in DEMO.iter().zip(DEMO_NAMES) {
+            let kind = if flags & DIR != 0 {
+                NodeKind::Directory
+            } else {
+                NodeKind::File
+            };
+            let mut node = Node::leaf(kind, Classification::DEFAULT);
+            node.alloc_size = gib * GIB;
+            node.logical_size = node.alloc_size;
+            node.category = category;
+            node.flags = u16::from(flags);
+            let _ = tree.push_node(name, node, parent);
         }
-        Self { nodes }
+        tree.finish();
+        tree
+    }
+
+    /// Deterministic, compact fixture for core memory and snapshot benchmarks.
+    #[doc(hidden)]
+    pub fn synthetic(node_count: u32) -> Self {
+        const DIRS: u32 = 256;
+        let node_count = node_count.max(1);
+        let dir_count = node_count.min(DIRS);
+        let root = if cfg!(windows) {
+            r"C:\synthetic"
+        } else {
+            "/synthetic"
+        };
+        let mut tree = Self {
+            root: PathBuf::from(root),
+            nodes: Vec::with_capacity(node_count as usize),
+            ..Self::default()
+        };
+        for id in 0..node_count {
+            let dir = id < dir_count;
+            let mut node = Node::leaf(
+                if dir {
+                    NodeKind::Directory
+                } else {
+                    NodeKind::File
+                },
+                Classification::DEFAULT,
+            );
+            node.alloc_size = if dir {
+                0
+            } else {
+                (1 + u64::from(id % 63)) * 4096
+            };
+            node.logical_size = node.alloc_size;
+            let parent = if id == 0 {
+                NONE
+            } else if dir || dir_count == 1 {
+                0
+            } else {
+                1 + id % (dir_count - 1)
+            };
+            let name = if id == 0 {
+                "synthetic".to_owned()
+            } else {
+                format!("item-{id}")
+            };
+            let _ = tree.push_node(&name, node, parent);
+        }
+        tree.finish();
+        tree
     }
 
     pub fn node_count(&self) -> u32 {
         self.nodes.len() as u32
     }
-
-    pub(crate) fn node(&self, id: u32) -> Option<&Node> {
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+    pub fn node(&self, id: u32) -> Option<&Node> {
         self.nodes.get(id as usize)
     }
+    pub fn name(&self, id: u32) -> Option<&str> {
+        self.node(id).and_then(|node| self.node_name(node))
+    }
+    pub fn root_path(&self) -> &Path {
+        &self.root
+    }
+    pub fn metadata(&self) -> &crate::cache::SnapshotMetadata {
+        &self.metadata
+    }
 
-    pub(crate) fn children(&self, node: &Node) -> impl Iterator<Item = (u32, &Node)> {
-        let mut next = node.first_child;
+    pub(crate) fn node_name(&self, node: &Node) -> Option<&str> {
+        let start = node.name_offset as usize;
+        self.names
+            .get(start..start.checked_add(usize::from(node.name_len))?)
+    }
+
+    pub fn path(&self, id: u32) -> Option<PathBuf> {
+        let mut levels = Vec::new();
+        let mut next = id;
+        while let Some(parent) = self.node(next)?.parent() {
+            levels.push(self.name(next)?);
+            next = parent;
+        }
+        let mut path = self.root.clone();
+        for name in levels.into_iter().rev() {
+            path.push(name);
+        }
+        Some(path)
+    }
+
+    pub fn children(&self, id: u32) -> impl Iterator<Item = (u32, &Node)> {
+        let mut next = self.node(id).map_or(NONE, |node| node.first_child);
         std::iter::from_fn(move || {
             let id = next;
             let child = self.node(id)?;
             next = child.next_sibling;
             Some((id, child))
         })
+    }
+
+    /// Compare all directory entries and their attributes by path, irrespective of snapshot IDs.
+    pub fn same_contents(&self, other: &Self) -> bool {
+        if self.root != other.root
+            || self.node_count() != other.node_count()
+            || self.names_lossy != other.names_lossy
+        {
+            return false;
+        }
+        if self.nodes.is_empty() {
+            return true;
+        }
+        let mut stack = vec![(0, 0)];
+        while let Some((left_id, right_id)) = stack.pop() {
+            let left = &self.nodes[left_id as usize];
+            let right = &other.nodes[right_id as usize];
+            if self.name(left_id) != other.name(right_id)
+                || (left.kind, left.flags, left.category, left.rule)
+                    != (right.kind, right.flags, right.category, right.rule)
+                || (
+                    left.alloc_size,
+                    left.logical_size,
+                    left.file_count,
+                    left.mtime,
+                ) != (
+                    right.alloc_size,
+                    right.logical_size,
+                    right.file_count,
+                    right.mtime,
+                )
+            {
+                return false;
+            }
+            for (left, right) in [
+                (left.first_child(), right.first_child()),
+                (left.next_sibling(), right.next_sibling()),
+            ] {
+                match (left, right) {
+                    (Some(left), Some(right)) => stack.push((left, right)),
+                    (None, None) => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
+    pub fn suggestions(&self) -> &[Suggestion] {
+        self.suggestions.get_or_init(|| classify::suggestions(self))
+    }
+
+    pub(crate) fn add(&mut self, name: &str, mut node: Node) -> io::Result<()> {
+        if self.nodes.len() >= NONE as usize
+            || self.names.len().saturating_add(name.len()) > u32::MAX as usize
+        {
+            return Err(io::Error::other(
+                "tree exceeds the node or name pool index limit",
+            ));
+        }
+        node.name_len = u16::try_from(name.len()).map_err(io::Error::other)?;
+        node.name_offset = self.names.len() as u32;
+        self.names.push_str(name);
+        self.nodes.push(node);
+        Ok(())
+    }
+
+    pub(crate) fn push_node(&mut self, name: &str, mut node: Node, parent: u32) -> io::Result<()> {
+        node.parent = parent;
+        node.first_child = NONE;
+        node.next_sibling = self.node(parent).map_or(NONE, |node| node.first_child);
+        let id = self.node_count();
+        self.add(name, node)?;
+        if parent != NONE {
+            self.nodes[parent as usize].first_child = id;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn append_children(&mut self, parent: u32, batch: &Self) -> Option<u32> {
+        let first = self.nodes.len();
+        let end = first.checked_add(batch.nodes.len())?;
+        let name_base = self.names.len();
+        if end > NONE as usize || name_base.saturating_add(batch.names.len()) > u32::MAX as usize {
+            return None;
+        }
+        self.names.push_str(&batch.names);
+        self.names_lossy |= batch.names_lossy;
+        self.nodes
+            .extend(batch.nodes.iter().enumerate().map(|(i, &node)| Node {
+                parent,
+                name_offset: node.name_offset + name_base as u32,
+                next_sibling: if first + i + 1 == end {
+                    NONE
+                } else {
+                    (first + i + 1) as u32
+                },
+                ..node
+            }));
+        if first < end {
+            self.nodes[parent as usize].first_child = first as u32;
+        }
+        Some(first as u32)
+    }
+
+    pub(crate) fn finish(&mut self) {
+        // Parents precede their children even when workers append batches concurrently.
+        let mut children = Vec::new();
+        for id in (0..self.nodes.len()).rev() {
+            let node = self.nodes[id];
+            if node.parent != NONE {
+                let parent = &mut self.nodes[node.parent as usize];
+                parent.alloc_size = parent.alloc_size.saturating_add(node.alloc_size);
+                parent.logical_size = parent.logical_size.saturating_add(node.logical_size);
+                parent.file_count = parent.file_count.saturating_add(node.file_count);
+            }
+            if node.first_child == NONE
+                || self.nodes[node.first_child as usize].next_sibling == NONE
+            {
+                continue;
+            }
+            children.clear();
+            children.extend(
+                self.children(id as u32)
+                    .map(|(id, node)| (Reverse(node.alloc_size), id)),
+            );
+            children.sort_unstable_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| self.name(a.1).cmp(&self.name(b.1)))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            self.nodes[id].first_child = children[0].1;
+            for pair in children.windows(2) {
+                self.nodes[pair[0].1 as usize].next_sibling = pair[1].1;
+            }
+            if let Some(&(_, last)) = children.last() {
+                self.nodes[last as usize].next_sibling = NONE;
+            }
+        }
     }
 }
 
@@ -110,24 +459,29 @@ mod tests {
         assert_eq!(tree.node_count(), 35);
         assert_eq!(tree.node(0).unwrap().alloc_size, 423 * GIB);
         assert_eq!(tree.node(16).unwrap().alloc_size, 24 * GIB);
-        assert_eq!(tree.node(16).unwrap().flags, DIR | CLEAN);
-
+        assert_eq!(
+            tree.path(32).unwrap(),
+            Path::new("/Disk/Developer/Build products/Build intermediates")
+        );
         let mut colors = [false; 10];
-        for node in &tree.nodes {
-            colors[usize::from(node.color)] = true;
+        for (id, node) in tree.nodes().iter().enumerate() {
+            colors[usize::from(node.category)] = true;
             let mut total = 0;
             let mut previous = node.alloc_size;
-            for (_, child) in tree.children(node) {
+            for (_, child) in tree.children(id as u32) {
+                assert_eq!(child.parent(), Some(id as u32));
                 assert!(child.alloc_size <= previous);
                 previous = child.alloc_size;
                 total += child.alloc_size;
             }
-            if node.flags & DIR != 0 {
-                assert_eq!(total, node.alloc_size);
-                assert!(total > 0);
-            } else {
-                assert_eq!(total, 0);
-            }
+            assert_eq!(
+                total,
+                if node.kind() == NodeKind::Directory {
+                    node.alloc_size
+                } else {
+                    0
+                }
+            );
         }
         assert_eq!(colors, [true; 10]);
     }

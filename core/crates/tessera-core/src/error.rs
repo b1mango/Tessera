@@ -6,4 +6,6 @@ pub enum LayoutError {
     InvalidRoot(u32),
     #[error("layout width and height must be finite and positive")]
     InvalidCanvas,
+    #[error("minimum rectangle side must be finite and nonnegative")]
+    InvalidMinSize,
 }

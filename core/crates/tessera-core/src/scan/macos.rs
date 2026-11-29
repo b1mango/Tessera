@@ -128,6 +128,9 @@ impl Scanner {
         let mut read_any = false;
         BUFFER.with_borrow_mut(|buffer| {
             loop {
+                if cx.is_cancelled() {
+                    return Ok(());
+                }
                 let options = FSOPT_RETURN_REALDEV
                     | if attrs.forkattr != 0 {
                         FSOPT_ATTR_CMN_EXTENDED
@@ -217,7 +220,7 @@ impl Scanner {
                     if entry.kind == NodeKind::Directory {
                         entry.dev = dev;
                     }
-                    batch.add(&job.path, name, entry, cx)?;
+                    batch.add(job, name, entry, cx)?;
                 }
             }
         })
@@ -239,6 +242,9 @@ impl Scanner {
         cx: &Context,
     ) -> io::Result<()> {
         for child in fs::read_dir(&job.path)? {
+            if cx.is_cancelled() {
+                break;
+            }
             let child = child?;
             let name = child.file_name();
             if self.skip_data_mount(&job.path, &name) {
@@ -264,7 +270,7 @@ impl Scanner {
                 batch.stats.skipped_mounts += 1;
                 continue;
             }
-            batch.add(&job.path, &name, entry, cx)?;
+            batch.add(job, &name, entry, cx)?;
         }
         Ok(())
     }
@@ -480,6 +486,41 @@ pub(super) fn volume(path: &Path) -> io::Result<(u64, bool)> {
     Ok((device(&info), name.to_bytes() == b"apfs"))
 }
 
+pub(super) fn volume_uuid(path: &Path) -> io::Result<[u8; 16]> {
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut attrs = attrlist {
+        bitmapcount: ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: ATTR_VOL_INFO | ATTR_VOL_UUID,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut data = [0u32; 5];
+    // SAFETY: The path is NUL-terminated and data provides storage for the Darwin length and volume UUID.
+    let status = unsafe {
+        getattrlist(
+            path.as_ptr(),
+            ptr::from_mut(&mut attrs).cast(),
+            data.as_mut_ptr().cast(),
+            size_of_val(&data),
+            0,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if data[0] != 20 {
+        return Err(invalid_record());
+    }
+    let mut uuid = [0; 16];
+    for (part, word) in uuid.chunks_exact_mut(4).zip(&data[1..]) {
+        part.copy_from_slice(&word.to_ne_bytes());
+    }
+    Ok(uuid)
+}
+
 fn fd_device(fd: &File) -> io::Result<u64> {
     let mut info = MaybeUninit::<statfs>::uninit();
     // SAFETY: fd is live and info points to writable storage for one Darwin statfs.
@@ -535,6 +576,17 @@ pub(super) fn process_footprint_bytes() -> Option<u64> {
         .then_some(info[WORDS - 1])
 }
 
+/// Bypass the macOS unified buffer cache for cold-read measurements.
+pub(crate) fn disable_file_cache(file: &File) -> io::Result<()> {
+    // SAFETY: The file descriptor remains open, and F_NOCACHE expects one integer argument.
+    let result = unsafe { fcntl(file.as_raw_fd(), F_NOCACHE, 1) };
+    if result == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,6 +634,7 @@ mod tests {
             },
             platform: scanner,
             hardlinks: Default::default(),
+            cancelled: None,
             output: std::sync::Mutex::new(super::super::Output {
                 tree: Default::default(),
                 stats: Default::default(),
@@ -590,7 +643,17 @@ mod tests {
         };
         let mut batch = Batch::default();
         batch
-            .add(Path::new("/"), record.name.unwrap(), record.entry, &cx)
+            .add(
+                &DirJob {
+                    id: 0,
+                    path: "/".into(),
+                    dev: 1,
+                    classification: crate::classify::Classification::DEFAULT,
+                },
+                record.name.unwrap(),
+                record.entry,
+                &cx,
+            )
             .unwrap();
         assert_eq!(batch.stats.dataless_files, 1);
         assert_eq!(batch.stats.private_bytes, Some(0));
