@@ -1,14 +1,217 @@
 /* Window and app title */
 "app.title" = "Tessera";
 
-/* Info bar status */
+/* Status */
 "status.demo" = "Demo data";
 "status.noMetal" = "No Metal device available";
+"status.noMetal.hint" = "The treemap needs Metal to draw.";
 "status.coreUnavailable" = "Core failed to initialize";
 
-/* Info bar statistics */
+/* M0 info bar statistics (kept) */
 "stat.abi" = "ABI";
 "stat.nodes" = "Nodes";
 "stat.rects" = "Rects";
 "stat.device" = "Device";
 "stat.device.none" = "None";
+
+/* Sections and sidebar */
+"section.apps" = "Apps";
+"section.space" = "Space";
+"section.permissions" = "Permissions";
+"sidebar.group" = "Tessera";
+"sidebar.capacity" = "%@ used · %@ free";
+
+/* Commands */
+"command.find" = "Find";
+"command.go" = "Go";
+"command.toggleInspector" = "Show or Hide Inspector";
+
+/* Appearance */
+"appearance.title" = "Appearance";
+"appearance.system" = "Match System";
+"appearance.dark" = "Dark";
+"appearance.light" = "Light";
+
+/* Search */
+"search.placeholder.apps" = "Search name, publisher, certificate, bundle ID, path";
+"search.placeholder.space" = "Search names in this view";
+
+/* Common actions */
+"action.revealInFinder" = "Show in Finder";
+"action.showInSpace" = "Show Footprint in Space";
+"action.copyPath" = "Copy Path";
+"action.drillIn" = "Open";
+"action.goUp" = "Enclosing Folder";
+"action.back" = "Back";
+"action.forward" = "Forward";
+"action.resetZoom" = "Reset Zoom";
+"action.rescan" = "Scan Again";
+"action.cancel" = "Cancel";
+"action.retry" = "Retry";
+"action.locate" = "Locate";
+
+/* Apps: table columns */
+"apps.column.name" = "Name";
+"apps.column.size" = "Size";
+"apps.column.version" = "Version";
+"apps.column.publisher" = "Publisher";
+"apps.column.certificate" = "Certificate";
+"apps.column.installDate" = "Installed";
+"apps.column.installPath" = "Location";
+"apps.column.lastUsed" = "Last Used";
+"apps.column.installSource" = "Source";
+"apps.column.teamID" = "Team ID";
+"apps.column.bundleID" = "Bundle ID";
+"apps.column.architecture" = "Architecture";
+"apps.column.modifiedDate" = "Modified";
+"apps.column.minOS" = "Minimum OS";
+
+/* Apps: signing, source, architecture */
+"apps.signing.apple" = "Apple";
+"apps.signing.appStore" = "App Store";
+"apps.signing.developerID" = "Developer ID";
+"apps.signing.development" = "Development";
+"apps.signing.selfSigned" = "Self-signed";
+"apps.signing.adHoc" = "Ad hoc";
+"apps.signing.unsigned" = "Unsigned";
+"apps.source.apple" = "Apple";
+"apps.source.appStore" = "App Store";
+"apps.source.homebrew" = "Homebrew";
+"apps.source.manual" = "Manual";
+"apps.arch.appleSilicon" = "Apple silicon";
+"apps.arch.universal" = "Universal";
+"apps.arch.intel" = "Intel";
+"apps.arch.unknown" = "Unknown";
+
+/* Apps: header and status */
+"apps.filter.title" = "Source";
+"apps.filter.all" = "All";
+"apps.filter.thirdParty" = "Third-party";
+"apps.filter.apple" = "Apple";
+"apps.filter.appStore" = "App Store";
+"apps.filter.homebrew" = "Homebrew";
+"apps.filter.unsigned" = "Unsigned";
+"apps.includeSystem" = "Include system apps";
+"apps.columns" = "Columns";
+"apps.columns.help" = "Choose visible columns; you can also right-click the header";
+"apps.columns.reset" = "Restore Default Columns";
+"apps.reload" = "Read applications again";
+"apps.loading" = "Reading applications…";
+"apps.loading.progress" = "Reading applications %@ / %@";
+"apps.subtitle" = "%@ apps · %@";
+"apps.status.shown" = "Showing %@ of %@";
+"apps.status.size" = "Total %@";
+"apps.status.thirdParty" = "Third-party %@";
+"apps.status.homebrew" = "Homebrew %@";
+"apps.status.unsigned" = "Unsigned %@";
+"apps.empty.title" = "No Matching Apps";
+"apps.empty.message" = "Try another search, or set the source filter back to All.";
+
+/* Apps: inspector */
+"apps.inspector.empty" = "No App Selected";
+"apps.inspector.emptyHint" = "Select a row to see its full metadata.";
+"apps.inspector.signing" = "Code Signature";
+"apps.inspector.signingKind" = "Signature";
+"apps.inspector.bundle" = "Bundle";
+"apps.inspector.dates" = "Dates";
+
+/* Space: locations */
+"space.location.home" = "Home";
+"space.location.startupDisk" = "Startup Disk";
+"space.location.code" = "Code Folder";
+"space.location.demo" = "Demo Data";
+"space.location.choose" = "Choose Folder…";
+"space.location.choosePrompt" = "Scan";
+"space.location.help" = "Choose what to scan";
+
+/* Space: header */
+"space.depth" = "Depth";
+"space.depth.all" = "All";
+"space.depth.help" = "Levels shown below the current focus";
+
+/* Space: status */
+"space.status.scanning" = "Scanned %@ files · %@ · %@/s";
+"space.status.loadingCache" = "Loading the previous result…";
+"space.status.cached" = "Showing the cached result from %@; changes refresh automatically";
+"space.status.noPermission" = "%@ folders could not be read";
+"space.status.details" = "Details";
+"space.error.start" = "Could not start scanning this location";
+"space.error.generic" = "Scan failed";
+
+/* Space: inspector */
+"space.tab.title" = "Inspector";
+"space.tab.details" = "Details";
+"space.tab.suggestions" = "Worth a Look";
+"space.tab.check" = "Space Check";
+"space.inspector.empty" = "No Data";
+"space.detail.alloc" = "On disk";
+"space.detail.logical" = "Logical size";
+"space.detail.share" = "Share of view";
+"space.detail.shareOfParent" = "Share of folder";
+"space.detail.files" = "Files";
+"space.detail.modified" = "Modified";
+"space.detail.flags" = "Flags";
+"space.detail.path" = "Path";
+"space.files" = "%@ files";
+"space.flag.cleanable" = "Cleanable";
+"space.flag.noPermission" = "No permission";
+"space.flag.dataless" = "iCloud placeholder (counted as 0)";
+"space.suggestions.header" = "%@ groups · %@";
+"space.suggestions.empty" = "Nothing matched the rules";
+"space.suggestions.waiting" = "Suggestions appear when the scan finishes";
+"space.suggestion.regenerable" = "Regenerable";
+"space.suggestion.notRegenerable" = "Not regenerable";
+"space.suggestion.items" = "%@ items";
+"space.check.scan" = "This Scan";
+"space.check.scanned" = "Scanned on disk";
+"space.check.logical" = "Logical size";
+"space.check.files" = "Files";
+"space.check.noPermission" = "Unreadable folders";
+"space.check.volume" = "Volume “%@”";
+"space.check.total" = "Capacity";
+"space.check.used" = "Used";
+"space.check.available" = "Available";
+"space.check.purgeable" = "Purgeable";
+"space.check.unaccounted" = "Not in this scan";
+"space.check.explanation" = "“Not in this scan” covers files outside the scanned location, the system volume, APFS local snapshots and system reserves; unreadable folders are not counted either.";
+"space.check.empty" = "Results appear after a scan";
+
+/* Treemap */
+"treemap.aggregate" = "%@ more items";
+"treemap.aggregate.note" = "Small blocks merged";
+"treemap.focus.note" = "Current view";
+
+/* Categories */
+"category.code" = "Code";
+"category.build" = "Build output";
+"category.cache" = "Cache";
+"category.toolchain" = "Toolchain";
+"category.application" = "Application";
+"category.media" = "Media";
+"category.document" = "Document";
+"category.sync" = "Cloud sync";
+"category.system" = "System";
+"category.other" = "Other";
+
+/* Full Disk Access */
+"fda.granted" = "Full Disk Access granted";
+"fda.missing" = "No Full Disk Access";
+"fda.checking" = "Checking access…";
+"fda.open" = "Open Settings";
+"fda.recheck" = "Check Again";
+"fda.hint" = "Allow Tessera in System Settings › Privacy & Security › Full Disk Access, then scan again.";
+"fda.card.granted" = "Full Disk Access is on";
+"fda.card.grantedBody" = "Tessera can read the whole startup disk, so the space check and permission audit are complete.";
+"fda.card.missing" = "Full Disk Access needed";
+"fda.card.missingBody" = "Without it Tessera scans only what you can read and marks the folders it missed. The permission audit (reading the TCC database) requires it. Tessera is read-only and never changes system settings.";
+
+/* Permissions section */
+"permissions.title" = "Permission Audit";
+"permissions.subtitle" = "Coming in v0.3";
+"permissions.intro" = "A read-only view of the privacy permissions each app holds, finding orphaned grants left by removed apps and risky grants held by apps you no longer use. Cleanup only uses tccutil reset and never writes the TCC database.";
+"permissions.roadmap.title" = "Planned";
+"permissions.roadmap.1" = "Full Disk Access, Accessibility, Screen Recording, Input Monitoring and more, by app and by permission";
+"permissions.roadmap.2" = "Find orphaned grants and long-unused high-risk grants";
+"permissions.roadmap.3" = "Reset an app's grants when uninstalling it";
+"permissions.inspector" = "Permission audit not available yet";
+"permissions.inspector.hint" = "This version checks Full Disk Access only.";

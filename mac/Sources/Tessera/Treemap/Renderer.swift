@@ -63,6 +63,36 @@ final class Renderer {
             && MemoryLayout<U>.offset(of: \U.reserved) == 28
     }()
 
+    /// Mirrors `Theme` in Shaders.metal (48 bytes, 16-byte aligned): canvas
+    /// colour (alpha = 1 for dark), accent, selected node and flags.
+    struct Theme: Equatable {
+        var canvas: SIMD4<Float>
+        var accent: SIMD4<Float>
+        var selectedNode: UInt32 = Renderer.noHoveredNode
+        var options: UInt32 = 0
+        var reserved: SIMD2<Float> = .zero
+
+        nonisolated static let dark = Theme(
+            canvas: SIMD4(0.102, 0.110, 0.122, 1), accent: SIMD4(0.400, 0.690, 1.000, 1))
+        nonisolated static let light = Theme(
+            canvas: SIMD4(0.957, 0.961, 0.969, 0), accent: SIMD4(0.000, 0.478, 1.000, 1))
+
+        var isDark: Bool { canvas.w > 0.5 }
+        var clearColor: MTLClearColor {
+            MTLClearColor(red: Double(canvas.x), green: Double(canvas.y), blue: Double(canvas.z), alpha: 1)
+        }
+    }
+
+    nonisolated static let themeLayoutIsValid: Bool = {
+        typealias T = Theme
+        return MemoryLayout<T>.size == 48
+            && MemoryLayout<T>.stride == 48
+            && MemoryLayout<T>.offset(of: \T.canvas) == 0
+            && MemoryLayout<T>.offset(of: \T.accent) == 16
+            && MemoryLayout<T>.offset(of: \T.selectedNode) == 32
+            && MemoryLayout<T>.offset(of: \T.options) == 36
+    }()
+
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
@@ -73,9 +103,12 @@ final class Renderer {
     var camera = TreemapCamera.identity
     /// `TsRect.node` drawn with the hover outline.
     var hoveredNode = Renderer.noHoveredNode
+    /// Canvas, palette mode and selection, read by the fragment shader.
+    var theme = Theme.dark
 
     init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) throws {
         precondition(Self.uniformsLayoutIsValid, "Renderer.Uniforms must match Shaders.metal")
+        precondition(Self.themeLayoutIsValid, "Renderer.Theme must match Shaders.metal")
         guard let device else { throw RendererError.noDevice }
         guard let queue = device.makeCommandQueue() else {
             throw RendererError.commandQueueUnavailable
@@ -144,6 +177,16 @@ final class Renderer {
         setInstances(buffer, count: rects.count)
     }
 
+    /// Rewrites per-instance flags in the current (CPU-visible) buffer, for
+    /// search marks. Call right after an upload, before the next draw.
+    func updateInstanceFlags(_ body: (Int, TsRect) -> UInt8) {
+        guard let instanceBuffer, instanceCount > 0 else { return }
+        let rects = instanceBuffer.contents().bindMemory(to: TsRect.self, capacity: instanceCount)
+        for index in 0..<instanceCount {
+            rects[index].flags = body(index, rects[index])
+        }
+    }
+
     /// Uses an existing buffer of `count` packed `TsRect`s without copying.
     func setInstances(_ buffer: MTLBuffer?, count: Int) {
         guard let buffer, count > 0,
@@ -179,7 +222,7 @@ final class Renderer {
         pass.colorAttachments[0].texture = target
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
-        pass.colorAttachments[0].clearColor = Self.clearColor
+        pass.colorAttachments[0].clearColor = theme.clearColor
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
             return false
@@ -191,6 +234,8 @@ final class Renderer {
             encoder.setVertexBuffer(instanceBuffer, offset: 0, index: 0)
             encoder.setVertexBytes(&uniforms, length: length, index: 1)
             encoder.setFragmentBytes(&uniforms, length: length, index: 0)
+            var theme = self.theme
+            encoder.setFragmentBytes(&theme, length: MemoryLayout<Theme>.stride, index: 1)
             encoder.drawPrimitives(
                 type: .triangleStrip,
                 vertexStart: 0,

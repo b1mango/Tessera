@@ -1,0 +1,452 @@
+import AppKit
+import SwiftUI
+
+/// «Space» section: breadcrumb, depth, location and the Metal treemap.
+struct SpaceView: View {
+    let model: AppModel
+
+    private var space: SpaceModel { model.space }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            ZStack(alignment: .bottom) {
+                canvas
+                statusOverlay
+            }
+        }
+    }
+
+    // MARK: Header
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            locationMenu
+            navigationButtons
+            breadcrumb
+            Spacer(minLength: 8)
+            depthControl
+            Button {
+                space.resetZoom()
+            } label: {
+                Image(systemName: "arrow.up.left.and.down.right.magnifyingglass")
+            }
+            .buttonStyle(.borderless)
+            .help(L10n.string("action.resetZoom"))
+            Button {
+                space.rescan()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(.borderless)
+            .disabled(space.location == .demo || space.isScanning)
+            .help(L10n.string("action.rescan"))
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 40)
+    }
+
+    private var locationMenu: some View {
+        Menu {
+            Button(SpaceLocation.home.title) { space.load(.home) }
+            Button(SpaceLocation.startupDisk.title) { space.load(.startupDisk) }
+            if SpaceLocation.codeDirectoryExists {
+                Button(SpaceLocation.code.title) { space.load(.code) }
+            }
+            Button(L10n.string("space.location.choose")) { space.chooseFolder() }
+            Divider()
+            Button(SpaceLocation.demo.title) { space.load(.demo) }
+        } label: {
+            Label(space.location.title, systemImage: locationSymbol)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help(L10n.string("space.location.help"))
+    }
+
+    private var locationSymbol: String {
+        switch space.location {
+        case .home: "house"
+        case .startupDisk: "internaldrive"
+        case .code: "chevron.left.forwardslash.chevron.right"
+        case .folder: "folder"
+        case .demo: "square.grid.3x3"
+        }
+    }
+
+    private var navigationButtons: some View {
+        HStack(spacing: 2) {
+            Button { space.goBack() } label: { Image(systemName: "chevron.left") }
+                .disabled(!space.canGoBack)
+                .help(L10n.string("action.back"))
+            Button { space.goForward() } label: { Image(systemName: "chevron.right") }
+                .disabled(!space.canGoForward)
+                .help(L10n.string("action.forward"))
+        }
+        .buttonStyle(.borderless)
+    }
+
+    private var breadcrumb: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 2) {
+                ForEach(Array(space.breadcrumb.enumerated()), id: \.element.id) { index, crumb in
+                    if index > 0 {
+                        Image(systemName: "chevron.compact.right")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                    }
+                    Button {
+                        space.setFocus(crumb.id)
+                    } label: {
+                        Text(crumb.name)
+                            .font(.system(size: 12, weight: index == space.breadcrumb.count - 1 ? .semibold : .regular))
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(index == space.breadcrumb.count - 1 ? .primary : .secondary)
+                }
+            }
+        }
+        .frame(maxWidth: 520)
+    }
+
+    private var depthControl: some View {
+        HStack(spacing: 6) {
+            Text(L10n.string("space.depth"))
+                .foregroundStyle(.secondary)
+            Slider(
+                value: Binding(
+                    get: { Double(space.depthLimit == 0 ? SpaceModel.maxDepthSetting : space.depthLimit) },
+                    set: {
+                        let value = Int($0.rounded())
+                        space.depthLimit = value >= SpaceModel.maxDepthSetting ? 0 : value
+                    }),
+                in: 1...Double(SpaceModel.maxDepthSetting),
+                step: 1
+            )
+            .controlSize(.small)
+            .frame(width: 110)
+            Text(space.depthLimit == 0 ? L10n.string("space.depth.all") : "\(space.depthLimit)")
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(width: 30, alignment: .leading)
+        }
+        .font(.system(size: 11))
+        .help(L10n.string("space.depth.help"))
+    }
+
+    // MARK: Canvas
+
+    @ViewBuilder private var canvas: some View {
+        if let renderer = model.renderer {
+            TreemapView(
+                model: space,
+                renderer: renderer,
+                state: TreemapViewState(
+                    treeVersion: space.treeVersion,
+                    focus: space.focus,
+                    maxDepth: space.layoutMaxDepth,
+                    selected: space.selected,
+                    searchText: space.searchText,
+                    resetZoomRequest: space.resetZoomRequest
+                )
+            )
+        } else {
+            ContentUnavailableView(
+                L10n.string("status.noMetal"), systemImage: "exclamationmark.triangle",
+                description: Text(L10n.string("status.noMetal.hint")))
+        }
+    }
+
+    @ViewBuilder private var statusOverlay: some View {
+        switch space.phase {
+        case .scanning:
+            StatusCapsule {
+                ProgressView().controlSize(.small)
+                Text(scanText)
+                Button(L10n.string("action.cancel")) { space.cancelScan() }
+                    .buttonStyle(.link)
+            }
+        case .loadingCache:
+            StatusCapsule {
+                ProgressView().controlSize(.small)
+                Text(L10n.string("space.status.loadingCache"))
+            }
+        case .failed(let message):
+            StatusCapsule {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text(message).lineLimit(2)
+                Button(L10n.string("action.retry")) { space.rescan() }
+                    .buttonStyle(.link)
+            }
+        case .ready where space.isFromCache:
+            StatusCapsule {
+                Image(systemName: "clock.arrow.circlepath").foregroundStyle(.secondary)
+                Text(L10n.format("space.status.cached", Format.dateTime(space.cacheDate)))
+                Button(L10n.string("action.rescan")) { space.rescan() }
+                    .buttonStyle(.link)
+            }
+        case .ready where (space.check?.noPermissionDirectories ?? 0) > 0:
+            StatusCapsule {
+                Image(systemName: "lock.fill").foregroundStyle(.orange)
+                Text(L10n.format("space.status.noPermission", Format.count(space.check?.noPermissionDirectories ?? 0)))
+                Button(L10n.string("space.status.details")) {
+                    space.inspectorTab = .check
+                    model.showsInspector = true
+                }
+                .buttonStyle(.link)
+            }
+        case .idle, .ready:
+            EmptyView()
+        }
+    }
+
+    private var scanText: String {
+        let progress = space.progress
+        return L10n.format(
+            "space.status.scanning",
+            Format.count(progress?.files ?? 0),
+            Format.bytes(progress?.allocBytes ?? 0),
+            Format.count(Int(space.filesPerSecond))
+        )
+    }
+}
+
+/// Quiet floating status line at the bottom of the canvas.
+private struct StatusCapsule<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        HStack(spacing: 8) { content }
+            .font(.system(size: 12))
+            .monospacedDigit()
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.regularMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+            .padding(.bottom, 14)
+    }
+}
+
+/// Inspector tabs: details, worth a look, space check.
+struct SpaceInspectorView: View {
+    let model: AppModel
+
+    private var space: SpaceModel { model.space }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker(
+                L10n.string("space.tab.title"),
+                selection: Binding(get: { space.inspectorTab }, set: { space.inspectorTab = $0 })
+            ) {
+                ForEach(SpaceModel.InspectorTab.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(10)
+            Divider()
+            switch space.inspectorTab {
+            case .details: details
+            case .suggestions: suggestions
+            case .check: check
+            }
+        }
+    }
+
+    // MARK: Details
+
+    @ViewBuilder private var details: some View {
+        if let detail = space.selectedDetail ?? space.focusDetail {
+            Form {
+                Section {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(detail.name)
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(3)
+                        Text(detail.info.category.title)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                    row("space.detail.alloc", Format.bytes(detail.info.allocSize))
+                    row("space.detail.logical", Format.bytes(detail.info.logicalSize))
+                    row("space.detail.share", Format.percent(detail.shareOfFocus))
+                    if let parent = detail.shareOfParent {
+                        row("space.detail.shareOfParent", Format.percent(parent))
+                    }
+                    if detail.info.isDirectory {
+                        row("space.detail.files", Format.count(detail.info.fileCount))
+                    }
+                    row("space.detail.modified", Format.dateTime(detail.info.modified))
+                }
+                if !flags(detail.info).isEmpty {
+                    Section(L10n.string("space.detail.flags")) {
+                        ForEach(flags(detail.info), id: \.self) { Text($0).font(.system(size: 12)) }
+                    }
+                }
+                if let path = detail.path {
+                    Section(L10n.string("space.detail.path")) {
+                        Text(path)
+                            .font(.system(size: 11, design: .monospaced))
+                            .textSelection(.enabled)
+                            .lineLimit(5)
+                        HStack {
+                            Button(L10n.string("action.revealInFinder")) { FinderService.reveal(path) }
+                            Button(L10n.string("action.copyPath")) { FinderService.copyPath(path) }
+                            if space.canDrill(into: detail.id) {
+                                Button(L10n.string("action.drillIn")) { space.drill(into: detail.id) }
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+        } else {
+            placeholder("space.inspector.empty", symbol: "rectangle.split.3x3")
+        }
+    }
+
+    private func flags(_ info: CoreNodeInfo) -> [String] {
+        var result: [String] = []
+        if info.isCleanable { result.append(L10n.string("space.flag.cleanable")) }
+        if info.isNoPermission { result.append(L10n.string("space.flag.noPermission")) }
+        if info.isDataless { result.append(L10n.string("space.flag.dataless")) }
+        return result
+    }
+
+    // MARK: Worth a look
+
+    @ViewBuilder private var suggestions: some View {
+        if space.suggestions.isEmpty {
+            placeholder(
+                space.isScanning ? "space.suggestions.waiting" : "space.suggestions.empty", symbol: "lightbulb")
+        } else {
+            List {
+                Section {
+                    ForEach(space.suggestions) { suggestion in
+                        SuggestionRow(suggestion: suggestion) {
+                            if let node = suggestion.nodeIDs.first { space.reveal(node: node) }
+                        }
+                    }
+                } header: {
+                    Text(
+                        L10n.format(
+                            "space.suggestions.header", Format.count(space.suggestions.count),
+                            Format.bytes(space.suggestions.reduce(0) { $0 &+ $1.allocSize })))
+                }
+            }
+            .listStyle(.inset)
+        }
+    }
+
+    // MARK: Space check
+
+    @ViewBuilder private var check: some View {
+        if let check = space.check {
+            Form {
+                Section(L10n.string("space.check.scan")) {
+                    row("space.check.scanned", Format.bytes(check.scannedBytes))
+                    row("space.check.logical", Format.bytes(check.logicalBytes))
+                    row("space.check.files", Format.count(check.files))
+                    row(
+                        "space.check.noPermission",
+                        check.noPermissionDirectories.map { Format.count($0) } ?? "…")
+                }
+                if let volume = check.volume {
+                    Section(L10n.format("space.check.volume", volume.name)) {
+                        row("space.check.total", Format.bytes(volume.totalBytes))
+                        row("space.check.used", Format.bytes(volume.usedBytes))
+                        row("space.check.available", Format.bytes(volume.availableBytes))
+                        row("space.check.purgeable", Format.bytes(volume.purgeableBytes))
+                        if let rest = check.unaccountedBytes {
+                            row("space.check.unaccounted", Format.bytes(rest))
+                        }
+                    }
+                    Section {
+                        Text(L10n.string("space.check.explanation"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if (check.noPermissionDirectories ?? 0) > 0 && model.system.hasFullDiskAccess == false {
+                    Section {
+                        Button(L10n.string("fda.open")) { SystemStatusService.openFullDiskAccessSettings() }
+                    } footer: {
+                        Text(L10n.string("fda.hint")).font(.system(size: 11))
+                    }
+                }
+            }
+            .formStyle(.grouped)
+        } else {
+            placeholder("space.check.empty", symbol: "checklist")
+        }
+    }
+
+    // MARK: Helpers
+
+    private func row(_ key: String, _ value: String) -> some View {
+        LabeledContent(L10n.string(key)) {
+            Text(value)
+                .font(.system(size: 12))
+                .monospacedDigit()
+                .textSelection(.enabled)
+        }
+    }
+
+    private func placeholder(_ key: String, symbol: String) -> some View {
+        ContentUnavailableView(L10n.string(key), systemImage: symbol)
+            .frame(maxHeight: .infinity)
+    }
+}
+
+private struct SuggestionRow: View {
+    let suggestion: CoreSuggestion
+    let locate: () -> Void
+
+    var body: some View {
+        let chinese = L10n.isChinese
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(suggestion.name(chinese: chinese))
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer(minLength: 6)
+                Text(Format.bytes(suggestion.allocSize))
+                    .font(.system(size: 12))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            Text(suggestion.reason(chinese: chinese))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                Text(L10n.string(suggestion.regenerable ? "space.suggestion.regenerable" : "space.suggestion.notRegenerable"))
+                    .font(.system(size: 10, weight: .medium))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        (suggestion.regenerable ? Color.green : Color.orange).opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: 4))
+                Text(L10n.format("space.suggestion.items", Format.count(suggestion.nodeIDs.count)))
+                    .font(.system(size: 10))
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
+                Spacer(minLength: 0)
+                Button(L10n.string("action.locate"), action: locate)
+                    .buttonStyle(.link)
+                    .font(.system(size: 11))
+            }
+            let how = suggestion.regenerateHow(chinese: chinese)
+            if !how.isEmpty {
+                Text(how)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}

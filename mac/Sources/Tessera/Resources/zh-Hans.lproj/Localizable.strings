@@ -1,14 +1,217 @@
 /* 窗口与应用标题 */
 "app.title" = "方寸";
 
-/* 信息条状态 */
+/* 状态 */
 "status.demo" = "演示数据";
 "status.noMetal" = "未找到可用的 Metal 设备";
+"status.noMetal.hint" = "树图需要 Metal 才能绘制。";
 "status.coreUnavailable" = "核心初始化失败";
 
-/* 信息条统计 */
+/* M0 信息条统计（保留） */
 "stat.abi" = "ABI";
 "stat.nodes" = "节点";
 "stat.rects" = "矩形";
 "stat.device" = "设备";
 "stat.device.none" = "无";
+
+/* 板块与侧栏 */
+"section.apps" = "应用";
+"section.space" = "空间";
+"section.permissions" = "权限";
+"sidebar.group" = "方寸";
+"sidebar.capacity" = "已用 %@ · 可用 %@";
+
+/* 命令 */
+"command.find" = "搜索";
+"command.go" = "前往";
+"command.toggleInspector" = "显示或隐藏检视器";
+
+/* 外观 */
+"appearance.title" = "外观";
+"appearance.system" = "跟随系统";
+"appearance.dark" = "深色";
+"appearance.light" = "浅色";
+
+/* 搜索 */
+"search.placeholder.apps" = "搜索名称、发布者、证书、Bundle ID、路径";
+"search.placeholder.space" = "在当前视图中搜索名称";
+
+/* 通用操作 */
+"action.revealInFinder" = "在访达中显示";
+"action.showInSpace" = "在空间树图中查看占用";
+"action.copyPath" = "复制路径";
+"action.drillIn" = "钻入";
+"action.goUp" = "返回上一级";
+"action.back" = "后退";
+"action.forward" = "前进";
+"action.resetZoom" = "缩放复位";
+"action.rescan" = "重新扫描";
+"action.cancel" = "取消";
+"action.retry" = "重试";
+"action.locate" = "定位";
+
+/* 应用：表格列 */
+"apps.column.name" = "程序名";
+"apps.column.size" = "大小";
+"apps.column.version" = "版本";
+"apps.column.publisher" = "发布者";
+"apps.column.certificate" = "证书";
+"apps.column.installDate" = "安装日期";
+"apps.column.installPath" = "安装位置";
+"apps.column.lastUsed" = "上次使用";
+"apps.column.installSource" = "安装来源";
+"apps.column.teamID" = "Team ID";
+"apps.column.bundleID" = "Bundle ID";
+"apps.column.architecture" = "架构";
+"apps.column.modifiedDate" = "修改日期";
+"apps.column.minOS" = "最低系统";
+
+/* 应用：签名、来源、架构 */
+"apps.signing.apple" = "Apple";
+"apps.signing.appStore" = "App Store";
+"apps.signing.developerID" = "Developer ID";
+"apps.signing.development" = "开发证书";
+"apps.signing.selfSigned" = "自签名";
+"apps.signing.adHoc" = "临时签名";
+"apps.signing.unsigned" = "未签名";
+"apps.source.apple" = "Apple 系统";
+"apps.source.appStore" = "App Store";
+"apps.source.homebrew" = "Homebrew";
+"apps.source.manual" = "普通安装";
+"apps.arch.appleSilicon" = "Apple 芯片";
+"apps.arch.universal" = "通用";
+"apps.arch.intel" = "Intel";
+"apps.arch.unknown" = "未知";
+
+/* 应用：顶栏与状态 */
+"apps.filter.title" = "来源";
+"apps.filter.all" = "全部";
+"apps.filter.thirdParty" = "第三方";
+"apps.filter.apple" = "Apple";
+"apps.filter.appStore" = "App Store";
+"apps.filter.homebrew" = "Homebrew";
+"apps.filter.unsigned" = "未签名";
+"apps.includeSystem" = "包含系统应用";
+"apps.columns" = "列";
+"apps.columns.help" = "选择要显示的列，也可在表头右键";
+"apps.columns.reset" = "恢复默认列";
+"apps.reload" = "重新读取应用";
+"apps.loading" = "正在读取应用…";
+"apps.loading.progress" = "正在读取应用 %@ / %@";
+"apps.subtitle" = "%@ 个应用 · %@";
+"apps.status.shown" = "显示 %@ / %@ 个";
+"apps.status.size" = "合计 %@";
+"apps.status.thirdParty" = "第三方 %@";
+"apps.status.homebrew" = "Homebrew %@";
+"apps.status.unsigned" = "未签名 %@";
+"apps.empty.title" = "没有匹配的应用";
+"apps.empty.message" = "换个关键词，或把来源筛选切回「全部」。";
+
+/* 应用：检视器 */
+"apps.inspector.empty" = "未选择应用";
+"apps.inspector.emptyHint" = "在表格中选中一行，查看完整元数据。";
+"apps.inspector.signing" = "代码签名";
+"apps.inspector.signingKind" = "签名类型";
+"apps.inspector.bundle" = "应用包";
+"apps.inspector.dates" = "日期";
+
+/* 空间：位置 */
+"space.location.home" = "主目录";
+"space.location.startupDisk" = "启动盘";
+"space.location.code" = "代码目录";
+"space.location.demo" = "演示数据";
+"space.location.choose" = "选择文件夹…";
+"space.location.choosePrompt" = "扫描";
+"space.location.help" = "选择扫描位置";
+
+/* 空间：顶栏 */
+"space.depth" = "深度";
+"space.depth.all" = "全部";
+"space.depth.help" = "当前焦点以下显示的层数";
+
+/* 空间：状态 */
+"space.status.scanning" = "已扫描 %@ 个文件 · %@ · %@ 个/秒";
+"space.status.loadingCache" = "正在载入上次结果…";
+"space.status.cached" = "显示 %@ 的缓存结果，变化会自动刷新";
+"space.status.noPermission" = "%@ 个目录无权限读取";
+"space.status.details" = "查看";
+"space.error.start" = "无法开始扫描这个位置";
+"space.error.generic" = "扫描失败";
+
+/* 空间：检视器 */
+"space.tab.title" = "检视器";
+"space.tab.details" = "详情";
+"space.tab.suggestions" = "值得一看";
+"space.tab.check" = "空间核对";
+"space.inspector.empty" = "暂无数据";
+"space.detail.alloc" = "占用";
+"space.detail.logical" = "逻辑大小";
+"space.detail.share" = "占当前视图";
+"space.detail.shareOfParent" = "占上级目录";
+"space.detail.files" = "文件数";
+"space.detail.modified" = "修改时间";
+"space.detail.flags" = "标记";
+"space.detail.path" = "路径";
+"space.files" = "%@ 个文件";
+"space.flag.cleanable" = "可清理";
+"space.flag.noPermission" = "无权限";
+"space.flag.dataless" = "iCloud 占位文件（按 0 计）";
+"space.suggestions.header" = "%@ 组 · %@";
+"space.suggestions.empty" = "没有命中规则的项目";
+"space.suggestions.waiting" = "扫描完成后给出建议";
+"space.suggestion.regenerable" = "可重新生成";
+"space.suggestion.notRegenerable" = "不可重新生成";
+"space.suggestion.items" = "%@ 项";
+"space.check.scan" = "本次扫描";
+"space.check.scanned" = "已扫描占用";
+"space.check.logical" = "逻辑大小";
+"space.check.files" = "文件数";
+"space.check.noPermission" = "无权限目录";
+"space.check.volume" = "卷「%@」";
+"space.check.total" = "总容量";
+"space.check.used" = "已用";
+"space.check.available" = "可用";
+"space.check.purgeable" = "可清除空间";
+"space.check.unaccounted" = "未计入本次扫描";
+"space.check.explanation" = "「未计入」包括扫描位置以外的文件、系统卷、APFS 本地快照与系统保留空间；无权限目录的内容也不计入。";
+"space.check.empty" = "扫描后显示核对结果";
+
+/* 树图 */
+"treemap.aggregate" = "其余 %@ 项";
+"treemap.aggregate.note" = "过小的块已合并";
+"treemap.focus.note" = "当前视图";
+
+/* 类别 */
+"category.code" = "代码";
+"category.build" = "构建产物";
+"category.cache" = "缓存";
+"category.toolchain" = "工具链";
+"category.application" = "应用";
+"category.media" = "媒体";
+"category.document" = "文档";
+"category.sync" = "同步盘";
+"category.system" = "系统";
+"category.other" = "其他";
+
+/* 完全磁盘访问权限 */
+"fda.granted" = "已获得完全磁盘访问权限";
+"fda.missing" = "未获得完全磁盘访问权限";
+"fda.checking" = "正在检测权限…";
+"fda.open" = "去开启";
+"fda.recheck" = "重新检测";
+"fda.hint" = "在「系统设置 › 隐私与安全性 › 完全磁盘访问权限」中允许方寸，然后重新扫描。";
+"fda.card.granted" = "完全磁盘访问权限已开启";
+"fda.card.grantedBody" = "方寸可以读取整个启动盘，空间核对与权限审计都能得到完整结果。";
+"fda.card.missing" = "需要完全磁盘访问权限";
+"fda.card.missingBody" = "没有这项权限时，方寸只能扫描你可读的部分，并会标出缺了哪些目录。权限审计（读取 TCC 数据库）必须先开启它。方寸只读，不会修改任何系统设置。";
+
+/* 权限板块 */
+"permissions.title" = "权限审计";
+"permissions.subtitle" = "v0.3 提供";
+"permissions.intro" = "只读查看各应用获得的隐私权限，找出已卸载应用留下的孤儿授权和长期不用却拥有高危权限的应用。清理只通过 tccutil reset，不写 TCC 数据库。";
+"permissions.roadmap.title" = "计划内容";
+"permissions.roadmap.1" = "按应用和按权限两个角度查看完全磁盘访问、辅助功能、屏幕录制、输入监控等授权";
+"permissions.roadmap.2" = "识别孤儿授权与长期未使用的高危授权";
+"permissions.roadmap.3" = "卸载应用时联动重置其授权";
+"permissions.inspector" = "权限审计尚未提供";
+"permissions.inspector.hint" = "当前版本只检测完全磁盘访问权限。";

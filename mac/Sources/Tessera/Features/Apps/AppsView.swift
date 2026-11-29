@@ -1,0 +1,213 @@
+import AppKit
+import SwiftUI
+
+/// «Apps» section: the default main view, a native multi-column inventory.
+struct AppsView: View {
+    let model: AppModel
+
+    private var apps: AppsModel { model.apps }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            ZStack {
+                AppsTableView(
+                    model: apps,
+                    listVersion: apps.listVersion,
+                    columns: apps.columns,
+                    sortColumn: apps.query.sortColumn,
+                    ascending: apps.query.ascending,
+                    selectedID: apps.selectedID,
+                    onShowInSpace: { model.showInSpace(path: $0.path) }
+                )
+                overlay
+            }
+            Divider()
+            statusBar
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Picker(
+                L10n.string("apps.filter.title"),
+                selection: Binding(get: { apps.query.source }, set: { apps.query.source = $0 })
+            ) {
+                ForEach(AppSourceFilter.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+
+            Toggle(
+                L10n.string("apps.includeSystem"),
+                isOn: Binding(get: { apps.includeSystemApps }, set: { apps.includeSystemApps = $0 })
+            )
+            .toggleStyle(.checkbox)
+            .controlSize(.small)
+
+            Spacer(minLength: 8)
+
+            Menu {
+                ForEach(AppColumn.allCases) { column in
+                    Toggle(
+                        column.title,
+                        isOn: Binding(
+                            get: { apps.columns.isVisible(column) },
+                            set: { apps.setColumn(column, visible: $0) })
+                    )
+                    .disabled(!column.isHideable)
+                }
+                Divider()
+                Button(L10n.string("apps.columns.reset")) { apps.resetColumns() }
+            } label: {
+                Label(L10n.string("apps.columns"), systemImage: "tablecells")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help(L10n.string("apps.columns.help"))
+
+            Button {
+                apps.reload()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(.borderless)
+            .disabled(apps.isLoading)
+            .help(L10n.string("apps.reload"))
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 40)
+    }
+
+    @ViewBuilder private var overlay: some View {
+        if apps.records.isEmpty && apps.isLoading {
+            VStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(loadingText)
+                    .font(.system(size: 12))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+        } else if apps.visibleRecords.isEmpty && !apps.records.isEmpty {
+            ContentUnavailableView(
+                L10n.string("apps.empty.title"),
+                systemImage: "magnifyingglass",
+                description: Text(L10n.string("apps.empty.message"))
+            )
+        }
+    }
+
+    private var loadingText: String {
+        let progress = apps.loadProgress
+        return progress.total > 0
+            ? L10n.format("apps.loading.progress", Format.count(progress.done), Format.count(progress.total))
+            : L10n.string("apps.loading")
+    }
+
+    private var statusBar: some View {
+        let all = apps.summary
+        let shown = apps.visibleSummary
+        return HStack(spacing: 14) {
+            Text(L10n.format("apps.status.shown", Format.count(shown.count), Format.count(all.count)))
+            Text(L10n.format("apps.status.size", Format.bytes(shown.totalBytes)))
+            Spacer(minLength: 8)
+            Text(L10n.format("apps.status.thirdParty", Format.count(all.thirdParty)))
+            Text(L10n.format("apps.status.homebrew", Format.count(all.homebrew)))
+            Text(L10n.format("apps.status.unsigned", Format.count(all.unsigned)))
+                .foregroundStyle(all.unsigned > 0 ? Color.orange : Color.secondary)
+            if apps.isLoading && !apps.records.isEmpty {
+                ProgressView().controlSize(.mini)
+            }
+        }
+        .font(.system(size: 11))
+        .monospacedDigit()
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .padding(.horizontal, 14)
+        .frame(height: 26)
+    }
+}
+
+/// Inspector for the selected application.
+struct AppInspectorView: View {
+    let model: AppModel
+
+    var body: some View {
+        if let record = model.apps.selectedRecord {
+            content(record)
+        } else {
+            ContentUnavailableView(
+                L10n.string("apps.inspector.empty"),
+                systemImage: "square.grid.2x2",
+                description: Text(L10n.string("apps.inspector.emptyHint"))
+            )
+        }
+    }
+
+    private func content(_ record: AppRecord) -> some View {
+        Form {
+            Section {
+                HStack(spacing: 12) {
+                    Image(nsImage: model.apps.icon(for: record))
+                        .resizable()
+                        .frame(width: 48, height: 48)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(record.name)
+                            .font(.system(size: 15, weight: .semibold))
+                            .lineLimit(2)
+                        Text(Format.orDash(record.version))
+                            .font(.system(size: 12))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 4)
+                row("apps.column.size", Format.bytes(record.sizeBytes), mono: true)
+                row("apps.column.publisher", Format.orDash(record.publisher))
+            }
+            Section(L10n.string("apps.inspector.signing")) {
+                row("apps.inspector.signingKind", record.signingKind.title)
+                row("apps.column.certificate", Format.orDash(record.certificate))
+                row("apps.column.teamID", Format.orDash(record.teamID), mono: true)
+            }
+            Section(L10n.string("apps.inspector.bundle")) {
+                row("apps.column.bundleID", Format.orDash(record.bundleID), mono: true)
+                row("apps.column.architecture", record.architecture.title)
+                row("apps.column.minOS", Format.orDash(record.minOS), mono: true)
+                row("apps.column.installSource", record.installSource.title)
+            }
+            Section(L10n.string("apps.inspector.dates")) {
+                row("apps.column.installDate", Format.dateTime(record.installDate), mono: true)
+                row("apps.column.modifiedDate", Format.dateTime(record.modifiedDate), mono: true)
+                row("apps.column.lastUsed", Format.dateTime(record.lastUsedDate), mono: true)
+            }
+            Section(L10n.string("apps.column.installPath")) {
+                Text(record.path)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textSelection(.enabled)
+                    .lineLimit(4)
+                HStack {
+                    Button(L10n.string("action.revealInFinder")) { FinderService.reveal(record.path) }
+                    Button(L10n.string("action.showInSpace")) { model.showInSpace(path: record.path) }
+                }
+                .controlSize(.small)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func row(_ key: String, _ value: String, mono: Bool = false) -> some View {
+        LabeledContent(L10n.string(key)) {
+            Text(value)
+                .font(.system(size: 12))
+                .monospacedDigit()
+                .fontDesign(mono ? .monospaced : .default)
+                .textSelection(.enabled)
+                .multilineTextAlignment(.trailing)
+                .lineLimit(3)
+        }
+    }
+}

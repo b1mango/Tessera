@@ -10,12 +10,13 @@ struct TesseraApp: App {
 
     var body: some Scene {
         WindowGroup(L10n.string("app.title")) {
-            ContentView(model: model)
-                .frame(minWidth: 760, minHeight: 480)
-                .preferredColorScheme(.dark)
+            RootView(model: model)
+                .frame(minWidth: 980, minHeight: 600)
         }
-        .defaultSize(width: 1100, height: 720)
+        .defaultSize(width: 1360, height: 840)
         .windowResizability(.contentMinSize)
+        .windowToolbarStyle(.unified)
+        .commands { TesseraCommands(model: model) }
     }
 }
 
@@ -38,51 +39,279 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-struct ContentView: View {
+/// Menu commands: ⌘F search, ⌘1–3 sections, inspector, appearance, navigation.
+struct TesseraCommands: Commands {
     let model: AppModel
 
-    var body: some View {
-        VStack(spacing: 0) {
-            InfoBar(model: model)
-            Divider()
-            TreemapView(model: model)
+    var body: some Commands {
+        CommandGroup(after: .textEditing) {
+            Button(L10n.string("command.find")) { model.requestSearchFocus() }
+                .keyboardShortcut("f", modifiers: .command)
         }
-        .background(Color(red: 0.102, green: 0.110, blue: 0.122))
+        CommandGroup(before: .toolbar) {
+            ForEach(Array(AppSection.allCases.enumerated()), id: \.element) { index, section in
+                Button(section.title) { model.section = section }
+                    .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+            }
+            Divider()
+            Button(L10n.string("command.toggleInspector")) { model.showsInspector.toggle() }
+                .keyboardShortcut("i", modifiers: [.command, .option])
+            Menu(L10n.string("appearance.title")) {
+                ForEach(AppearanceMode.allCases) { mode in
+                    Button(mode.title) { model.appearance = mode }
+                }
+            }
+            Divider()
+        }
+        CommandMenu(L10n.string("command.go")) {
+            Button(L10n.string("action.back")) { model.space.goBack() }
+                .keyboardShortcut("[", modifiers: .command)
+            Button(L10n.string("action.forward")) { model.space.goForward() }
+                .keyboardShortcut("]", modifiers: .command)
+            Button(L10n.string("action.goUp")) { model.space.goUp() }
+                .keyboardShortcut(.upArrow, modifiers: .command)
+            Divider()
+            Button(L10n.string("action.resetZoom")) { model.space.resetZoom() }
+                .keyboardShortcut("0", modifiers: .command)
+            Button(L10n.string("action.rescan")) { model.space.rescan() }
+                .keyboardShortcut("r", modifiers: .command)
+        }
     }
 }
 
-private struct InfoBar: View {
+/// Native window: sidebar (220pt), section content, collapsible inspector (300pt).
+struct RootView: View {
     let model: AppModel
 
     var body: some View {
-        HStack(spacing: 16) {
-            Text(L10n.string("app.title"))
-                .font(.system(size: 13, weight: .semibold))
-            Text(statusText)
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 16)
-            stat("stat.abi", "\(model.abiVersion)")
-            stat("stat.nodes", "\(model.nodeCount)")
-            stat("stat.rects", "\(model.rectCount)")
-            stat("stat.device", model.deviceName ?? L10n.string("stat.device.none"))
+        NavigationSplitView {
+            SidebarView(model: model)
+                .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 280)
+        } detail: {
+            detail
+                .navigationTitle(model.section.title)
+                .navigationSubtitle(subtitle)
+                .inspector(isPresented: Binding(get: { model.showsInspector }, set: { model.showsInspector = $0 })) {
+                    inspector
+                        .inspectorColumnWidth(min: 260, ideal: 300, max: 420)
+                }
+                .toolbar { toolbar }
         }
-        .font(.system(size: 11))
-        .lineLimit(1)
+        .onAppear { model.start() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.system.refresh()
+        }
+    }
+
+    @ViewBuilder private var detail: some View {
+        switch model.section {
+        case .apps: AppsView(model: model)
+        case .space: SpaceView(model: model)
+        case .permissions: PermissionsView(model: model)
+        }
+    }
+
+    @ViewBuilder private var inspector: some View {
+        switch model.section {
+        case .apps: AppInspectorView(model: model)
+        case .space: SpaceInspectorView(model: model)
+        case .permissions: PermissionsInspectorView(model: model)
+        }
+    }
+
+    private var subtitle: String {
+        switch model.section {
+        case .apps:
+            let summary = model.apps.summary
+            return model.apps.isLoading && summary.count == 0
+                ? L10n.string("apps.loading")
+                : L10n.format("apps.subtitle", Format.count(summary.count), Format.bytes(summary.totalBytes))
+        case .space:
+            return model.space.location.title
+        case .permissions:
+            return L10n.string("permissions.subtitle")
+        }
+    }
+
+    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            Menu {
+                Picker(
+                    L10n.string("appearance.title"),
+                    selection: Binding(get: { model.appearance }, set: { model.appearance = $0 })
+                ) {
+                    ForEach(AppearanceMode.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.inline)
+            } label: {
+                Label(L10n.string("appearance.title"), systemImage: "circle.lefthalf.filled")
+            }
+            .help(L10n.string("appearance.title"))
+        }
+        ToolbarItem(placement: .primaryAction) {
+            SearchField(
+                text: Binding(get: { model.searchText }, set: { model.searchText = $0 }),
+                placeholder: model.searchPlaceholder,
+                focusRequest: model.searchFocusRequest
+            )
+            .frame(width: 240)
+            .disabled(model.section == .permissions)
+        }
+        ToolbarItem(placement: .primaryAction) {
+            Button {
+                model.showsInspector.toggle()
+            } label: {
+                Label(L10n.string("command.toggleInspector"), systemImage: "sidebar.right")
+            }
+            .help(L10n.string("command.toggleInspector"))
+        }
+    }
+}
+
+/// Sidebar navigation with the startup-disk capacity bar and FDA state.
+struct SidebarView: View {
+    let model: AppModel
+
+    var body: some View {
+        List(selection: Binding<AppSection?>(get: { model.section }, set: { if let s = $0 { model.section = s } })) {
+            Section(L10n.string("sidebar.group")) {
+                ForEach(AppSection.allCases) { section in
+                    Label(section.title, systemImage: section.symbol)
+                        .tag(section)
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            SidebarFooter(system: model.system)
+        }
+    }
+}
+
+private struct SidebarFooter: View {
+    let system: SystemStatusModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let volume = system.startupVolume {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Image(systemName: "internaldrive")
+                            .foregroundStyle(.secondary)
+                        Text(volume.name)
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(Format.percent(volume.usedFraction))
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    CapacityBar(fraction: volume.usedFraction)
+                    Text(L10n.format("sidebar.capacity", Format.bytes(volume.usedBytes), Format.bytes(volume.availableBytes)))
+                        .font(.system(size: 10.5))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(fdaColor)
+                    .frame(width: 7, height: 7)
+                Text(fdaText)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                if system.hasFullDiskAccess == false {
+                    Button(L10n.string("fda.open")) { SystemStatusService.openFullDiskAccessSettings() }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11))
+                }
+            }
+        }
         .padding(.horizontal, 14)
-        .frame(height: 30)
-        .background(.bar)
+        .padding(.vertical, 12)
     }
 
-    private var statusText: String {
-        if !model.isCoreReady { return L10n.string("status.coreUnavailable") }
-        if model.deviceName == nil { return L10n.string("status.noMetal") }
-        return L10n.string("status.demo")
-    }
-
-    private func stat(_ key: String, _ value: String) -> some View {
-        HStack(spacing: 4) {
-            Text(L10n.string(key)).foregroundStyle(.tertiary)
-            Text(value).monospacedDigit().foregroundStyle(.secondary)
+    private var fdaColor: Color {
+        switch system.hasFullDiskAccess {
+        case true?: .green
+        case false?: .orange
+        case nil: .secondary
         }
+    }
+
+    private var fdaText: String {
+        switch system.hasFullDiskAccess {
+        case true?: L10n.string("fda.granted")
+        case false?: L10n.string("fda.missing")
+        case nil: L10n.string("fda.checking")
+        }
+    }
+}
+
+/// Thin used/total bar; accent until 90 %, then orange.
+struct CapacityBar: View {
+    let fraction: Double
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.10))
+                Capsule()
+                    .fill(fraction > 0.9 ? Color.orange : Color.accentColor)
+                    .frame(width: max(3, proxy.size.width * min(max(fraction, 0), 1)))
+            }
+        }
+        .frame(height: 5)
+    }
+}
+
+/// `NSSearchField` with live updates; takes focus when `focusRequest` changes (⌘F).
+struct SearchField: NSViewRepresentable {
+    let text: Binding<String>
+    let placeholder: String
+    let focusRequest: Int
+
+    func makeCoordinator() -> SearchFieldCoordinator {
+        SearchFieldCoordinator(text: text)
+    }
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let field = NSSearchField()
+        field.delegate = context.coordinator
+        field.sendsSearchStringImmediately = true
+        field.sendsWholeSearchString = false
+        field.controlSize = .regular
+        field.focusRingType = .default
+        context.coordinator.lastFocusRequest = focusRequest
+        return field
+    }
+
+    func updateNSView(_ field: NSSearchField, context: Context) {
+        context.coordinator.text = text
+        if field.stringValue != text.wrappedValue { field.stringValue = text.wrappedValue }
+        if field.placeholderString != placeholder { field.placeholderString = placeholder }
+        if context.coordinator.lastFocusRequest != focusRequest {
+            context.coordinator.lastFocusRequest = focusRequest
+            field.window?.makeFirstResponder(field)
+        }
+    }
+}
+
+@MainActor
+final class SearchFieldCoordinator: NSObject, NSSearchFieldDelegate {
+    var text: Binding<String>
+    var lastFocusRequest = 0
+
+    init(text: Binding<String>) {
+        self.text = text
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        guard let field = notification.object as? NSSearchField else { return }
+        text.wrappedValue = field.stringValue
     }
 }

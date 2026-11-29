@@ -34,12 +34,25 @@ static_assert(__builtin_offsetof(Uniforms, pan) == 16, "Uniforms.pan offset");
 static_assert(__builtin_offsetof(Uniforms, hoveredNode) == 24, "Uniforms.hoveredNode offset");
 static_assert(__builtin_offsetof(Uniforms, reserved) == 28, "Uniforms.reserved offset");
 
+// Must match Renderer.Theme (48 bytes). canvas.w is 1 for the dark theme.
+struct Theme {
+    float4 canvas;
+    float4 accent;
+    uint selectedNode;  // TsRect.node with the selection ring, 0xFFFFFFFF = none
+    uint options;
+    float2 reserved;
+};
+static_assert(sizeof(Theme) == 48, "Theme must be 48 bytes");
+static_assert(__builtin_offsetof(Theme, selectedNode) == 32, "Theme.selectedNode offset");
+
 constant uint kFlagDir = 1u << 0;
 constant uint kFlagCleanable = 1u << 1;
 constant uint kFlagSelected = 1u << 2;
-
-constant float3 kCanvas = float3(0.102, 0.110, 0.122);
-constant float3 kAccent = float3(0.400, 0.690, 1.000);
+constant uint kFlagAggregate = 1u << 3;
+constant uint kFlagNoPermission = 1u << 4;
+constant uint kFlagDataless = 1u << 5;
+constant uint kFlagMatch = 1u << 6;   // Swift-side: matches the search
+constant uint kFlagDimmed = 1u << 7;  // Swift-side: dimmed by the search
 
 // Low-saturation hues with roughly even lightness.
 constant float3 kPalette[10] = {
@@ -105,9 +118,14 @@ static float rounded_box(float2 p, float2 half_size, float radius) {
 }
 
 fragment float4 treemap_fragment(VertexOut in [[stage_in]],
-                                 constant Uniforms &u [[buffer(0)]]) {
+                                 constant Uniforms &u [[buffer(0)]],
+                                 constant Theme &t [[buffer(1)]]) {
     bool is_dir = (in.flags & kFlagDir) != 0;
     bool is_root = in.depth == 0;
+    bool is_aggregate = (in.flags & kFlagAggregate) != 0;
+    bool dark = t.canvas.w > 0.5;
+    float3 kCanvas = t.canvas.rgb;
+    float3 kAccent = t.accent.rgb;
     float px = 1.0 / max(u.scale, 1.0);  // one device pixel in points
 
     float inset = is_root ? 0.0 : (is_dir ? 0.5 : 0.75);
@@ -120,9 +138,20 @@ fragment float4 treemap_fragment(VertexOut in [[stage_in]],
     }
 
     float3 base = kPalette[in.color % 10u];
+    if (!dark) {
+        // Light theme: same hues, lifted so dark labels stay legible.
+        base = mix(base, float3(1.0), 0.22);
+    }
     float3 rgb;
     if (is_root) {
-        rgb = mix(kCanvas, float3(1.0), 0.015);
+        rgb = dark ? mix(kCanvas, float3(1.0), 0.015) : mix(kCanvas, float3(0.0), 0.015);
+    } else if (is_aggregate) {
+        // «N more items»: muted fill with a fine dot grid.
+        float3 fill = mix(kCanvas, base, dark ? 0.32 : 0.40);
+        float cell = 4.0 * u.scale;
+        float2 g = fract(in.position.xy / cell) - 0.5;
+        float dots = clamp(1.6 - length(g) * cell, 0.0, 1.0);
+        rgb = mix(fill, dark ? float3(1.0) : float3(0.0), 0.10 * dots);
     } else if (is_dir) {
         float3 fill = mix(kCanvas, base, 0.18);
         float3 border = mix(kCanvas, base, 0.50);
@@ -131,6 +160,18 @@ fragment float4 treemap_fragment(VertexOut in [[stage_in]],
         rgb = mix(fill, border, edge);
     } else {
         rgb = base;
+    }
+
+    if ((in.flags & kFlagNoPermission) != 0) {
+        // Unreadable directory: desaturated with sparse cross-hatching.
+        float period = 6.0 * u.scale;
+        float a = abs(fract((in.position.x + in.position.y) / period) - 0.5);
+        float b = abs(fract((in.position.x - in.position.y) / period) - 0.5);
+        float hatch = clamp(1.5 - min(a, b) * period, 0.0, 1.0);
+        rgb = mix(mix(rgb, kCanvas, 0.45), dark ? float3(0.0) : float3(0.35), 0.35 * hatch);
+    }
+    if ((in.flags & kFlagDataless) != 0) {
+        rgb = mix(rgb, kCanvas, 0.55);  // iCloud placeholder: counted as 0 bytes
     }
 
     if ((in.flags & kFlagCleanable) != 0) {
@@ -142,17 +183,25 @@ fragment float4 treemap_fragment(VertexOut in [[stage_in]],
         rgb = mix(rgb, float3(1.0), 0.16 * stripe);
     }
 
-    bool hovered = !is_root && in.node == u.hoveredNode;
-    bool selected = (in.flags & kFlagSelected) != 0;
-    if (hovered && !is_dir) {
-        rgb = mix(rgb, float3(1.0), 0.10);
+    if ((in.flags & kFlagDimmed) != 0) {
+        rgb = mix(rgb, kCanvas, 0.72);
     }
-    if (selected || hovered) {
+
+    bool hovered = !is_root && !is_aggregate && in.node == u.hoveredNode;
+    bool selected = (in.flags & kFlagSelected) != 0 ||
+                    (!is_root && !is_aggregate && in.node == t.selectedNode);
+    bool matched = (in.flags & kFlagMatch) != 0;
+    if (hovered && !is_dir) {
+        rgb = mix(rgb, float3(1.0), dark ? 0.10 : 0.18);
+    }
+    if (selected || hovered || matched) {
         // Inner stroke hugging the rounded edge, anti-aliased over one pixel.
         float stroke = selected ? 2.0 : 1.5;
         float ring = clamp((d + stroke) / px + 0.5, 0.0, 1.0);
-        float3 tint = selected ? kAccent : float3(1.0);
-        rgb = mix(rgb, tint, ring * (selected ? 1.0 : 0.9));
+        float3 hover_tint = dark ? float3(1.0) : float3(0.08);
+        float3 tint = (selected || matched) ? kAccent : hover_tint;
+        float strength = selected ? 1.0 : (hovered ? 0.9 : 0.75);
+        rgb = mix(rgb, tint, ring * strength);
     }
 
     return float4(rgb, coverage);

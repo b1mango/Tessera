@@ -1,0 +1,424 @@
+import CoreServices
+import Foundation
+import Security
+
+/// How an application bundle is code-signed.
+enum AppSigningKind: String, Sendable, CaseIterable, Comparable {
+    case apple, appStore, developerID, development, selfSigned, adHoc, unsigned
+
+    var title: String { L10n.string("apps.signing.\(rawValue)") }
+
+    /// Trust order used for sorting: Apple first, unsigned last.
+    private var rank: Int { Self.allCases.firstIndex(of: self) ?? 0 }
+    static func < (lhs: Self, rhs: Self) -> Bool { lhs.rank < rhs.rank }
+}
+
+/// Where an application came from.
+enum AppInstallSource: String, Sendable, CaseIterable, Comparable {
+    case apple, appStore, homebrew, manual
+
+    var title: String { L10n.string("apps.source.\(rawValue)") }
+
+    private var rank: Int { Self.allCases.firstIndex(of: self) ?? 0 }
+    static func < (lhs: Self, rhs: Self) -> Bool { lhs.rank < rhs.rank }
+}
+
+/// CPU slices found in the main executable.
+enum AppArchitecture: String, Sendable, CaseIterable, Comparable {
+    case appleSilicon, universal, intel, unknown
+
+    var title: String { L10n.string("apps.arch.\(rawValue)") }
+
+    private var rank: Int { Self.allCases.firstIndex(of: self) ?? 0 }
+    static func < (lhs: Self, rhs: Self) -> Bool { lhs.rank < rhs.rank }
+}
+
+/// Native metadata of one `.app` bundle. Icons are loaded separately on the
+/// main actor because `NSImage` is not `Sendable`.
+struct AppRecord: Sendable, Identifiable, Hashable {
+    var id: String { path }
+
+    var path: String
+    var name: String
+    var sizeBytes: UInt64
+    var version: String
+    var bundleID: String
+    var minOS: String
+    var publisher: String
+    /// Leaf certificate common name; empty for ad-hoc or unsigned code.
+    var certificate: String
+    var signingKind: AppSigningKind
+    var teamID: String
+    var installDate: Date?
+    var modifiedDate: Date?
+    var lastUsedDate: Date?
+    var installSource: AppInstallSource
+    var architecture: AppArchitecture
+    /// Lives under `/System/Applications`.
+    var isSystemLocation: Bool
+
+    var url: URL { URL(fileURLWithPath: path) }
+    var isApple: Bool { installSource == .apple || signingKind == .apple }
+    /// Certificate column text: the signing kind, which the inspector expands.
+    var certificateSummary: String { signingKind.title }
+    var installLocation: String { (path as NSString).deletingLastPathComponent }
+}
+
+/// Signing facts read through the Security framework.
+struct AppSigningInfo: Sendable, Equatable {
+    var kind: AppSigningKind
+    var certificate: String
+    var teamID: String
+    /// Organization parsed from the certificate, when it names one.
+    var organization: String?
+}
+
+/// Scans application folders off the main thread.
+struct AppInventoryService: Sendable {
+    struct Options: Sendable, Equatable {
+        var includeSystem = false
+        /// Overrides the standard folders (tests).
+        var roots: [URL]?
+        var maxConcurrency = 8
+    }
+
+    static func defaultRoots(includeSystem: Bool) -> [URL] {
+        var roots = [
+            URL(fileURLWithPath: "/Applications"),
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications"),
+        ]
+        if includeSystem {
+            roots.append(URL(fileURLWithPath: "/System/Applications"))
+        }
+        return roots
+    }
+
+    /// Reads every bundle concurrently. `progress` receives (done, total).
+    func scan(
+        options: Options = Options(),
+        progress: @escaping @Sendable (Int, Int) -> Void = { _, _ in }
+    ) async -> [AppRecord] {
+        let roots = options.roots ?? Self.defaultRoots(includeSystem: options.includeSystem)
+        let bundles = Self.appBundles(in: roots)
+        let casks = Self.homebrewCaskApps()
+        let total = bundles.count
+        progress(0, total)
+        return await withTaskGroup(of: AppRecord?.self) { group in
+            var iterator = bundles.makeIterator()
+            var results: [AppRecord] = []
+            results.reserveCapacity(total)
+            for _ in 0..<max(1, options.maxConcurrency) {
+                guard let url = iterator.next() else { break }
+                group.addTask { Self.record(for: url, caskApps: casks) }
+            }
+            var done = 0
+            for await record in group {
+                done += 1
+                if let record { results.append(record) }
+                if done % 4 == 0 || done == total { progress(done, total) }
+                if let url = iterator.next() {
+                    group.addTask { Self.record(for: url, caskApps: casks) }
+                }
+            }
+            return results.sorted { $0.sizeBytes > $1.sizeBytes }
+        }
+    }
+
+    // MARK: Discovery
+
+    /// `.app` bundles directly in each root, plus one level of plain subfolders
+    /// (for example `/Applications/Utilities`). Duplicates are dropped.
+    static func appBundles(in roots: [URL]) -> [URL] {
+        let fm = FileManager.default
+        var seen = Set<String>()
+        var result: [URL] = []
+        func add(_ url: URL) {
+            let key = url.standardizedFileURL.path
+            if seen.insert(key).inserted { result.append(url.standardizedFileURL) }
+        }
+        for root in roots {
+            guard let items = try? fm.contentsOfDirectory(
+                at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+            else { continue }
+            for item in items {
+                if item.pathExtension == "app" {
+                    add(item)
+                    continue
+                }
+                let isDirectory = (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+                guard isDirectory,
+                    let nested = try? fm.contentsOfDirectory(
+                        at: item, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+                else { continue }
+                nested.filter { $0.pathExtension == "app" }.forEach(add)
+            }
+        }
+        return result
+    }
+
+    // MARK: One bundle
+
+    static func record(for url: URL, caskApps: Set<String> = []) -> AppRecord? {
+        let fm = FileManager.default
+        let path = url.path
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else { return nil }
+
+        let info = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist")) as? [String: Any] ?? [:]
+        func string(_ key: String) -> String { (info[key] as? String)?.trimmingCharacters(in: .whitespaces) ?? "" }
+
+        let shortVersion = string("CFBundleShortVersionString")
+        let build = string("CFBundleVersion")
+        let version: String
+        switch (shortVersion.isEmpty, build.isEmpty || build == shortVersion) {
+        case (true, _): version = build
+        case (false, true): version = shortVersion
+        case (false, false): version = "\(shortVersion) (\(build))"
+        }
+
+        let resolved = url.resolvingSymlinksInPath()
+        let values = try? resolved.resourceValues(forKeys: [
+            .addedToDirectoryDateKey, .creationDateKey, .contentModificationDateKey,
+        ])
+        let signing = signingInfo(for: resolved)
+        let isSystemLocation = resolved.path.hasPrefix("/System/")
+        let copyrightHolder = publisher(fromCopyright: string("NSHumanReadableCopyright"))
+
+        let publisher: String
+        switch signing.kind {
+        case .apple:
+            publisher = "Apple Inc."
+        case .developerID, .development, .selfSigned:
+            publisher = signing.organization ?? copyrightHolder ?? ""
+        case .appStore, .adHoc, .unsigned:
+            publisher = copyrightHolder ?? signing.organization ?? ""
+        }
+
+        let executableName = string("CFBundleExecutable")
+        let architecture =
+            executableName.isEmpty
+            ? .unknown
+            : self.architecture(ofExecutable: resolved.appendingPathComponent("Contents/MacOS/\(executableName)"))
+
+        return AppRecord(
+            path: path,
+            name: displayName(for: url, info: info),
+            sizeBytes: allocatedSize(of: resolved),
+            version: version,
+            bundleID: string("CFBundleIdentifier"),
+            minOS: string("LSMinimumSystemVersion"),
+            publisher: publisher,
+            certificate: signing.certificate,
+            signingKind: signing.kind,
+            teamID: signing.teamID,
+            installDate: values?.addedToDirectoryDate ?? values?.creationDate,
+            modifiedDate: values?.contentModificationDate,
+            lastUsedDate: lastUsedDate(of: url),
+            installSource: installSource(
+                for: url, resolved: resolved, signing: signing, isSystemLocation: isSystemLocation,
+                caskApps: caskApps),
+            architecture: architecture,
+            isSystemLocation: isSystemLocation
+        )
+    }
+
+    /// Finder's localized name without the `.app` extension.
+    static func displayName(for url: URL, info: [String: Any]) -> String {
+        var name = FileManager.default.displayName(atPath: url.path)
+        if name.hasSuffix(".app") { name = String(name.dropLast(4)) }
+        if name.isEmpty {
+            name = (info["CFBundleDisplayName"] as? String) ?? (info["CFBundleName"] as? String)
+                ?? url.deletingPathExtension().lastPathComponent
+        }
+        return name
+    }
+
+    /// Allocated bytes of every file inside the bundle (not following links).
+    static func allocatedSize(of url: URL) -> UInt64 {
+        let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey]
+        guard let enumerator = FileManager.default.enumerator(
+            at: url, includingPropertiesForKeys: Array(keys), options: [], errorHandler: { _, _ in true })
+        else { return 0 }
+        var total: UInt64 = 0
+        while let item = enumerator.nextObject() as? URL {
+            guard let values = try? item.resourceValues(forKeys: keys) else { continue }
+            total &+= UInt64(max(0, values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0))
+        }
+        return total
+    }
+
+    /// Spotlight's `kMDItemLastUsedDate`, when indexed.
+    static func lastUsedDate(of url: URL) -> Date? {
+        guard let item = MDItemCreateWithURL(kCFAllocatorDefault, url as CFURL) else { return nil }
+        return MDItemCopyAttribute(item, kMDItemLastUsedDate) as? Date
+    }
+
+    // MARK: Signing
+
+    static func signingInfo(for url: URL) -> AppSigningInfo {
+        let unsigned = AppSigningInfo(kind: .unsigned, certificate: "", teamID: "", organization: nil)
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode) == errSecSuccess, let staticCode else {
+            return unsigned
+        }
+        var infoRef: CFDictionary?
+        let flags = SecCSFlags(rawValue: UInt32(kSecCSSigningInformation))
+        guard SecCodeCopySigningInformation(staticCode, flags, &infoRef) == errSecSuccess,
+            let info = infoRef as? [String: Any],
+            info[kSecCodeInfoIdentifier as String] != nil
+        else { return unsigned }
+
+        let teamID = info[kSecCodeInfoTeamIdentifier as String] as? String ?? ""
+        let codeFlags = (info[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
+        let certificates = info[kSecCodeInfoCertificates as String] as? [SecCertificate] ?? []
+        if codeFlags & SecCodeSignatureFlags.adhoc.rawValue != 0 || certificates.isEmpty {
+            return AppSigningInfo(kind: .adHoc, certificate: "", teamID: teamID, organization: nil)
+        }
+        let leaf = SecCertificateCopySubjectSummary(certificates[0]) as String? ?? ""
+        let root = certificates.count > 1 ? SecCertificateCopySubjectSummary(certificates[certificates.count - 1]) as String? : nil
+        // Platform binaries carry a platform identifier and no team.
+        let isPlatform = info["platform-identifier"] != nil && teamID.isEmpty
+        let kind = isPlatform ? .apple : classify(leafCommonName: leaf, rootCommonName: root)
+        return AppSigningInfo(
+            kind: kind,
+            certificate: leaf,
+            teamID: teamID,
+            organization: kind == .apple ? "Apple Inc." : organization(fromCommonName: leaf)
+        )
+    }
+
+    /// Maps a certificate chain to a signing kind.
+    static func classify(leafCommonName leaf: String, rootCommonName root: String?) -> AppSigningKind {
+        let anchoredAtApple = root.map { $0.hasPrefix("Apple Root CA") } ?? false
+        if !anchoredAtApple { return .selfSigned }
+        if leaf.hasPrefix("Developer ID Application") { return .developerID }
+        if leaf.hasPrefix("Apple Mac OS Application Signing") || leaf.hasPrefix("Apple iPhone OS Application Signing")
+            || leaf.hasPrefix("TestFlight Beta Distribution")
+        {
+            return .appStore
+        }
+        if leaf.hasSuffix("Software Signing") || leaf.hasPrefix("Apple Code Signing") || leaf.hasPrefix("Apple OS X Software") {
+            return .apple
+        }
+        return .development
+    }
+
+    /// `"Developer ID Application: Google LLC (EQHXZ8M8AV)"` → `"Google LLC"`.
+    static func organization(fromCommonName name: String) -> String? {
+        guard let colon = name.firstIndex(of: ":") else { return name.isEmpty ? nil : name }
+        var value = name[name.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        if value.hasSuffix(")"), let open = value.lastIndex(of: "(") {
+            value = value[..<open].trimmingCharacters(in: .whitespaces)
+        }
+        return value.isEmpty ? nil : value
+    }
+
+    /// `"Copyright © 2015-2024 Foo Inc. All rights reserved."` → `"Foo Inc."`.
+    static func publisher(fromCopyright text: String) -> String? {
+        var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return nil }
+        for pattern in [
+            #"(?i)all rights reserved\.?"#, #"(?i)copyright"#, #"©"#, #"(?i)\(c\)"#,
+            #"\b(19|20)\d{2}(\s*[-–—,]\s*((19|20)\d{2}|present))*\b"#, #"(?i)\bby\b"#,
+        ] {
+            value = value.replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
+        }
+        value = value.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ,.;-–—"))
+        return value.isEmpty || value.count > 80 ? nil : value
+    }
+
+    // MARK: Source and architecture
+
+    static func installSource(
+        for url: URL,
+        resolved: URL,
+        signing: AppSigningInfo,
+        isSystemLocation: Bool,
+        caskApps: Set<String>
+    ) -> AppInstallSource {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: resolved.appendingPathComponent("Contents/_MASReceipt/receipt").path) {
+            return .appStore
+        }
+        if isSystemLocation || signing.kind == .apple { return .apple }
+        if resolved.path.contains("/Caskroom/") || caskApps.contains(url.lastPathComponent) {
+            return .homebrew
+        }
+        return .manual
+    }
+
+    /// App bundle names that Homebrew casks installed, read from cask metadata.
+    static func homebrewCaskApps(
+        caskrooms: [URL] = [
+            URL(fileURLWithPath: "/opt/homebrew/Caskroom"), URL(fileURLWithPath: "/usr/local/Caskroom"),
+        ]
+    ) -> Set<String> {
+        let fm = FileManager.default
+        var names = Set<String>()
+        let regex = try? NSRegularExpression(pattern: #""([^"/\\]+\.app)""#)
+        for room in caskrooms {
+            guard let tokens = try? fm.contentsOfDirectory(at: room, includingPropertiesForKeys: nil) else { continue }
+            for token in tokens {
+                guard let enumerator = fm.enumerator(
+                    at: token, includingPropertiesForKeys: nil, options: [], errorHandler: { _, _ in true })
+                else { continue }
+                var visited = 0
+                while let item = enumerator.nextObject() as? URL, visited < 400 {
+                    visited += 1
+                    if item.pathExtension == "app" {
+                        names.insert(item.lastPathComponent)
+                        enumerator.skipDescendants()
+                    } else if ["json", "rb"].contains(item.pathExtension),
+                        item.path.contains("/.metadata/"),
+                        let text = try? String(contentsOf: item, encoding: .utf8), let regex
+                    {
+                        let range = NSRange(text.startIndex..., in: text)
+                        for match in regex.matches(in: text, range: range) {
+                            if let r = Range(match.range(at: 1), in: text) { names.insert(String(text[r])) }
+                        }
+                    }
+                }
+            }
+        }
+        return names
+    }
+
+    static let cpuTypeARM64: UInt32 = 0x0100_000C
+    static let cpuTypeX86_64: UInt32 = 0x0100_0007
+
+    /// Reads the Mach-O (thin or fat) header of an executable.
+    static func architecture(ofExecutable url: URL) -> AppArchitecture {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return .unknown }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 4096), data.count >= 8 else { return .unknown }
+        return architecture(ofHeader: data)
+    }
+
+    static func architecture(ofHeader data: Data) -> AppArchitecture {
+        let bytes = [UInt8](data)
+        func be32(_ offset: Int) -> UInt32? {
+            guard offset + 4 <= bytes.count else { return nil }
+            return bytes[offset..<offset + 4].reduce(0) { $0 << 8 | UInt32($1) }
+        }
+        func le32(_ offset: Int) -> UInt32? { be32(offset)?.byteSwapped }
+        var cpus = Set<UInt32>()
+        guard let magic = be32(0) else { return .unknown }
+        if magic == 0xCAFE_BABE || magic == 0xCAFE_BABF, let count = be32(4), count > 0, count <= 32 {
+            let stride = magic == 0xCAFE_BABF ? 32 : 20
+            for index in 0..<Int(count) {
+                if let cpu = be32(8 + index * stride) { cpus.insert(cpu) }
+            }
+        } else if let little = le32(0), little == 0xFEED_FACF || little == 0xFEED_FACE, let cpu = le32(4) {
+            cpus.insert(cpu)
+        } else {
+            return .unknown
+        }
+        switch (cpus.contains(cpuTypeARM64), cpus.contains(cpuTypeX86_64)) {
+        case (true, true): return .universal
+        case (true, false): return .appleSilicon
+        case (false, true): return .intel
+        default: return .unknown
+        }
+    }
+}
