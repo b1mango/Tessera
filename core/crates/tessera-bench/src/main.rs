@@ -2,28 +2,40 @@ use std::{env, error::Error, process::ExitCode, time::Instant};
 
 use tessera_core::{Layout, Tree};
 
+mod scan_cmd;
+
 const USAGE: &str = "Usage: tessera-bench [--smoke | --version | -h | --help]";
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let command = args.next();
-    let result = match (command.as_deref(), args.next()) {
-        (None, None) => {
-            println!("{USAGE}");
-            Ok(())
+    let result = if command.as_deref().is_some_and(|command| command == "scan") {
+        match scan_cmd::Args::parse(args) {
+            Ok(config) => config.run(),
+            Err(error) => {
+                eprintln!("{error}\n{}", scan_cmd::USAGE);
+                return ExitCode::from(2);
+            }
         }
-        (Some(arg), None) if arg == "--help" || arg == "-h" => {
-            println!("{USAGE}\n\n--smoke    Compute and validate demo treemaps.");
-            Ok(())
-        }
-        (Some(arg), None) if arg == "--version" => {
-            println!("tessera-bench {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
-        (Some(arg), None) if arg == "--smoke" => smoke(),
-        _ => {
-            eprintln!("Invalid arguments.\n{USAGE}");
-            return ExitCode::from(2);
+    } else {
+        match (command.as_deref(), args.next()) {
+            (None, None) => {
+                println!("{USAGE}");
+                Ok(())
+            }
+            (Some(arg), None) if arg == "--help" || arg == "-h" => {
+                println!("{USAGE}\n\n--smoke    Compute and validate demo treemaps.");
+                Ok(())
+            }
+            (Some(arg), None) if arg == "--version" => {
+                println!("tessera-bench {}", env!("CARGO_PKG_VERSION"));
+                Ok(())
+            }
+            (Some(arg), None) if arg == "--smoke" => smoke(),
+            _ => {
+                eprintln!("Invalid arguments.\n{USAGE}");
+                return ExitCode::from(2);
+            }
         }
     };
     match result {

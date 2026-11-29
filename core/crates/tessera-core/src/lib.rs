@@ -4,6 +4,8 @@ mod error;
 #[allow(unsafe_code)]
 mod ffi;
 mod layout;
+pub mod scan;
+
 mod tree;
 
 pub use error::LayoutError;
