@@ -8,6 +8,8 @@
 	<string>方寸</string>
 	<key>CFBundleExecutable</key>
 	<string>Tessera</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.b1mango.tessera</string>
 	<key>CFBundleInfoDictionaryVersion</key>

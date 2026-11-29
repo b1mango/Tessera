@@ -61,7 +61,7 @@ let package = Package(
             name: "Tessera",
             dependencies: ["CTesseraCore"],
             path: "Sources/Tessera",
-            exclude: ["Resources/Info.plist"],
+            exclude: ["Resources/Info.plist", "Resources/AppIcon.icns"],
             resources: [
                 // Plain-text copy: Command Line Tools lack the offline `metal`
                 // compiler, so the shader is compiled at runtime.

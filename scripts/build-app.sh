@@ -14,6 +14,9 @@ rm -rf "$APP_PATH"
 mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources"
 cp "$BIN_DIR/Tessera" "$APP_PATH/Contents/MacOS/Tessera"
 cp "$RESOURCES/Info.plist" "$APP_PATH/Contents/Info.plist"
+if [[ -f "$RESOURCES/AppIcon.icns" ]]; then
+    cp "$RESOURCES/AppIcon.icns" "$APP_PATH/Contents/Resources/AppIcon.icns"
+fi
 shopt -s nullglob
 for resource in "$RESOURCES"/*.lproj "$BIN_DIR"/*.bundle; do
     ditto "$resource" "$APP_PATH/Contents/Resources/$(basename "$resource")"
@@ -38,4 +41,5 @@ else
 fi
 rm -rf "$DESTINATION"
 ditto "$APP_PATH" "$DESTINATION"
+touch "$DESTINATION"
 echo "已生成 ${DESTINATION}（${SIGNATURE}）。"
