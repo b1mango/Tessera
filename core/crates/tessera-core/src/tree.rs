@@ -1,11 +1,14 @@
 use std::{
     cmp::Reverse,
+    collections::BinaryHeap,
     io,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
 
 use bytemuck::{Pod, Zeroable};
+use caseless::Caseless;
+use memchr::memmem::Finder;
 
 use crate::{
     TS_RECT_FLAG_CLEANABLE, TS_RECT_FLAG_DATALESS, TS_RECT_FLAG_DIR, TS_RECT_FLAG_NO_PERMISSION,
@@ -309,6 +312,72 @@ impl Tree {
         })
     }
 
+    /// Finds names containing every whitespace-separated query token, using Unicode case folding.
+    /// Results are ordered by descending allocation size, then ascending node ID.
+    /// The snapshot root is omitted; a selected subtree root can match.
+    pub fn search(&self, root: u32, query: &str, limit: usize) -> Vec<u32> {
+        let query = query.trim();
+        if query.is_empty() || limit == 0 || self.node(root).is_none() {
+            return Vec::new();
+        }
+
+        let query = caseless::default_case_fold_str(query);
+        let tokens: Vec<_> = query.split_whitespace().map(Finder::new).collect();
+        let mut folded_name = String::new();
+        let mut best = BinaryHeap::new();
+        let mut consider = |id, node: &Node| {
+            let rank = (node.alloc_size, Reverse(id));
+            if best.len() == limit && best.peek().is_some_and(|&Reverse(worst)| rank <= worst) {
+                return;
+            }
+            let Some(name) = self.node_name(node) else {
+                return;
+            };
+            folded_name.clear();
+            if name.is_ascii() {
+                folded_name.push_str(name);
+                folded_name.make_ascii_lowercase();
+            } else {
+                folded_name.extend(name.chars().default_case_fold());
+            }
+            if tokens
+                .iter()
+                .all(|token| token.find(folded_name.as_bytes()).is_some())
+            {
+                if best.len() < limit {
+                    best.push(Reverse(rank));
+                } else if let Some(mut worst) = best.peek_mut() {
+                    *worst = Reverse(rank);
+                }
+            }
+        };
+
+        if root == Self::ROOT {
+            for (id, node) in self.nodes.iter().enumerate().skip(1) {
+                consider(id as u32, node);
+            }
+        } else {
+            let mut pending = vec![root];
+            while let Some(id) = pending.pop() {
+                let Some(node) = self.node(id) else {
+                    continue;
+                };
+                if id != root && node.next_sibling != NONE {
+                    pending.push(node.next_sibling);
+                }
+                if node.first_child != NONE {
+                    pending.push(node.first_child);
+                }
+                consider(id, node);
+            }
+        }
+
+        best.into_sorted_vec()
+            .into_iter()
+            .map(|Reverse((_, Reverse(id)))| id)
+            .collect()
+    }
+
     /// Compare all directory entries and their attributes by path, irrespective of snapshot IDs.
     pub fn same_contents(&self, other: &Self) -> bool {
         if self.root != other.root
@@ -452,6 +521,60 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_matches_all_tokens_in_the_name() {
+        let tree = Tree::demo();
+        assert_eq!(tree.search(0, "  CaCHE\t\nMeDIA\u{2003}", 10), [23]);
+        assert_eq!(tree.search(0, "video editor", 10), [12]);
+        assert!(tree.search(0, "video applications", 10).is_empty());
+    }
+
+    #[test]
+    fn search_case_folds_unicode_names() -> io::Result<()> {
+        let mut tree = Tree::default();
+        tree.push_node(
+            "Disk",
+            Node::leaf(NodeKind::Directory, Classification::DEFAULT),
+            NONE,
+        )?;
+        tree.push_node(
+            "Über STRAẞE ΜΕΣΟΣ 整理",
+            Node::leaf(NodeKind::File, Classification::DEFAULT),
+            0,
+        )?;
+        assert_eq!(tree.search(0, "über strasse μεσος 整理", 10), [1]);
+        Ok(())
+    }
+
+    #[test]
+    fn search_keeps_the_largest_matches() {
+        let tree = Tree::demo();
+        assert_eq!(tree.search(0, "archive", 2), [25, 11]);
+        assert_eq!(tree.search(0, "archive", usize::MAX), [25, 11, 8, 27]);
+        assert_eq!(tree.search(0, "library", 1), [10]);
+    }
+
+    #[test]
+    fn search_stays_in_the_requested_subtree() {
+        let tree = Tree::demo();
+        assert_eq!(tree.search(1, "photo", 10), [10, 28, 29]);
+        assert_eq!(tree.search(10, "photo", 10), [10, 28, 29]);
+        assert_eq!(tree.search(28, "photo", 10), [28]);
+        assert!(tree.search(7, "photo", 10).is_empty());
+        assert!(tree.search(0, "disk", 10).is_empty());
+    }
+
+    #[test]
+    fn search_rejects_invalid_inputs() {
+        let tree = Tree::demo();
+        assert!(tree.search(0, "", 10).is_empty());
+        assert!(tree.search(0, "\t \n\u{2003}", 10).is_empty());
+        assert!(tree.search(0, "archive", 0).is_empty());
+        assert!(tree.search(tree.node_count(), "archive", 10).is_empty());
+        assert!(tree.search(u32::MAX, "archive", 10).is_empty());
+        assert!(Tree::default().search(0, "archive", 10).is_empty());
+    }
 
     #[test]
     fn demo_tree_aggregates_sorted_children_and_covers_the_palette() {

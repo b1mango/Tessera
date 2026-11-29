@@ -387,6 +387,39 @@ pub extern "C" fn ts_tree_node_name(tree: *const TsTree, id: u32) -> TsStr {
         .map_or(TsStr::EMPTY, TsStr::borrowed)
 }
 
+/// Searches `root`'s subtree for names containing all whitespace-separated tokens
+/// in the NUL-terminated UTF-8 `query`, ignoring case. The snapshot root is omitted.
+/// Writes up to `capacity` node IDs into `out_ids`, sorted by descending allocation
+/// size, then ascending node ID. Returns the number of IDs written.
+/// Returns 0 for NULL pointers, zero capacity, an invalid root or UTF-8 query,
+/// or a blank query. Non-NULL inputs must stay valid for the call, and `out_ids`
+/// must point to separate, aligned storage writable for `capacity` IDs.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_tree_search(
+    tree: *const TsTree,
+    root: u32,
+    query: *const c_char,
+    out_ids: *mut u32,
+    capacity: usize,
+) -> usize {
+    if tree.is_null() || query.is_null() || out_ids.is_null() || capacity == 0 {
+        return 0;
+    }
+    // SAFETY: The caller keeps the non-null tree handle live throughout the call.
+    let tree = unsafe { &*tree };
+    // SAFETY: The caller keeps the non-null query readable through its NUL terminator.
+    let Ok(query) = unsafe { CStr::from_ptr(query) }.to_str() else {
+        return 0;
+    };
+    let ids = tree.0.search(root, query, capacity);
+    if !ids.is_empty() {
+        // SAFETY: out_ids is aligned, writable for capacity elements and separate
+        // from Rust's result buffer. The number of IDs never exceeds capacity.
+        unsafe { ptr::copy_nonoverlapping(ids.as_ptr(), out_ids, ids.len()) };
+    }
+    ids.len()
+}
+
 /// Count suggestion groups in an immutable tree, or return 0 for NULL.
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_tree_suggestion_count(tree: *const TsTree) -> usize {
@@ -609,6 +642,51 @@ unsafe fn write_output<T>(out: *mut T, value: T) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffi_tree_search_copies_sorted_results_up_to_capacity() {
+        let tree = ts_tree_demo_create();
+        let mut ids = [u32::MAX; 3];
+        let found = ts_tree_search(tree, 0, c"ARCHive".as_ptr(), ids.as_mut_ptr(), 2);
+        assert_eq!(found, 2);
+        assert_eq!(ids, [25, 11, u32::MAX]);
+
+        ids.fill(u32::MAX);
+        let found = ts_tree_search(
+            tree,
+            6,
+            c"\tCaChe MEDia".as_ptr(),
+            ids.as_mut_ptr(),
+            ids.len(),
+        );
+        assert_eq!(found, 1);
+        assert_eq!(ids, [23, u32::MAX, u32::MAX]);
+        ts_tree_free(tree);
+    }
+
+    #[test]
+    fn ffi_tree_search_rejects_invalid_arguments_without_writing() {
+        let tree = ts_tree_demo_create();
+        let mut ids = [u32::MAX; 2];
+        let out = ids.as_mut_ptr();
+        let query = c"archive".as_ptr();
+        for (tree, root, query, out, capacity) in [
+            (ptr::null_mut(), 0, query, out, 2),
+            (tree, 0, ptr::null(), out, 2),
+            (tree, 0, query, ptr::null_mut(), 2),
+            (tree, 0, query, out, 0),
+            (tree, u32::MAX, query, out, 2),
+            (tree, ts_tree_node_count(tree), query, out, 2),
+            (tree, 0, c"\xff".as_ptr(), out, 2),
+            (tree, 0, c"".as_ptr(), out, 2),
+            (tree, 0, c" \t\n ".as_ptr(), out, 2),
+            (tree, 0, c"does not match".as_ptr(), out, 2),
+        ] {
+            assert_eq!(ts_tree_search(tree, root, query, out, capacity), 0);
+        }
+        assert_eq!(ids, [u32::MAX; 2]);
+        ts_tree_free(tree);
+    }
 
     #[test]
     fn viewport_layout_buffers_are_reused_and_outlive_the_tree() {

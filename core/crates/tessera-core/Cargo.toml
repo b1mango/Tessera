@@ -11,7 +11,9 @@ crate-type = ["staticlib", "rlib"]
 thiserror = "2"
 rayon = "1"
 bytemuck = { version = "1", features = ["derive"] }
+caseless = "0.2.2"
 crc32fast = "1"
+memchr = "2"
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 tempfile = "3"
