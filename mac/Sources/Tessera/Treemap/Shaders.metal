@@ -15,17 +15,31 @@ struct TsRect {
 };
 static_assert(sizeof(TsRect) == 24, "TsRect must be 24 bytes");
 
-// Must match Renderer.Uniforms.
+// Must match Renderer.Uniforms (32 bytes, no implicit padding).
+// Camera: screen point = layout point * zoom + pan (all in points).
 struct Uniforms {
-    float2 viewport;  // canvas size in points
-    float scale;      // device pixels per point
-    float reserved;
+    float2 viewport;   // canvas size in points
+    float scale;       // device pixels per point
+    float zoom;        // camera zoom, 1 = identity
+    float2 pan;        // camera translation in screen points
+    uint hoveredNode;  // TsRect.node under the pointer, 0xFFFFFFFF = none
+    uint reserved;
 };
+static_assert(sizeof(Uniforms) == 32, "Uniforms must be 32 bytes");
+static_assert(alignof(Uniforms) == 8, "Uniforms must be 8-byte aligned");
+static_assert(__builtin_offsetof(Uniforms, viewport) == 0, "Uniforms.viewport offset");
+static_assert(__builtin_offsetof(Uniforms, scale) == 8, "Uniforms.scale offset");
+static_assert(__builtin_offsetof(Uniforms, zoom) == 12, "Uniforms.zoom offset");
+static_assert(__builtin_offsetof(Uniforms, pan) == 16, "Uniforms.pan offset");
+static_assert(__builtin_offsetof(Uniforms, hoveredNode) == 24, "Uniforms.hoveredNode offset");
+static_assert(__builtin_offsetof(Uniforms, reserved) == 28, "Uniforms.reserved offset");
 
 constant uint kFlagDir = 1u << 0;
 constant uint kFlagCleanable = 1u << 1;
+constant uint kFlagSelected = 1u << 2;
 
 constant float3 kCanvas = float3(0.102, 0.110, 0.122);
+constant float3 kAccent = float3(0.400, 0.690, 1.000);
 
 // Low-saturation hues with roughly even lightness.
 constant float3 kPalette[10] = {
@@ -43,11 +57,12 @@ constant float3 kPalette[10] = {
 
 struct VertexOut {
     float4 position [[position]];
-    float2 local;                // point offset inside the rectangle
-    float2 size [[flat]];
+    float2 local;                // screen-point offset inside the rectangle
+    float2 size [[flat]];        // on-screen size in points
     uint color [[flat]];
     uint flags [[flat]];
     uint depth [[flat]];
+    uint node [[flat]];
 };
 
 vertex VertexOut treemap_vertex(uint vid [[vertex_id]],
@@ -57,20 +72,30 @@ vertex VertexOut treemap_vertex(uint vid [[vertex_id]],
     TsRect r = rects[iid];
     // Triangle strip corners: (0,0) (1,0) (0,1) (1,1).
     float2 corner = float2(float(vid & 1u), float(vid >> 1));
-    float2 size = float2(r.w, r.h);
-    float2 point = float2(r.x, r.y) + corner * size;
-
-    // Top-left origin in points to Metal NDC.
-    float2 ndc = float2(point.x / u.viewport.x * 2.0 - 1.0,
-                        1.0 - point.y / u.viewport.y * 2.0);
+    // Zooming and panning only move the camera; the layout is never redone.
+    float2 origin = float2(r.x, r.y) * u.zoom + u.pan;
+    float2 size = float2(r.w, r.h) * u.zoom;
+    float2 point = origin + corner * size;
 
     VertexOut out;
-    out.position = float4(ndc, 0.0, 1.0);
+    // Collapse instances that lie fully outside the canvas into one point so
+    // the rasterizer skips them while zoomed in.
+    bool outside = origin.x >= u.viewport.x || origin.y >= u.viewport.y ||
+                   origin.x + size.x <= 0.0 || origin.y + size.y <= 0.0;
+    if (outside) {
+        out.position = float4(2.0, 2.0, 0.0, 1.0);
+    } else {
+        // Top-left origin in points to Metal NDC.
+        float2 ndc = float2(point.x / u.viewport.x * 2.0 - 1.0,
+                            1.0 - point.y / u.viewport.y * 2.0);
+        out.position = float4(ndc, 0.0, 1.0);
+    }
     out.local = corner * size;
     out.size = size;
     out.color = r.color;
     out.flags = r.flags;
     out.depth = r.depth;
+    out.node = r.node;
     return out;
 }
 
@@ -115,6 +140,19 @@ fragment float4 treemap_fragment(VertexOut in [[stage_in]],
         float distance_to_center = abs(fract(s / period) - 0.5) * period;
         float stripe = clamp(period * 0.2 - distance_to_center + 0.5, 0.0, 1.0);
         rgb = mix(rgb, float3(1.0), 0.16 * stripe);
+    }
+
+    bool hovered = !is_root && in.node == u.hoveredNode;
+    bool selected = (in.flags & kFlagSelected) != 0;
+    if (hovered && !is_dir) {
+        rgb = mix(rgb, float3(1.0), 0.10);
+    }
+    if (selected || hovered) {
+        // Inner stroke hugging the rounded edge, anti-aliased over one pixel.
+        float stroke = selected ? 2.0 : 1.5;
+        float ring = clamp((d + stroke) / px + 0.5, 0.0, 1.0);
+        float3 tint = selected ? kAccent : float3(1.0);
+        rgb = mix(rgb, tint, ring * (selected ? 1.0 : 0.9));
     }
 
     return float4(rgb, coverage);

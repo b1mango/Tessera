@@ -18,6 +18,7 @@ final class TreemapNSView: NSView {
     private let model: AppModel
     private let metalLayer = CAMetalLayer()
     private var layoutHandle: CoreLayout?
+    private var hitGrid: HitGrid?
     private var lastSize: CGSize = .zero
     private var lastScale: CGFloat = 0
 
@@ -27,6 +28,12 @@ final class TreemapNSView: NSView {
         wantsLayer = true
         layerContentsRedrawPolicy = .never
         configureLayer()
+        addTrackingArea(
+            NSTrackingArea(
+                rect: .zero,
+                options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                owner: self
+            ))
     }
 
     @available(*, unavailable)
@@ -86,10 +93,39 @@ final class TreemapNSView: NSView {
         metalLayer.drawableSize = CGSize(width: size.width * scale, height: size.height * scale)
 
         layoutHandle = model.computeLayout(size: size)
+        hitGrid = layoutHandle?.withRectsBuffer { HitGrid(rects: $0, columns: 64, rows: 36) }
         guard let renderer = model.renderer else { return }
+        renderer.hoveredNode = Renderer.noHoveredNode
         if let layoutHandle {
             renderer.upload(layoutHandle)
         }
         renderer.draw(in: metalLayer, viewport: size, scale: scale)
+    }
+
+    // MARK: Hover
+
+    override func mouseMoved(with event: NSEvent) {
+        updateHover(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        updateHover(at: nil)
+    }
+
+    /// O(1) uniform-grid lookup, then a redraw only when the hovered block changes.
+    private func updateHover(at location: CGPoint?) {
+        guard let renderer = model.renderer else { return }
+        var node = Renderer.noHoveredNode
+        if let location, let hitGrid, let layoutHandle {
+            // AppKit's origin is bottom-left; the layout's is top-left.
+            let point = SIMD2(Float(location.x), Float(bounds.height - location.y))
+            node = layoutHandle.withRectsBuffer { rects in
+                hitGrid.hitTest(screenPoint: point, camera: renderer.camera, in: rects)
+                    .map { rects[$0].node } ?? Renderer.noHoveredNode
+            }
+        }
+        guard node != renderer.hoveredNode, lastSize.width >= 1, lastSize.height >= 1 else { return }
+        renderer.hoveredNode = node
+        renderer.draw(in: metalLayer, viewport: lastSize, scale: lastScale)
     }
 }

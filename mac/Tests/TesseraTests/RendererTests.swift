@@ -14,8 +14,9 @@ struct RendererTests {
     }
 
     @Test func uniformsMatchShaderLayout() {
-        #expect(MemoryLayout<Renderer.Uniforms>.size == 16)
-        #expect(MemoryLayout<Renderer.Uniforms>.stride == 16)
+        // M1 grew Uniforms from 16 to 32 bytes (camera + hover state).
+        #expect(MemoryLayout<Renderer.Uniforms>.size == 32)
+        #expect(MemoryLayout<Renderer.Uniforms>.stride == 32)
     }
 
     @Test func shaderCompilesAtRuntime() throws {

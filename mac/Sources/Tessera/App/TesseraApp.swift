@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-@main
+/// Started from `TesseraMain`, which handles headless command-line modes first.
 struct TesseraApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     // The App value is created once per launch. A plain stored reference avoids
