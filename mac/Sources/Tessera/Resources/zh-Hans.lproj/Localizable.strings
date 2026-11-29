@@ -1,0 +1,14 @@
+/* 窗口与应用标题 */
+"app.title" = "方寸";
+
+/* 信息条状态 */
+"status.demo" = "演示数据";
+"status.noMetal" = "未找到可用的 Metal 设备";
+"status.coreUnavailable" = "核心初始化失败";
+
+/* 信息条统计 */
+"stat.abi" = "ABI";
+"stat.nodes" = "节点";
+"stat.rects" = "矩形";
+"stat.device" = "设备";
+"stat.device.none" = "无";

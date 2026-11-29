@@ -1,0 +1,14 @@
+/* Window and app title */
+"app.title" = "Tessera";
+
+/* Info bar status */
+"status.demo" = "Demo data";
+"status.noMetal" = "No Metal device available";
+"status.coreUnavailable" = "Core failed to initialize";
+
+/* Info bar statistics */
+"stat.abi" = "ABI";
+"stat.nodes" = "Nodes";
+"stat.rects" = "Rects";
+"stat.device" = "Device";
+"stat.device.none" = "None";

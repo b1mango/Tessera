@@ -1,0 +1,4 @@
+module CTesseraCore {
+    header "CTesseraCore.h"
+    export *
+}
