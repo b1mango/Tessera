@@ -214,6 +214,7 @@ final class SpaceModel {
     @ObservationIgnored private var pendingSearchReschedule = false
     @ObservationIgnored private var watcher: CoreWatchThread?
     @ObservationIgnored private var watcherToken: UUID?
+    @ObservationIgnored private var cacheSaveGeneration: UInt64 = 0
     @ObservationIgnored private var activated = false
 
     init(defaults: UserDefaults = .standard, trashService: TrashService = TrashService()) {
@@ -421,12 +422,15 @@ final class SpaceModel {
     /// After a complete tree: rules, permission count, cache and FSEvents replay.
     private func finishTree(_ tree: CoreTree, persist: Bool, watch: Bool = true) {
         let rootPath = tree.rootPath
+        cacheSaveGeneration &+= 1
+        let saveGen = cacheSaveGeneration
         Task {
+            if persist, let rootPath {
+                _ = await ScanCacheCoordinator.shared.saveIfLatest(
+                    tree: tree, rootPath: rootPath, generation: saveGen)
+            }
             let result = await Task.detached(priority: .utility) { () -> ([CoreSuggestion], Int) in
-                if persist, let rootPath {
-                    tree.saveCache(to: ScanCache.url(forRoot: rootPath))
-                }
-                return (tree.suggestions(), tree.noPermissionCount())
+                (tree.suggestions(), tree.noPermissionCount())
             }.value
             // Strictly bind derived metadata to the exact tree instance that generated it.
             guard self.tree === tree else { return }
@@ -449,10 +453,15 @@ final class SpaceModel {
         install(next)
         lastRefresh = Date()
         let rootPath = next.rootPath
+        cacheSaveGeneration &+= 1
+        let saveGen = cacheSaveGeneration
         Task {
+            if let rootPath {
+                _ = await ScanCacheCoordinator.shared.saveIfLatest(
+                    tree: next, rootPath: rootPath, generation: saveGen)
+            }
             let result = await Task.detached(priority: .utility) { () -> ([CoreSuggestion], Int) in
-                if let rootPath { next.saveCache(to: ScanCache.url(forRoot: rootPath)) }
-                return (next.suggestions(), next.noPermissionCount())
+                (next.suggestions(), next.noPermissionCount())
             }.value
             guard self.tree === next else { return }
             self.suggestions = result.0
@@ -851,17 +860,12 @@ final class SpaceModel {
         }
     }
 
-    /// Freezes the current marked items into `reviewItems` (capturing fresh
-    /// POSIX file identities for any item that lacked one) before opening review.
+    /// Freezes the current marked items into `reviewItems` with their captured
+    /// POSIX file identities (items that lacked a verified identity stay
+    /// unverified and are rejected fail-closed by `TrashService`).
     func beginTrashReview() {
         guard !markedItems.isEmpty, trashPhase == nil else { return }
-        reviewItems = markedItems.map { item in
-            var copy = item
-            if copy.identity == nil {
-                copy.identity = FileIdentity.capture(atPath: item.path)
-            }
-            return copy
-        }
+        reviewItems = markedItems
         trashPhase = .review
     }
 
@@ -898,7 +902,7 @@ final class SpaceModel {
         let report =
             permanent
             ? await trashService.permanentlyDeleteItems(targets)
-            : await trashService.trashItems(targets)
+            : await trashService.trashItems(targets, requireIdentity: true)
         let removed = Set(report.succeeded.map { Self.standardized($0.path) })
         if !removed.isEmpty {
             markedItems.removeAll { removed.contains($0.path) }

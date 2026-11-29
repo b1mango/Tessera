@@ -44,6 +44,7 @@ final class TreemapNSView: NSView {
     private var state = TreemapViewState()
     private var layoutHandle: CoreLayout?
     private var layoutTree: CoreTree?
+    private var layoutTreeVersion = 0
     private var layoutFocus = CoreTree.rootNode
     private var layoutDepth: UInt16 = 0
     private var layoutSize: CGSize = .zero
@@ -228,6 +229,7 @@ final class TreemapNSView: NSView {
         let tree = model.tree
         if tree !== layoutTree { labelCache.removeAll(keepingCapacity: true) }
         layoutTree = tree
+        layoutTreeVersion = state.treeVersion
         layoutFocus = focus
         layoutDepth = state.maxDepth
         layoutSize = size
@@ -622,12 +624,14 @@ final class TreemapNSView: NSView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard let node = node(forIndex: hitIndex(at: canvasPoint(event))) else { return nil }
-        if node != layoutFocus { model.select(node) }
-        let path = model.path(of: node)
-        let target = MenuTarget(node: node, path: path, treeVersion: model.treeVersion)
+        guard let tree = layoutTree, let node = node(forIndex: hitIndex(at: canvasPoint(event))),
+            let info = tree.nodeInfo(node)
+        else { return nil }
+        let path = tree.nodePath(node)
+        let target = MenuTarget(node: node, path: path, treeVersion: layoutTreeVersion)
+        if layoutTreeVersion == model.treeVersion, node != layoutFocus { model.select(node) }
         let menu = NSMenu()
-        if model.canDrill(into: node) {
+        if info.isDirectory && info.hasChildren && node != layoutFocus {
             menu.addItem(item(L10n.string("action.drillIn"), #selector(drillFromMenu(_:)), target))
         }
         if let path {
@@ -643,7 +647,9 @@ final class TreemapNSView: NSView {
                 let covered = NSMenuItem(title: L10n.string("space.mark.covered"), action: nil, keyEquivalent: "")
                 covered.isEnabled = false
                 menu.addItem(covered)
-            } else if model.canMark(node: node) {
+            } else if model.location != .demo,
+                model.trashService.rejection(for: URL(fileURLWithPath: path), resolveLinks: false) == nil
+            {
                 menu.addItem(.separator())
                 menu.addItem(item(L10n.string("space.mark.mark"), #selector(toggleMarkFromMenu(_:)), target))
             }

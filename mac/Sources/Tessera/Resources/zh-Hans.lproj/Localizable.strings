@@ -235,6 +235,7 @@
 "trash.review.explain" = "下列应用会移入废纸篓，可在废纸篓中「放回原处」；每一项都会写入操作日志（~/Library/Logs/Tessera/operations.jsonl）。应用的数据目录不会被删除。";
 "trash.review.running" = "其中 %@ 个正在运行，删除前会先请求它退出；未退出的不会被删除。";
 "trash.review.runningBadge" = "正在运行";
+"trash.review.unverifiedBadge" = "未校验（将跳过）";
 "trash.review.working" = "正在移到废纸篓…";
 "trash.review.confirm" = "移到废纸篓";
 "trash.result.title" = "已移到废纸篓 %@ 个 · 释放 %@";
@@ -248,8 +249,12 @@
 "trash.reject.system" = "系统受保护位置（%@），已拒绝";
 "trash.reject.folder" = "受保护的文件夹（%@），已拒绝";
 "trash.reject.self" = "不能删除正在运行的方寸自身";
+"trash.reject.auditLog" = "审计日志及其所在目录受保护，已拒绝";
 "trash.reject.notFound" = "文件已不存在";
 "trash.reject.identityChanged" = "文件在确认后已发生变化或被替换，已跳过，请重新检查";
+"trash.reject.unverifiedIdentity" = "审阅时未能确认该文件身份，已拒绝删除，请重新选择";
+"trash.reject.crossesMountPoint" = "目录内包含其他已挂载卷，已拒绝并恢复原路径";
+"trash.error.stagingIncomplete" = "删除中途失败，未完成内容暂存于 %@（%@）";
 "trash.error.stillRunning" = "应用没有退出，已跳过。请先手动退出后再试。";
 "trash.error.authCancelled" = "已取消管理员授权，未删除。";
 "trash.error.logWriteFailed" = "审计日志无法写入（%@），已中止删除";

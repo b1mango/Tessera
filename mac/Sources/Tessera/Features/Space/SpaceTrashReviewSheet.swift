@@ -83,7 +83,7 @@ struct SpaceTrashReviewSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
-                .disabled(running || space.reviewItems.isEmpty)
+                .disabled(running || !space.reviewItems.contains { $0.identity != nil })
             }
             .padding(16)
         }
@@ -135,7 +135,7 @@ struct SpaceTrashReviewSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
-                .disabled(running || space.reviewItems.isEmpty)
+                .disabled(running || !space.reviewItems.contains { $0.identity != nil })
             }
             .padding(16)
         }
@@ -164,6 +164,14 @@ struct SpaceTrashReviewSheet: View {
                             .padding(.vertical, 1)
                             .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
                             .foregroundStyle(.orange)
+                    }
+                    if item.identity == nil {
+                        Text(L10n.string("trash.review.unverifiedBadge"))
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                            .foregroundStyle(.red)
                     }
                 }
                 Text(item.path)

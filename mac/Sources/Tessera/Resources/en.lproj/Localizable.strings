@@ -235,6 +235,7 @@
 "trash.review.explain" = "These apps go to the Trash, where “Put Back” restores them. Every item is written to the operation log (~/Library/Logs/Tessera/operations.jsonl). App data folders are not deleted.";
 "trash.review.running" = "%@ of them are running and will be asked to quit first; apps that do not quit are left in place.";
 "trash.review.runningBadge" = "Running";
+"trash.review.unverifiedBadge" = "Unverified (skipped)";
 "trash.review.working" = "Moving to the Trash…";
 "trash.review.confirm" = "Move to Trash";
 "trash.result.title" = "Moved %@ to the Trash · %@ freed";
@@ -248,8 +249,12 @@
 "trash.reject.system" = "Protected system location (%@); refused";
 "trash.reject.folder" = "Protected folder (%@); refused";
 "trash.reject.self" = "Tessera cannot delete itself while running";
+"trash.reject.auditLog" = "The audit log and its parent folders are protected; refused";
 "trash.reject.notFound" = "The item no longer exists";
 "trash.reject.identityChanged" = "The item changed or was replaced after review; skipped. Please review again.";
+"trash.reject.unverifiedIdentity" = "Could not verify file identity during review; refused. Please review again.";
+"trash.reject.crossesMountPoint" = "Folder contains a mounted volume; deletion aborted and folder restored";
+"trash.error.stagingIncomplete" = "Deletion stopped partway; remaining files are staged at %@ (%@)";
 "trash.error.stillRunning" = "The app did not quit, so it was skipped. Quit it and try again.";
 "trash.error.authCancelled" = "Administrator authentication was cancelled; item not deleted.";
 "trash.error.logWriteFailed" = "Audit log could not be written (%@); deletion aborted";

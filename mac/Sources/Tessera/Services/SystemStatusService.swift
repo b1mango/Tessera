@@ -195,6 +195,23 @@ enum ScanCache {
     }
 }
 
+/// Serializes cache writes per canonical root path and drops stale snapshots so
+/// a slow background save from an earlier scan can never overwrite a newer cache.
+actor ScanCacheCoordinator {
+    static let shared = ScanCacheCoordinator()
+    private var latestGeneration: [String: UInt64] = [:]
+
+    @discardableResult
+    func saveIfLatest(tree: CoreTree, rootPath: String, generation: UInt64) -> Bool {
+        let key = CoreTree.canonicalPath(rootPath)
+        if let current = latestGeneration[key], generation < current {
+            return false
+        }
+        latestGeneration[key] = generation
+        return tree.saveCache(to: ScanCache.url(forRoot: rootPath))
+    }
+}
+
 /// Finder actions shared by both sections. Read-only: nothing is deleted.
 @MainActor
 enum FinderService {

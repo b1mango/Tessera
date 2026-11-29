@@ -71,7 +71,7 @@ struct AppTrashReviewSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
-                .disabled(running)
+                .disabled(running || !apps.hasVerifiedTrashCandidates)
             }
             .padding(16)
         }
@@ -94,6 +94,14 @@ struct AppTrashReviewSheet: View {
                             .padding(.vertical, 1)
                             .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
                             .foregroundStyle(.orange)
+                    }
+                    if apps.isCandidateUnverified(record) {
+                        Text(L10n.string("trash.review.unverifiedBadge"))
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                            .foregroundStyle(.red)
                     }
                 }
                 Text(record.path)

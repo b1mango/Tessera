@@ -264,6 +264,7 @@ struct TrashServiceTests {
         let temp = try TemporaryTree("tessera-perm-delete")
         let logs = temp.url.appendingPathComponent("Logs", isDirectory: true)
         let victim = try temp.file("cache/old.bin", bytes: 2048)
+        let victimID = try #require(FileIdentity.capture(atPath: victim.path))
 
         let service = TrashService(
             log: OperationLog(directory: logs),
@@ -271,7 +272,7 @@ struct TrashServiceTests {
             selfBundle: temp.url.appendingPathComponent("Tessera.app"))
 
         let report = await service.permanentlyDeleteItems([
-            TrashTarget(url: victim, name: "old.bin", bytes: 2048),
+            TrashTarget(url: victim, name: "old.bin", bytes: 2048, expectedIdentity: victimID),
             TrashTarget(url: URL(fileURLWithPath: "/usr/bin/env"), name: "env", bytes: 10),
             TrashTarget(url: URL(fileURLWithPath: "/"), name: "/", bytes: 10),
         ])
@@ -286,6 +287,30 @@ struct TrashServiceTests {
         #expect(results.allSatisfy { $0.action == "delete.permanent" })
         #expect(results.filter { $0.result == "success" }.map(\.path) == [victim.path])
         #expect(Set(results.filter { $0.result == "rejected" }.map(\.path)) == Set(["/usr/bin/env", "/"]))
+    }
+
+    @Test func rejectsUnverifiedIdentityAndAuditLogDeletion() async throws {
+        let temp = try TemporaryTree("tessera-unverified-audit")
+        let auditRoot = temp.url.appendingPathComponent("audit-root", isDirectory: true)
+        let logs = auditRoot.appendingPathComponent("nested/Logs", isDirectory: true)
+        let victim = try temp.file("data/unverified.bin", bytes: 64)
+        let service = TrashService(
+            log: OperationLog(directory: logs),
+            home: temp.url.appendingPathComponent("home").path,
+            selfBundle: temp.url.appendingPathComponent("Tessera.app"))
+
+        // Permanent delete without expectedIdentity must fail closed and leave the file intact.
+        let unverified = await service.permanentlyDeleteItems([
+            TrashTarget(url: victim, name: "unverified.bin", bytes: 64, expectedIdentity: nil)
+        ])
+        #expect(unverified.succeeded.isEmpty)
+        #expect(unverified.failed.first?.error == TrashRejection.unverifiedIdentity.message)
+        #expect(FileManager.default.fileExists(atPath: victim.path))
+
+        // Attempting to delete the audit log file itself or any ancestor directory must be refused.
+        #expect(service.rejection(for: service.log.fileURL) == .protectedAuditLog)
+        #expect(service.rejection(for: logs) == .protectedAuditLog)
+        #expect(service.rejection(for: auditRoot) == .protectedAuditLog)
     }
 
     @Test func refusesCaseAliasesAndIntermediateSymlinksIntoProtectedTrees() throws {
@@ -359,6 +384,7 @@ struct TrashServiceTests {
     @Test func abortsDeletionWhenAuditLogCannotBeWritten() async throws {
         let temp = try TemporaryTree("tessera-unwritable-log")
         let victim = try temp.file("data/target.bin", bytes: 128)
+        let victimID = try #require(FileIdentity.capture(atPath: victim.path))
         // Point OperationLog.directory at an existing regular file so directory creation fails.
         let blockingFile = try temp.file("not-a-directory", bytes: 4)
 
@@ -368,7 +394,7 @@ struct TrashServiceTests {
             selfBundle: temp.url.appendingPathComponent("Tessera.app"))
 
         let report = await service.permanentlyDeleteItems([
-            TrashTarget(url: victim, name: "target.bin", bytes: 128)
+            TrashTarget(url: victim, name: "target.bin", bytes: 128, expectedIdentity: victimID)
         ])
         #expect(report.succeeded.isEmpty)
         #expect(report.failed.count == 1)

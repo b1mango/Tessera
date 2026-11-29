@@ -200,6 +200,14 @@ final class AppsModel {
 
     var trashCandidatesBytes: UInt64 { trashCandidates.reduce(0) { $0 &+ $1.sizeBytes } }
 
+    func isCandidateUnverified(_ record: AppRecord) -> Bool {
+        trashCandidateIdentities[record.path] == nil
+    }
+
+    var hasVerifiedTrashCandidates: Bool {
+        trashCandidates.contains { trashCandidateIdentities[$0.path] != nil }
+    }
+
     /// Confirms the review: quits running copies, moves to the Trash, logs.
     func confirmTrash() {
         guard trashPhase == .review else { return }
@@ -212,7 +220,7 @@ final class AppsModel {
         let targets = trashCandidates.map { record in
             TrashTarget(record, expectedIdentity: trashCandidateIdentities[record.path])
         }
-        let report = await trashService.trashApplications(targets)
+        let report = await trashService.trashApplications(targets, requireIdentity: true)
         let removed = Set(report.succeeded.map(\.path))
         checkedPaths.subtract(removed)
         removed.forEach { icons[$0] = nil }

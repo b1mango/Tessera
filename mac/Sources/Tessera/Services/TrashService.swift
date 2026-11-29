@@ -9,9 +9,13 @@ enum TrashRejection: Error, Equatable, Sendable {
     case home
     case protectedSystemPath(String)
     case protectedFolder(String)
+    case protectedAuditLog
     case runningApplication
     case notFound
     case identityChanged
+    case unverifiedIdentity
+    case crossesMountPoint
+    case stagingCleanupFailed(String, String)
 
     var message: String {
         switch self {
@@ -20,9 +24,14 @@ enum TrashRejection: Error, Equatable, Sendable {
         case .home: L10n.string("trash.reject.home")
         case .protectedSystemPath(let base): L10n.format("trash.reject.system", base)
         case .protectedFolder(let path): L10n.format("trash.reject.folder", path)
+        case .protectedAuditLog: L10n.string("trash.reject.auditLog")
         case .runningApplication: L10n.string("trash.reject.self")
         case .notFound: L10n.string("trash.reject.notFound")
         case .identityChanged: L10n.string("trash.reject.identityChanged")
+        case .unverifiedIdentity: L10n.string("trash.reject.unverifiedIdentity")
+        case .crossesMountPoint: L10n.string("trash.reject.crossesMountPoint")
+        case .stagingCleanupFailed(let stagedPath, let detail):
+            L10n.format("trash.error.stagingIncomplete", stagedPath, detail)
         }
     }
 }
@@ -147,15 +156,30 @@ struct OperationLog: Sendable {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         var line = try encoder.encode(entry)
         line.append(0x0A)
-        if !fm.fileExists(atPath: fileURL.path) {
-            try line.write(to: fileURL, options: .atomic)
-            return
+
+        // Open with O_CREAT | O_APPEND so both initial creation and subsequent
+        // appends go through the same fsync'd durability path before deletion.
+        let fd = open(fileURL.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
-        let handle = try FileHandle(forWritingTo: fileURL)
-        defer { try? handle.close() }
-        try handle.seekToEnd()
-        try handle.write(contentsOf: line)
-        try handle.synchronize()
+        defer { close(fd) }
+
+        try line.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return }
+            var written = 0
+            while written < rawBuffer.count {
+                let n = Darwin.write(fd, base.advanced(by: written), rawBuffer.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                written += n
+            }
+        }
+        if fsync(fd) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
     }
 
     /// Every record, oldest first (tests and diagnostics).
@@ -215,10 +239,20 @@ struct TrashService {
         _ = try await NSWorkspace.shared.recycle(urls)
     }
 
-    /// Pinned-directory permanent deletion: opens the parent directory once,
-    /// verifies both parent and target `(dev, ino)` without following symlinks,
-    /// unlinks files/symlinks via `unlinkat`, and stages directories via
-    /// `renameat` inside the pinned parent before recursive `openat`/`unlinkat`.
+    /// Pinned-directory permanent deletion:
+    /// 1. Opens the parent directory once and verifies its `(dev, ino)`.
+    /// 2. Verifies target `(dev, ino)` with `fstatat(..., AT_SYMLINK_NOFOLLOW)`.
+    /// 3. Atomically stages BOTH files and directories to a unique hidden name
+    ///    inside the pinned parent via `renameatx_np(..., RENAME_EXCL)` and
+    ///    re-verifies the staged object's `(dev, ino)` (on the opened directory
+    ///    FD for directories). Any mismatch triggers an atomic rollback before
+    ///    a single byte is unlinked.
+    /// 4. For directories, runs a read-only mountpoint preflight walk across the
+    ///    staged tree BEFORE unlinking anything; if any subdirectory crosses a
+    ///    filesystem boundary (`st_dev != expected.device`), atomically restores
+    ///    the staged directory to its original name and rejects the deletion.
+    /// 5. Performs recursive `openat(O_NOFOLLOW)` + `fstat` device-check +
+    ///    `unlinkat` deletion using the already-verified directory FD.
     static func removeItemPermanentlyVerified(_ url: URL, expected: FileIdentity) async throws {
         let standardized = url.standardized.path
         let parentURL = URL(fileURLWithPath: standardized).deletingLastPathComponent()
@@ -254,46 +288,88 @@ struct TrashService {
             throw TrashRejection.identityChanged
         }
 
+        // Stage into a unique unguessable sibling name inside the pinned parent.
+        let stagingName = ".tessera-rm-\(UUID().uuidString)"
+        guard renameatx_np(parentFD, leafName, parentFD, stagingName, UInt32(RENAME_EXCL)) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        func rollbackStaged() {
+            _ = renameatx_np(parentFD, stagingName, parentFD, leafName, UInt32(RENAME_EXCL))
+        }
+
         if !isDir {
-            if unlinkat(parentFD, leafName, 0) != 0 {
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            var stagedStat = stat()
+            guard fstatat(parentFD, stagingName, &stagedStat, AT_SYMLINK_NOFOLLOW) == 0,
+                stagedStat.st_dev == expected.device,
+                stagedStat.st_ino == expected.inode,
+                (stagedStat.st_mode & S_IFMT) != S_IFDIR
+            else {
+                rollbackStaged()
+                throw TrashRejection.identityChanged
+            }
+            if unlinkat(parentFD, stagingName, 0) != 0 {
+                let err = errno
+                rollbackStaged()
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
             }
             return
         }
 
-        // Stage the verified directory to a unique sibling name in the pinned parent
-        // so concurrent path swaps cannot redirect recursive removal.
-        let stagingName = ".tessera-rm-\(UUID().uuidString)"
-        guard renameat(parentFD, leafName, parentFD, stagingName) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        // Open the staged directory first, then verify `fstat(stagedFD)` on the
+        // opened descriptor itself so no name swap can redirect traversal.
+        let stagedFD = openat(parentFD, stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard stagedFD >= 0 else {
+            let err = errno
+            rollbackStaged()
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
 
         var stagedStat = stat()
-        guard fstatat(parentFD, stagingName, &stagedStat, AT_SYMLINK_NOFOLLOW) == 0,
+        guard fstat(stagedFD, &stagedStat) == 0,
             stagedStat.st_dev == expected.device,
             stagedStat.st_ino == expected.inode
         else {
+            close(stagedFD)
+            rollbackStaged()
             throw TrashRejection.identityChanged
         }
 
-        try removeDirectoryContents(parentFD: parentFD, name: stagingName)
-        if unlinkat(parentFD, stagingName, AT_REMOVEDIR) != 0 {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        // Preflight read-only walk: reject BEFORE unlinking anything if any
+        // nested subdirectory crosses onto another mounted volume.
+        do {
+            try verifySameFilesystem(dirFD: stagedFD, expectedDevice: expected.device)
+        } catch {
+            close(stagedFD)
+            rollbackStaged()
+            throw error
+        }
+
+        let stagedFullPath = parentPath == "/" ? "/\(stagingName)" : "\(parentPath)/\(stagingName)"
+        do {
+            try removeDirectoryContents(dirFD: stagedFD, expectedDevice: expected.device)
+            close(stagedFD)
+            if unlinkat(parentFD, stagingName, AT_REMOVEDIR) != 0 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        } catch {
+            close(stagedFD)
+            // Surface the exact staged path if partial removal left remnants under the staging name.
+            throw TrashRejection.stagingCleanupFailed(stagedFullPath, describeError(error))
         }
     }
 
-    private static func removeDirectoryContents(parentFD: Int32, name: String) throws {
-        let dirFD = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard dirFD >= 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
-        // `fdopendir` takes ownership of `dirFD` on success.
-        guard let dir = fdopendir(dirFD) else {
+    /// Read-only preflight verifying no descendant directory crosses onto another volume.
+    private static func verifySameFilesystem(dirFD: Int32, expectedDevice: dev_t) throws {
+        let dupFD = dup(dirFD)
+        guard dupFD >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        guard let dir = fdopendir(dupFD) else {
             let err = errno
-            close(dirFD)
+            close(dupFD)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
         defer { closedir(dir) }
+        rewinddir(dir)
 
         while let entryPtr = readdir(dir) {
             let entryName = withUnsafePointer(to: entryPtr.pointee.d_name) { ptr in
@@ -307,8 +383,77 @@ struct TrashService {
                 if err == ENOENT { continue }
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
             }
+            if childStat.st_dev != expectedDevice {
+                throw TrashRejection.crossesMountPoint
+            }
             if (childStat.st_mode & S_IFMT) == S_IFDIR {
-                try removeDirectoryContents(parentFD: dirFD, name: entryName)
+                let childFD = openat(dirFD, entryName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard childFD >= 0 else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                defer { close(childFD) }
+                var openStat = stat()
+                guard fstat(childFD, &openStat) == 0 else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                guard openStat.st_dev == expectedDevice else {
+                    throw TrashRejection.crossesMountPoint
+                }
+                try verifySameFilesystem(dirFD: childFD, expectedDevice: expectedDevice)
+            }
+        }
+    }
+
+    /// Recursively removes contents of an already-opened, device-verified directory FD.
+    /// Does not close `dirFD` (caller closes it).
+    private static func removeDirectoryContents(dirFD: Int32, expectedDevice: dev_t) throws {
+        let dupFD = dup(dirFD)
+        guard dupFD >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        guard let dir = fdopendir(dupFD) else {
+            let err = errno
+            close(dupFD)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        defer { closedir(dir) }
+        rewinddir(dir)
+
+        while let entryPtr = readdir(dir) {
+            let entryName = withUnsafePointer(to: entryPtr.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+            }
+            if entryName == "." || entryName == ".." { continue }
+
+            var childStat = stat()
+            guard fstatat(dirFD, entryName, &childStat, AT_SYMLINK_NOFOLLOW) == 0 else {
+                let err = errno
+                if err == ENOENT { continue }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+            }
+            guard childStat.st_dev == expectedDevice else {
+                throw TrashRejection.crossesMountPoint
+            }
+            if (childStat.st_mode & S_IFMT) == S_IFDIR {
+                let childFD = openat(dirFD, entryName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard childFD >= 0 else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                var openStat = stat()
+                guard fstat(childFD, &openStat) == 0 else {
+                    let err = errno
+                    close(childFD)
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+                }
+                guard openStat.st_dev == expectedDevice else {
+                    close(childFD)
+                    throw TrashRejection.crossesMountPoint
+                }
+                do {
+                    try removeDirectoryContents(dirFD: childFD, expectedDevice: expectedDevice)
+                    close(childFD)
+                } catch {
+                    close(childFD)
+                    throw error
+                }
                 if unlinkat(dirFD, entryName, AT_REMOVEDIR) != 0 {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
@@ -385,7 +530,7 @@ struct TrashService {
 
     /// Pure lexical validation (case-insensitive to match APFS defaults).
     private nonisolated static func lexicalRejection(
-        forPath path: String, home: String, selfPaths: Set<String>
+        forPath path: String, home: String, selfPaths: Set<String>, auditLogPaths: Set<String>
     ) -> TrashRejection? {
         if path == "/" || path.isEmpty { return .root }
         let lowerPath = normalizedLower(path)
@@ -406,47 +551,70 @@ struct TrashService {
         where ProtectedLocations.isSameOrInside(path, selfPath) || ProtectedLocations.isSameOrInside(selfPath, path) {
             return .runningApplication
         }
+        // Protect the audit log file and every ancestor directory holding it.
+        for auditPath in auditLogPaths
+        where ProtectedLocations.isSameOrInside(auditPath, path) || ProtectedLocations.isSameOrInside(path, auditPath) {
+            return .protectedAuditLog
+        }
         return nil
     }
 
     /// Pure validation; `nil` means the path may be moved to the Trash or deleted.
     /// `resolveLinks: false` keeps it strictly lexical (safe for table rendering).
     /// `resolveLinks: true` also resolves intermediate directory symlinks, checks
-    /// case-insensitive aliases, and verifies POSIX `(dev, ino)` identity of the
-    /// target and its real ancestors against protected roots/trees (distinguishing
-    /// a leaf symlink from an intermediate directory symlink).
+    /// case-insensitive aliases, protects the audit log and its ancestors, and
+    /// verifies POSIX `(dev, ino)` identity of the target and its real ancestors
+    /// against protected roots/trees.
     nonisolated static func rejection(
-        for url: URL, home: String, selfBundle: URL, resolveLinks: Bool = true
+        for url: URL,
+        home: String,
+        selfBundle: URL,
+        auditLogURL: URL? = nil,
+        resolveLinks: Bool = true
     ) -> TrashRejection? {
         let raw = url.path
         guard raw.hasPrefix("/") else { return .notAbsolute }
         let path = URL(fileURLWithPath: raw).standardized.path
         let home = URL(fileURLWithPath: home).standardized.path
         var selfPaths = Set([selfBundle.standardizedFileURL.path])
+        var auditPaths: Set<String> = []
+        if let auditLogURL {
+            let std = auditLogURL.standardizedFileURL.path
+            auditPaths.insert(std)
+            if resolveLinks {
+                let parentResolved = auditLogURL.deletingLastPathComponent().resolvingSymlinksInPath()
+                    .standardizedFileURL.path
+                auditPaths.insert(
+                    parentResolved == "/"
+                        ? "/\(auditLogURL.lastPathComponent)"
+                        : "\(parentResolved)/\(auditLogURL.lastPathComponent)")
+            }
+        }
         if resolveLinks {
             selfPaths.insert(selfBundle.resolvingSymlinksInPath().standardizedFileURL.path)
         }
 
-        if let rejection = lexicalRejection(forPath: path, home: home, selfPaths: selfPaths) {
+        if let rejection = lexicalRejection(
+            forPath: path, home: home, selfPaths: selfPaths, auditLogPaths: auditPaths)
+        {
             return rejection
         }
         guard resolveLinks else { return nil }
 
         // Resolve ONLY intermediate parent directories first (leaving a leaf symlink intact).
-        // If any intermediate component is a symlink into a protected tree (e.g. /tmp/link_to_usr/bin/foo),
-        // `effectivePath` lands inside `/usr` and is rejected by the full rule set.
         let parentURL = URL(fileURLWithPath: path).deletingLastPathComponent()
         let leafName = URL(fileURLWithPath: path).lastPathComponent
         let resolvedParent = parentURL.resolvingSymlinksInPath().standardizedFileURL.path
         let effectivePath =
             resolvedParent == "/" ? "/\(leafName)" : "\(resolvedParent)/\(leafName)"
         if effectivePath != path,
-            let rejection = lexicalRejection(forPath: effectivePath, home: home, selfPaths: selfPaths)
+            let rejection = lexicalRejection(
+                forPath: effectivePath, home: home, selfPaths: selfPaths, auditLogPaths: auditPaths)
         {
             return rejection
         }
 
-        // Check if a leaf symlink points directly to Tessera itself (or inside it).
+        // Check if a leaf symlink points directly to Tessera itself or the audit log.
         let resolvedLeaf = url.resolvingSymlinksInPath().standardizedFileURL.path
         if resolvedLeaf != effectivePath {
             for selfPath in selfPaths
@@ -455,12 +623,16 @@ struct TrashService {
             {
                 return .runningApplication
             }
+            for auditPath in auditPaths
+            where ProtectedLocations.isSameOrInside(auditPath, resolvedLeaf)
+                || ProtectedLocations.isSameOrInside(resolvedLeaf, auditPath)
+            {
+                return .protectedAuditLog
+            }
         }
 
-        // POSIX (dev, ino) verification against protected roots, prefixes, folders and selfBundle.
-        // Uses `lstat` on the target (so a leaf symlink in /tmp pointing to /System is still allowed
-        // to be unlinked as a link) and `stat` on real ancestors (catching firmlinks, case aliases
-        // and symlinked intermediate paths).
+        // POSIX (dev, ino) verification against protected roots, prefixes, folders,
+        // selfBundle and the audit log + its ancestors.
         guard let targetID = DevIno.lstatPath(effectivePath) else {
             return nil  // Missing path is handled separately as `.notFound` on execution.
         }
@@ -502,9 +674,24 @@ struct TrashService {
         }
         if selfIDs.contains(targetID) { return .runningApplication }
 
+        // Ensure target is neither the audit log itself nor any existing ancestor of it.
+        for auditPath in auditPaths {
+            var cursor = auditPath
+            var steps = 0
+            while steps < 256 {
+                if let id = DevIno.statPath(cursor), id == targetID {
+                    return .protectedAuditLog
+                }
+                if cursor == "/" || cursor.isEmpty { break }
+                let next = URL(fileURLWithPath: cursor).deletingLastPathComponent().standardized.path
+                if next == cursor { break }
+                cursor = next
+                steps += 1
+            }
+        }
+
         // Walk real ancestors from resolvedParent up to `/` to ensure the target
-        // is not inside any protected prefix tree or inside Tessera itself, and
-        // is not an ancestor of Tessera itself.
+        // is not inside any protected prefix tree or inside Tessera itself.
         var ancestor = resolvedParent
         var depth = 0
         while depth < 256 {
@@ -543,7 +730,8 @@ struct TrashService {
     }
 
     func rejection(for url: URL, resolveLinks: Bool = true) -> TrashRejection? {
-        Self.rejection(for: url, home: home, selfBundle: selfBundle, resolveLinks: resolveLinks)
+        Self.rejection(
+            for: url, home: home, selfBundle: selfBundle, auditLogURL: log.fileURL, resolveLinks: resolveLinks)
     }
 
     // MARK: Running applications
@@ -587,24 +775,25 @@ struct TrashService {
     // MARK: Execution
 
     /// Moves each application to the Trash. Rejected and failed items are logged too.
-    func trashApplications(_ targets: [TrashTarget]) async -> TrashBatchReport {
-        await execute(targets, action: "trash.application", permanent: false)
+    func trashApplications(_ targets: [TrashTarget], requireIdentity: Bool = false) async -> TrashBatchReport {
+        await execute(targets, action: "trash.application", permanent: false, requireIdentity: requireIdentity)
     }
 
     /// Moves arbitrary files or folders (from Space) to the Trash via Finder
     /// (`NSWorkspace.recycle`) so Finder keeps «Put Back» metadata.
-    func trashItems(_ targets: [TrashTarget]) async -> TrashBatchReport {
-        await execute(targets, action: "trash.item", permanent: false)
+    func trashItems(_ targets: [TrashTarget], requireIdentity: Bool = false) async -> TrashBatchReport {
+        await execute(targets, action: "trash.item", permanent: false, requireIdentity: requireIdentity)
     }
 
-    /// Permanently removes items after explicit double confirmation. Runs the
-    /// exact same protected-path & identity checks and write-ahead audit logging.
+    /// Permanently removes items after explicit double confirmation. Always
+    /// requires a previously captured `expectedIdentity` so no unverified or
+    /// replaced object can ever be permanently deleted.
     func permanentlyDeleteItems(_ targets: [TrashTarget]) async -> TrashBatchReport {
-        await execute(targets, action: "delete.permanent", permanent: true)
+        await execute(targets, action: "delete.permanent", permanent: true, requireIdentity: true)
     }
 
     private func execute(
-        _ targets: [TrashTarget], action: String, permanent: Bool
+        _ targets: [TrashTarget], action: String, permanent: Bool, requireIdentity: Bool
     ) async -> TrashBatchReport {
         struct Pending {
             let index: Int
@@ -641,8 +830,8 @@ struct TrashService {
                 ))
         }
 
-        // Phase 1: Validate every target, quit running apps, re-verify protection &
-        // file identity immediately after quitting, and persist write-ahead intent.
+        // Phase 1: Validate every target, enforce required identity binding,
+        // quit running apps, re-verify protection & identity, and persist write-ahead intent.
         for (index, target) in targets.enumerated() {
             let operationID = UUID().uuidString
             let path = target.url.path
@@ -653,6 +842,16 @@ struct TrashService {
                     try writeLog(
                         operationID: operationID, phase: "result", target: target, result: "rejected",
                         error: rejection.message)
+                } catch { recordAuditError(error) }
+                continue
+            }
+            if requireIdentity && target.expectedIdentity == nil {
+                let message = TrashRejection.unverifiedIdentity.message
+                outcomes[index].error = message
+                do {
+                    try writeLog(
+                        operationID: operationID, phase: "result", target: target, result: "rejected",
+                        error: message)
                 } catch { recordAuditError(error) }
                 continue
             }
