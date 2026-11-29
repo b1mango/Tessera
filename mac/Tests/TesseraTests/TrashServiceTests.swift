@@ -186,4 +186,151 @@ struct TrashServiceTests {
         #expect(apps.trashPhase == nil)
         #expect(apps.trashCandidates.isEmpty)
     }
+
+    @Test func trashItemsBatchAndCancelledElevation() async throws {
+        let temp = try TemporaryTree("tessera-space-trash")
+        let logs = temp.url.appendingPathComponent("Logs", isDirectory: true)
+        let trash = temp.url.appendingPathComponent("Trash", isDirectory: true)
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+        let a = try temp.file("data/a.bin", bytes: 512)
+        let b = try temp.file("data/b.bin", bytes: 1024)
+
+        var batchCallCount = 0
+        let service = TrashService(
+            log: OperationLog(directory: logs),
+            home: temp.url.appendingPathComponent("home").path,
+            selfBundle: temp.url.appendingPathComponent("Tessera.app"),
+            recycleBatch: { urls in
+                batchCallCount += 1
+                for url in urls {
+                    try FileManager.default.moveItem(at: url, to: trash.appendingPathComponent(url.lastPathComponent))
+                }
+            })
+
+        let targets = [
+            TrashTarget(url: a, name: "a.bin", bytes: 512),
+            TrashTarget(url: b, name: "b.bin", bytes: 1024),
+            TrashTarget(url: URL(fileURLWithPath: "/System/Library/CoreServices"), name: "CoreServices", bytes: 99),
+        ]
+        let report = await service.trashItems(targets)
+        #expect(batchCallCount == 1)
+        #expect(report.succeeded.map(\.name) == ["a.bin", "b.bin"])
+        #expect(report.failed.map(\.name) == ["CoreServices"])
+        #expect(report.freedBytes == 1536)
+
+        let entries = try service.log.entries()
+        #expect(entries.map(\.action) == ["trash.item", "trash.item", "trash.item"])
+        #expect(entries.map(\.result) == ["success", "success", "rejected"])
+
+        // Cancelled administrator auth marks every batch item failed with a localized message.
+        let c = try temp.file("data/c.bin", bytes: 64)
+        let d = try temp.file("data/d.bin", bytes: 64)
+        let cancelService = TrashService(
+            log: OperationLog(directory: temp.url.appendingPathComponent("LogsCancel")),
+            home: temp.url.appendingPathComponent("home").path,
+            selfBundle: temp.url.appendingPathComponent("Tessera.app"),
+            recycleBatch: { _ in
+                throw NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+            })
+        let cancelled = await cancelService.trashItems([
+            TrashTarget(url: c, name: "c.bin", bytes: 64),
+            TrashTarget(url: d, name: "d.bin", bytes: 64),
+        ])
+        #expect(cancelled.succeeded.isEmpty)
+        #expect(cancelled.failed.count == 2)
+        #expect(cancelled.failed.allSatisfy { $0.error == L10n.string("trash.error.authCancelled") })
+    }
+
+    @Test func permanentDeleteEnforcesGuardsAndLogs() async throws {
+        let temp = try TemporaryTree("tessera-perm-delete")
+        let logs = temp.url.appendingPathComponent("Logs", isDirectory: true)
+        let victim = try temp.file("cache/old.bin", bytes: 2048)
+
+        let service = TrashService(
+            log: OperationLog(directory: logs),
+            home: temp.url.appendingPathComponent("home").path,
+            selfBundle: temp.url.appendingPathComponent("Tessera.app"))
+
+        let report = await service.permanentlyDeleteItems([
+            TrashTarget(url: victim, name: "old.bin", bytes: 2048),
+            TrashTarget(url: URL(fileURLWithPath: "/usr/bin/env"), name: "env", bytes: 10),
+            TrashTarget(url: URL(fileURLWithPath: "/"), name: "/", bytes: 10),
+        ])
+        #expect(report.succeeded.map(\.name) == ["old.bin"])
+        #expect(report.failed.map(\.name) == ["env", "/"])
+        #expect(!FileManager.default.fileExists(atPath: victim.path))
+
+        let entries = try service.log.entries()
+        #expect(entries.map(\.action) == ["delete.permanent", "delete.permanent", "delete.permanent"])
+        #expect(entries.map(\.result) == ["success", "rejected", "rejected"])
+    }
+
+    @Test func spaceModelMarksNormalizesAncestorsAndDeletes() async throws {
+        let temp = try TemporaryTree("tessera-space-mark")
+        try temp.file("dir/child.bin", bytes: 8_192)
+        try temp.file("sibling.bin", bytes: 16_384)
+        let trash = temp.url.appendingPathComponent("Trash", isDirectory: true)
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+
+        let session = try #require(CoreScanSession(path: temp.url.path, threads: 2))
+        let scanResult = try #require(await session.waitUntilFinished(timeout: .seconds(15)))
+        let tree = try #require(scanResult.tree)
+
+        let suite = "tessera-space-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let service = TrashService(
+            log: OperationLog(directory: temp.url.appendingPathComponent("Logs")),
+            home: temp.url.appendingPathComponent("home").path,
+            selfBundle: temp.url.appendingPathComponent("Tessera.app"),
+            recycle: { url in
+                try FileManager.default.moveItem(at: url, to: trash.appendingPathComponent(url.lastPathComponent))
+            })
+        let space = SpaceModel(defaults: defaults, trashService: service)
+        space.install(tree)
+
+        let dirNode = try #require(tree.node(atPath: temp.canonicalPath + "/dir"))
+        let childNode = try #require(tree.node(atPath: temp.canonicalPath + "/dir/child.bin"))
+        let siblingNode = try #require(tree.node(atPath: temp.canonicalPath + "/sibling.bin"))
+
+        // Mark child, then mark its parent dir -> parent replaces child (no double counting).
+        space.toggleMark(node: childNode)
+        #expect(space.markedItems.count == 1)
+        #expect(space.markState(for: childNode) == .marked)
+
+        space.toggleMark(node: dirNode)
+        #expect(space.markedItems.count == 1)
+        #expect(space.markState(for: dirNode) == .marked)
+        #expect(space.markState(for: childNode) == .coveredByAncestor)
+
+        // Toggling a child covered by an already-marked ancestor does not unmark the ancestor.
+        space.toggleMark(node: childNode)
+        #expect(space.markState(for: dirNode) == .marked)
+
+        space.toggleMark(node: siblingNode)
+        #expect(space.markedItems.count == 2)
+
+        // Review -> permanent confirmation -> back -> execute trash.
+        space.beginTrashReview()
+        #expect(space.trashPhase == .review)
+        space.requestPermanentDeleteConfirmation()
+        #expect(space.trashPhase == .confirmingPermanent)
+        space.cancelPermanentDeleteConfirmation()
+        #expect(space.trashPhase == .review)
+
+        await space.performTrash(permanent: false)
+        guard case .finished(let report, let permanent) = space.trashPhase else {
+            Issue.record("expected finished trash phase")
+            return
+        }
+        #expect(permanent == false)
+        #expect(report.succeeded.count == 2)
+        #expect(space.markedItems.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: trash.appendingPathComponent("dir").path))
+        #expect(FileManager.default.fileExists(atPath: trash.appendingPathComponent("sibling.bin").path))
+
+        space.dismissTrashFlow()
+        #expect(space.trashPhase == nil)
+    }
 }

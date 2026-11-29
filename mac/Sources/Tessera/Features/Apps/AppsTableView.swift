@@ -24,7 +24,8 @@ struct AppsTableView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let table = NSTableView()
+        let table = AppsNSTableView()
+        table.onQuickLook = { [weak coordinator = context.coordinator] in coordinator?.quickLookSelection() }
         table.style = .fullWidth
         table.usesAlternatingRowBackgroundColors = true
         table.rowHeight = 24
@@ -224,7 +225,16 @@ final class AppsTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDe
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard !isApplyingState, let table else { return }
         let row = table.selectedRow
-        model.selectedID = rows.indices.contains(row) ? rows[row].id : nil
+        let record = rows.indices.contains(row) ? rows[row] : nil
+        model.selectedID = record?.id
+        QuickLookService.shared.updateIfVisible(path: record?.path)
+    }
+
+    func quickLookSelection() {
+        guard let table else { return }
+        let row = table.selectedRow
+        guard rows.indices.contains(row) else { return }
+        QuickLookService.shared.toggle(path: rows[row].path)
     }
 
     // MARK: Menus
@@ -247,6 +257,7 @@ final class AppsTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDe
             menu.addItem(reset)
         } else if menu === rowMenu, let record = clickedRecord() {
             add(L10n.string("action.revealInFinder"), #selector(revealInFinder(_:)), record, to: menu)
+            add(L10n.string("action.quickLook"), #selector(quickLook(_:)), record, to: menu)
             add(L10n.string("action.showInSpace"), #selector(showInSpace(_:)), record, to: menu)
             menu.addItem(.separator())
             add(L10n.string("action.copyPath"), #selector(copyPath(_:)), record, to: menu)
@@ -290,6 +301,10 @@ final class AppsTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDe
         if let record = record(from: sender) { FinderService.reveal(record.path) }
     }
 
+    @objc private func quickLook(_ sender: NSMenuItem) {
+        if let record = record(from: sender) { QuickLookService.shared.preview(path: record.path) }
+    }
+
     @objc private func showInSpace(_ sender: NSMenuItem) {
         if let record = record(from: sender) { onShowInSpace?(record) }
     }
@@ -305,6 +320,21 @@ final class AppsTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDe
     @objc private func doubleClicked(_ sender: Any?) {
         guard let table, rows.indices.contains(table.clickedRow) else { return }
         onShowInSpace?(rows[table.clickedRow])
+    }
+}
+
+/// `NSTableView` subclass that handles Spacebar Quick Look for the selected row
+/// without intercepting typing in the toolbar search field.
+final class AppsNSTableView: NSTableView {
+    var onQuickLook: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option])
+        if event.keyCode == 49 && modifiers.isEmpty {
+            onQuickLook?()
+            return
+        }
+        super.keyDown(with: event)
     }
 }
 

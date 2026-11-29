@@ -55,42 +55,19 @@ struct FullDiskAccessGuideCard: View {
     // MARK: Guide
 
     private var guideContent: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "lock.shield")
-                    .font(.system(size: 28))
+                    .font(.system(size: 24))
                     .foregroundStyle(Color.orange)
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(L10n.string(context == .space ? "fda.guide.space.title" : "fda.card.missing"))
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                     Text(L10n.string(context == .space ? "fda.guide.space.body" : "fda.card.missingBody"))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 0)
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(1...3, id: \.self) { step in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("\(step)")
-                            .font(.system(size: 11, weight: .semibold))
-                            .monospacedDigit()
-                            .frame(width: 18, height: 18)
-                            .background(Color.accentColor.opacity(0.15), in: Circle())
-                        Text(L10n.string("fda.guide.step\(step)"))
-                            .font(.system(size: 12))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-
-            HStack(spacing: 12) {
-                AppDragChip()
-                Button(L10n.string("fda.guide.reveal")) { SystemStatusService.revealApplicationInFinder() }
-                    .buttonStyle(.link)
-                    .font(.system(size: 12))
                 Spacer(minLength: 0)
             }
 
@@ -104,11 +81,19 @@ struct FullDiskAccessGuideCard: View {
             }
             .controlSize(.regular)
 
+            HStack(spacing: 10) {
+                AppDragChip()
+                Button(L10n.string("fda.guide.reveal")) { SystemStatusService.revealApplicationInFinder() }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11.5))
+                Spacer(minLength: 0)
+            }
+
             if onChooseFolder != nil || onShowDemo != nil {
                 Divider()
                 HStack(spacing: 8) {
                     Text(L10n.string("fda.guide.alternatives"))
-                        .font(.system(size: 12))
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                     if let onChooseFolder {
                         Button {
@@ -127,11 +112,6 @@ struct FullDiskAccessGuideCard: View {
                 }
                 .controlSize(.small)
             }
-
-            Text(L10n.string("fda.guide.note"))
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(8)
     }

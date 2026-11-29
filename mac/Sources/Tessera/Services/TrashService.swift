@@ -118,22 +118,76 @@ struct OperationLog: Sendable {
 }
 
 /// The only place that deletes anything. Every target is validated against a
-/// protected-path list, running copies are asked to quit, items go to the
-/// Trash through `NSWorkspace.recycle` (Finder keeps «Put Back»), and each
+/// protected-path list, running copies are asked to quit (for apps), items go
+/// to the Trash through `NSWorkspace.recycle` (Finder keeps «Put Back») or are
+/// permanently removed only after explicit double confirmation, and each
 /// outcome is logged.
 @MainActor
 struct TrashService {
     typealias Recycler = @MainActor (URL) async throws -> Void
+    typealias BatchRecycler = @MainActor ([URL]) async throws -> Void
+    typealias Remover = @MainActor (URL) async throws -> Void
 
-    var log = OperationLog()
-    var home = FileManager.default.homeDirectoryForCurrentUser.path
-    var selfBundle = Bundle.main.bundleURL
+    var log: OperationLog
+    var home: String
+    var selfBundle: URL
     /// How long a running application gets to quit after `terminate()`.
-    var quitTimeout: Duration = .seconds(6)
-    var recycle: Recycler = TrashService.recycleWithWorkspace
+    var quitTimeout: Duration
+    var recycle: Recycler
+    /// Optional multi-item recycler (defaults to `NSWorkspace.shared.recycle(_:)`
+    /// so Finder asks for administrator approval once for an entire batch).
+    var recycleBatch: BatchRecycler?
+    var removePermanently: Remover
+
+    init(
+        log: OperationLog = OperationLog(),
+        home: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        selfBundle: URL = Bundle.main.bundleURL,
+        quitTimeout: Duration = .seconds(6),
+        recycle: Recycler? = nil,
+        recycleBatch: BatchRecycler? = nil,
+        removePermanently: @escaping Remover = TrashService.removeItemPermanently
+    ) {
+        self.log = log
+        self.home = home
+        self.selfBundle = selfBundle
+        self.quitTimeout = quitTimeout
+        self.recycle = recycle ?? TrashService.recycleWithWorkspace
+        self.recycleBatch = recycleBatch ?? (recycle == nil ? TrashService.recycleBatchWithWorkspace : nil)
+        self.removePermanently = removePermanently
+    }
 
     static func recycleWithWorkspace(_ url: URL) async throws {
         _ = try await NSWorkspace.shared.recycle([url])
+    }
+
+    static func recycleBatchWithWorkspace(_ urls: [URL]) async throws {
+        guard !urls.isEmpty else { return }
+        _ = try await NSWorkspace.shared.recycle(urls)
+    }
+
+    static func removeItemPermanently(_ url: URL) async throws {
+        try FileManager.default.removeItem(at: url)
+    }
+
+    /// True when the parent directory is not writable by the current user, so
+    /// Finder may prompt for administrator authentication before recycling.
+    nonisolated static func mayRequireElevation(for url: URL) -> Bool {
+        let parent = url.deletingLastPathComponent().path
+        return !FileManager.default.isWritableFile(atPath: parent)
+    }
+
+    nonisolated static func isUserCancelled(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return (nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError)
+            || (nsError.domain == NSOSStatusErrorDomain && nsError.code == -128)
+    }
+
+    nonisolated static func describeError(_ error: Error) -> String {
+        if isUserCancelled(error) {
+            return L10n.string("trash.error.authCancelled")
+        }
+        return error.localizedDescription
     }
 
     // MARK: Validation
@@ -233,36 +287,100 @@ struct TrashService {
 
     // MARK: Execution
 
-    /// Moves each application to the Trash, one at a time, so every failure
-    /// carries its own reason. Rejected and failed items are logged too.
+    /// Moves each application to the Trash. Rejected and failed items are logged too.
     func trashApplications(_ targets: [TrashTarget]) async -> TrashBatchReport {
-        var report = TrashBatchReport()
-        for target in targets {
+        await execute(targets, action: "trash.application", permanent: false)
+    }
+
+    /// Moves arbitrary files or folders (from Space) to the Trash via Finder
+    /// (`NSWorkspace.recycle`) so Finder keeps «Put Back» metadata.
+    func trashItems(_ targets: [TrashTarget]) async -> TrashBatchReport {
+        await execute(targets, action: "trash.item", permanent: false)
+    }
+
+    /// Permanently removes items after explicit double confirmation. Runs the
+    /// exact same protected-path checks and logs every attempt.
+    func permanentlyDeleteItems(_ targets: [TrashTarget]) async -> TrashBatchReport {
+        await execute(targets, action: "delete.permanent", permanent: true)
+    }
+
+    private func execute(
+        _ targets: [TrashTarget], action: String, permanent: Bool
+    ) async -> TrashBatchReport {
+        struct Pending {
+            let index: Int
+            let target: TrashTarget
+        }
+
+        var outcomes = Array(repeating: (result: TrashItemResult(path: "", name: "", bytes: 0, error: nil), logResult: "success"), count: targets.count)
+        var ready: [Pending] = []
+
+        for (index, target) in targets.enumerated() {
             let path = target.url.path
             var result = TrashItemResult(path: path, name: target.name, bytes: target.bytes, error: nil)
-            var outcome = "success"
             if let rejection = rejection(for: target.url) {
                 result.error = rejection.message
-                outcome = "rejected"
+                outcomes[index] = (result, "rejected")
             } else if (try? FileManager.default.attributesOfItem(atPath: path)) == nil {
                 result.error = TrashRejection.notFound.message
-                outcome = "rejected"
+                outcomes[index] = (result, "rejected")
             } else if !(await quit(Self.runningApplications(for: target))) {
                 result.error = L10n.string("trash.error.stillRunning")
-                outcome = "failed"
+                outcomes[index] = (result, "failed")
             } else {
-                do {
-                    try await recycle(target.url)
-                } catch {
-                    result.error = error.localizedDescription
-                    outcome = "failed"
+                outcomes[index] = (result, "success")
+                ready.append(Pending(index: index, target: target))
+            }
+        }
+
+        if !permanent, let batch = recycleBatch, ready.count > 1 {
+            do {
+                try await batch(ready.map(\.target.url))
+            } catch {
+                if Self.isUserCancelled(error) {
+                    let message = Self.describeError(error)
+                    for item in ready {
+                        outcomes[item.index].result.error = message
+                        outcomes[item.index].logResult = "failed"
+                    }
+                } else {
+                    // Fall back to one-by-one recycling so each failing item reports its own reason.
+                    for item in ready {
+                        let path = item.target.url.path
+                        if (try? FileManager.default.attributesOfItem(atPath: path)) == nil {
+                            continue  // Already moved by Finder before the batch threw.
+                        }
+                        do {
+                            try await recycle(item.target.url)
+                        } catch {
+                            outcomes[item.index].result.error = Self.describeError(error)
+                            outcomes[item.index].logResult = "failed"
+                        }
+                    }
                 }
             }
+        } else {
+            for item in ready {
+                do {
+                    if permanent {
+                        try await removePermanently(item.target.url)
+                    } else {
+                        try await recycle(item.target.url)
+                    }
+                } catch {
+                    outcomes[item.index].result.error = Self.describeError(error)
+                    outcomes[item.index].logResult = "failed"
+                }
+            }
+        }
+
+        var report = TrashBatchReport()
+        for (result, logResult) in outcomes {
             report.items.append(result)
             try? log.append(
                 OperationLogEntry(
-                    timestamp: Self.timestamp(), action: "trash.application", path: path, bytes: target.bytes,
-                    result: outcome, error: result.error))
+                    timestamp: Self.timestamp(), action: action, path: result.path, bytes: result.bytes,
+                    result: logResult, error: result.error))
         }
         return report
     }

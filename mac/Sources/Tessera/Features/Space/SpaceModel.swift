@@ -93,8 +93,39 @@ struct SpaceCheck: Equatable, Sendable {
     }
 }
 
+/// One hit returned by full-tree search (`ts_tree_search`).
+struct SpaceSearchResult: Identifiable, Equatable, Sendable {
+    var id: UInt32
+    var name: String
+    var path: String?
+    var allocSize: UInt64
+    var category: CoreCategory
+    var isDirectory: Bool
+}
+
+/// One node marked for deletion in «Space» (stored by standardized path so it
+/// survives tree snapshot refreshes).
+struct SpaceMarkedItem: Identifiable, Equatable, Sendable {
+    var id: String { path }
+    var path: String
+    var name: String
+    var allocSize: UInt64
+    var category: CoreCategory
+    var isDirectory: Bool
+    var mayRequireElevation: Bool
+}
+
+/// State of the «Space» review sheet.
+enum SpaceTrashPhase: Equatable, Sendable {
+    case review
+    case confirmingPermanent
+    case running(permanent: Bool)
+    case finished(report: TrashBatchReport, permanent: Bool)
+}
+
 /// State of the «Space» section: scanning, cache, FSEvents refresh, focus,
-/// selection and history. Animation lives in `TreemapNSView`.
+/// selection, full-tree search, mark-to-delete queue and history.
+/// Animation lives in `TreemapNSView`.
 @MainActor
 @Observable
 final class SpaceModel {
@@ -146,13 +177,26 @@ final class SpaceModel {
         didSet { defaults.set(depthLimit, forKey: Self.depthKey) }
     }
 
-    var searchText = ""
+    var searchText = "" {
+        didSet {
+            if searchText != oldValue { scheduleSearch() }
+        }
+    }
+    private(set) var searchResults: [SpaceSearchResult] = []
+    private(set) var isSearching = false
+
+    /// Items queued for deletion (`⌘⌫` or context menu), sorted largest first.
+    private(set) var markedItems: [SpaceMarkedItem] = []
+    private(set) var markedPaths: Set<String> = []
+    private(set) var trashPhase: SpaceTrashPhase?
+
     var inspectorTab: InspectorTab = .details
 
     /// Last known Full Disk Access state, pushed by `SystemStatusModel`;
     /// `nil` until the first probe finishes.
     private(set) var fullDiskAccess: Bool?
 
+    @ObservationIgnored var trashService: TrashService
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var focusRef = SpaceNodeRef.root
     @ObservationIgnored private var selectedRef: SpaceNodeRef?
@@ -160,11 +204,13 @@ final class SpaceModel {
     @ObservationIgnored private var session: CoreScanSession?
     @ObservationIgnored private var scanTask: Task<Void, Never>?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var watcher: CoreWatchThread?
     @ObservationIgnored private var activated = false
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, trashService: TrashService = TrashService()) {
         self.defaults = defaults
+        self.trashService = trashService
         var location = SpaceLocation(storageValue: defaults.string(forKey: Self.locationKey))
         if location == .code, !SpaceLocation.codeDirectoryExists { location = .home }
         self.location = location
@@ -178,6 +224,12 @@ final class SpaceModel {
     var canGoForward: Bool { !forwardStack.isEmpty }
     var canGoUp: Bool { focus != CoreTree.rootNode }
     var layoutMaxDepth: UInt16 { UInt16(depthLimit) }
+    var showsSearchResults: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && hasTree
+    }
+    var markedTotalBytes: UInt64 { markedItems.reduce(0) { $0 &+ $1.allocSize } }
+    var hasMarkedItems: Bool { !markedItems.isEmpty }
+    var isPresentingTrashReview: Bool { trashPhase != nil }
 
     /// Loads the remembered location the first time the section opens.
     func activate() {
@@ -399,6 +451,10 @@ final class SpaceModel {
         loadTask = nil
         scanTask?.cancel()
         scanTask = nil
+        searchTask?.cancel()
+        searchTask = nil
+        isSearching = false
+        searchResults = []
         session?.cancel()
         session = nil
         watcher?.cancel()
@@ -406,7 +462,7 @@ final class SpaceModel {
     }
 
     /// Replaces the snapshot and re-resolves focus and selection by path.
-    private func install(_ tree: CoreTree) {
+    func install(_ tree: CoreTree) {
         self.tree = tree
         treeVersion += 1
         focus = resolve(focusRef, in: tree) ?? CoreTree.rootNode
@@ -415,9 +471,11 @@ final class SpaceModel {
         if let pending = pendingRevealPath, let node = tree.node(atPath: pending) {
             pendingRevealPath = nil
             reveal(node: node, recordHistory: false)
+            scheduleSearch()
             return
         }
         refreshDerived()
+        scheduleSearch()
     }
 
     private func resolve(_ ref: SpaceNodeRef, in tree: CoreTree) -> UInt32? {
@@ -544,6 +602,7 @@ final class SpaceModel {
         selected = id
         selectedRef = id.map(reference)
         selectedDetail = id.flatMap(detail(for:))
+        QuickLookService.shared.updateIfVisible(path: selectedDetail?.path)
     }
 
     func resetZoom() {
@@ -589,7 +648,192 @@ final class SpaceModel {
         FinderService.reveal(path)
     }
 
+    /// Toggles Quick Look for `node`, or the current selection when `nil`.
+    func quickLook(node: UInt32? = nil) {
+        let targetPath = node.flatMap { path(of: $0) } ?? (selectedDetail ?? focusDetail)?.path
+        QuickLookService.shared.toggle(path: targetPath)
+    }
+
     func path(of id: UInt32) -> String? {
         tree?.nodePath(id)
+    }
+
+    // MARK: Full-tree search
+
+    func clearSearch() {
+        searchText = ""
+    }
+
+    private func scheduleSearch() {
+        searchTask?.cancel()
+        searchTask = nil
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, let tree else {
+            isSearching = false
+            searchResults = []
+            return
+        }
+        isSearching = true
+        searchTask = Task {
+            let hits = await Task.detached(priority: .userInitiated) { () -> [SpaceSearchResult] in
+                let ids = tree.search(root: CoreTree.rootNode, query: query, limit: 80)
+                var results: [SpaceSearchResult] = []
+                results.reserveCapacity(ids.count)
+                for id in ids {
+                    if Task.isCancelled { return [] }
+                    guard let info = tree.nodeInfo(id) else { continue }
+                    results.append(
+                        SpaceSearchResult(
+                            id: id,
+                            name: tree.nodeName(id) ?? "—",
+                            path: tree.nodePath(id),
+                            allocSize: info.allocSize,
+                            category: info.category,
+                            isDirectory: info.isDirectory
+                        ))
+                }
+                return results
+            }.value
+            guard !Task.isCancelled, self.tree === tree else { return }
+            self.searchResults = hits
+            self.isSearching = false
+        }
+    }
+
+    // MARK: Mark for deletion and Trash review
+
+    enum MarkState: Equatable, Sendable {
+        case unmarked, marked, coveredByAncestor
+    }
+
+    private static func standardized(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardized.path
+    }
+
+    func markState(forPath rawPath: String) -> MarkState {
+        let path = Self.standardized(rawPath)
+        if markedPaths.contains(path) { return .marked }
+        if markedPaths.contains(where: { $0 != path && ProtectedLocations.isSameOrInside(path, $0) }) {
+            return .coveredByAncestor
+        }
+        return .unmarked
+    }
+
+    func markState(for node: UInt32) -> MarkState {
+        guard let rawPath = path(of: node) else { return .unmarked }
+        return markState(forPath: rawPath)
+    }
+
+    func canMark(node: UInt32) -> Bool {
+        guard location != .demo, let rawPath = path(of: node) else { return false }
+        return trashService.rejection(for: URL(fileURLWithPath: rawPath), resolveLinks: false) == nil
+    }
+
+    /// Toggles deletion mark on `node`. Marking a parent replaces any marked
+    /// descendants so bytes are never double-counted; a child whose ancestor is
+    /// already marked stays covered rather than accidentally unmarking its parent.
+    func toggleMark(node: UInt32) {
+        guard let tree, let rawPath = tree.nodePath(node), let info = tree.nodeInfo(node) else { return }
+        let path = Self.standardized(rawPath)
+        if markedPaths.contains(path) {
+            removeMark(path: path)
+            return
+        }
+        guard canMark(node: node) else { return }
+        if markState(forPath: path) == .coveredByAncestor { return }
+
+        // Remove redundant descendants already covered by this new parent mark.
+        markedItems.removeAll { ProtectedLocations.isSameOrInside($0.path, path) }
+        let url = URL(fileURLWithPath: path)
+        let item = SpaceMarkedItem(
+            path: path,
+            name: displayName(of: node, in: tree),
+            allocSize: info.allocSize,
+            category: info.category,
+            isDirectory: info.isDirectory,
+            mayRequireElevation: TrashService.mayRequireElevation(for: url)
+        )
+        markedItems.append(item)
+        markedItems.sort {
+            if $0.allocSize != $1.allocSize { return $0.allocSize > $1.allocSize }
+            return $0.path < $1.path
+        }
+        markedPaths = Set(markedItems.map(\.path))
+    }
+
+    /// Toggles mark on the currently selected block (⌘⌫).
+    func toggleMarkSelection() {
+        guard let selected else { return }
+        toggleMark(node: selected)
+    }
+
+    func removeMark(path rawPath: String) {
+        let path = Self.standardized(rawPath)
+        markedItems.removeAll { $0.path == path }
+        markedPaths.remove(path)
+        if markedItems.isEmpty, trashPhase == .review || trashPhase == .confirmingPermanent {
+            trashPhase = nil
+        }
+    }
+
+    func clearMarks() {
+        markedItems.removeAll()
+        markedPaths.removeAll()
+        if trashPhase == .review || trashPhase == .confirmingPermanent {
+            trashPhase = nil
+        }
+    }
+
+    func beginTrashReview() {
+        guard !markedItems.isEmpty else { return }
+        trashPhase = .review
+    }
+
+    func requestPermanentDeleteConfirmation() {
+        guard trashPhase == .review, !markedItems.isEmpty else { return }
+        trashPhase = .confirmingPermanent
+    }
+
+    func cancelPermanentDeleteConfirmation() {
+        guard trashPhase == .confirmingPermanent else { return }
+        trashPhase = .review
+    }
+
+    func confirmTrash(permanent: Bool = false) {
+        switch trashPhase {
+        case .review where !permanent, .confirmingPermanent where permanent:
+            break
+        default:
+            return
+        }
+        Task { await performTrash(permanent: permanent) }
+    }
+
+    func performTrash(permanent: Bool = false) async {
+        guard !markedItems.isEmpty else { return }
+        trashPhase = .running(permanent: permanent)
+        let targets = markedItems.map {
+            TrashTarget(url: URL(fileURLWithPath: $0.path), name: $0.name, bytes: $0.allocSize)
+        }
+        let report =
+            permanent
+            ? await trashService.permanentlyDeleteItems(targets)
+            : await trashService.trashItems(targets)
+        let removed = Set(report.succeeded.map { Self.standardized($0.path) })
+        if !removed.isEmpty {
+            markedItems.removeAll { removed.contains($0.path) }
+            markedPaths = Set(markedItems.map(\.path))
+            if let watcher {
+                watcher.triggerRefresh()
+            } else if location != .demo, phase == .ready {
+                rescan()
+            }
+        }
+        trashPhase = .finished(report: report, permanent: permanent)
+    }
+
+    func dismissTrashFlow() {
+        if case .running = trashPhase { return }
+        trashPhase = nil
     }
 }

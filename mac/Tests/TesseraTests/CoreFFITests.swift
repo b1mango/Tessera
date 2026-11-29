@@ -197,6 +197,30 @@ struct CoreFFITests {
         #expect([.cancelled, .complete].contains(result.progress.state))
     }
 
+    @Test func searchFindsMultiTokenMatchesSortedBySize() async throws {
+        let temp = try TemporaryTree("tessera-search")
+        try temp.file("alpha/Report_2026_Final.pdf", bytes: 40_000)
+        try temp.file("beta/report_draft.pdf", bytes: 120_000)
+        try temp.file("beta/notes.txt", bytes: 10_000)
+        try temp.file("gamma/Final_REPORT_v2.PDF", bytes: 80_000)
+        let tree = try await scan(temp.url.path)
+
+        let pdfHits = tree.search(query: "report pdf", limit: 10)
+        #expect(pdfHits.count == 3)
+        let names = pdfHits.compactMap { tree.nodeName($0) }
+        #expect(names == ["report_draft.pdf", "Final_REPORT_v2.PDF", "Report_2026_Final.pdf"])
+
+        let finalHits = tree.search(query: "FINAL report", limit: 10)
+        #expect(finalHits.compactMap { tree.nodeName($0) } == ["Final_REPORT_v2.PDF", "Report_2026_Final.pdf"])
+
+        let beta = try #require(tree.node(atPath: temp.canonicalPath + "/beta"))
+        let betaHits = tree.search(root: beta, query: "report", limit: 10)
+        #expect(betaHits.compactMap { tree.nodeName($0) } == ["report_draft.pdf"])
+
+        #expect(tree.search(query: "   ", limit: 10).isEmpty)
+        #expect(tree.search(query: "report", limit: 1).count == 1)
+    }
+
     @Test func watcherRefreshesOnItsOwnThread() async throws {
         let temp = try TemporaryTree()
         try temp.file("seed.txt", bytes: 1_000)

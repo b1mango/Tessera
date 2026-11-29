@@ -34,10 +34,11 @@
 
 /* Search */
 "search.placeholder.apps" = "Search name, publisher, certificate, bundle ID, path";
-"search.placeholder.space" = "Search names in this view";
+"search.placeholder.space" = "Search files and folders in this tree";
 
 /* Common actions */
 "action.revealInFinder" = "Show in Finder";
+"action.quickLook" = "Quick Look";
 "action.showInSpace" = "Show Footprint in Space";
 "action.copyPath" = "Copy Path";
 "action.drillIn" = "Open";
@@ -203,7 +204,7 @@
 "fda.card.granted" = "Full Disk Access is on";
 "fda.card.grantedBody" = "Tessera can read the whole startup disk, so the space check and permission audit are complete.";
 "fda.card.missing" = "Full Disk Access needed";
-"fda.card.missingBody" = "Without it Tessera scans only what you can read and marks the folders it missed. The permission audit (reading the TCC database) requires it. Tessera is read-only and never changes system settings.";
+"fda.card.missingBody" = "Required for complete disk scans and reading privacy permissions (read-only).";
 
 /* Permissions section */
 "permissions.title" = "Permission Audit";
@@ -249,18 +250,42 @@
 "trash.reject.self" = "Tessera cannot delete itself while running";
 "trash.reject.notFound" = "The item no longer exists";
 "trash.error.stillRunning" = "The app did not quit, so it was skipped. Quit it and try again.";
+"trash.error.authCancelled" = "Administrator authentication was cancelled; item not deleted.";
 
 /* Full Disk Access: one-time guide */
-"fda.guide.space.title" = "Grant access once, and the prompts stop";
-"fda.guide.space.body" = "Your home folder and the startup disk contain protected folders such as Desktop, Documents, Downloads and Mail. Scanning them without Full Disk Access makes macOS ask for each folder, one after another. With Full Disk Access every folder is allowed at once. Tessera is read-only and never changes files or system settings.";
-"fda.guide.step1" = "Click “Open Full Disk Access Settings” to open the right System Settings pane.";
-"fda.guide.step2" = "If Tessera is listed, turn its switch on. If not, drag the Tessera icon below into the list.";
-"fda.guide.step3" = "Come back to Tessera: access is re-checked automatically and the scan starts right away.";
-"fda.guide.reveal" = "Show Tessera in Finder";
-"fda.guide.open" = "Open Full Disk Access Settings";
+"fda.guide.space.title" = "Full Disk Access needed";
+"fda.guide.space.body" = "Allow once to scan Home and Startup Disk without repeated folder prompts (read-only). If Tessera isn't listed, drag the icon below into Settings.";
+"fda.guide.reveal" = "Show in Finder";
+"fda.guide.open" = "Open System Settings";
 "fda.guide.alternatives" = "Not now:";
-"fda.guide.chooseFolder" = "Scan One Folder";
-"fda.guide.demo" = "View Demo Treemap";
-"fda.guide.note" = "macOS offers no public way for an app to scroll to its own row, and it does not list every app automatically. Tessera therefore makes one read-only probe so the system registers it, and offers a draggable icon as a fallback.";
-"fda.guide.dragHint" = "Drag into the System Settings list";
+"fda.guide.chooseFolder" = "Choose Folder";
+"fda.guide.demo" = "Demo Treemap";
+"fda.guide.dragHint" = "Drag into Settings list";
 "fda.guide.dragHelp" = "Drag the Tessera icon into the Full Disk Access list to add it";
+
+/* Space: full-tree search, mark for deletion and review */
+"space.search.searching" = "Searching…";
+"space.search.count" = "%@ matches across tree (largest first)";
+"space.search.empty" = "No matching files or folders";
+"space.search.clear" = "Clear Search";
+"space.flag.marked" = "Marked for deletion";
+"space.mark.mark" = "Mark for Deletion";
+"space.mark.unmark" = "Unmark";
+"space.mark.covered" = "Parent Marked";
+"space.mark.remove" = "Remove from Pending List";
+"space.mark.barTitle" = "%@ pending · %@";
+"space.mark.clear" = "Clear";
+"space.mark.review" = "Review…";
+"space.trash.review.title" = "Move %@ items to the Trash · %@";
+"space.trash.review.explain" = "Items go to the Trash via Finder so “Put Back” works. Every item is written to the operation log (~/Library/Logs/Tessera/operations.jsonl).";
+"space.trash.review.elevation" = "Some items require administrator privileges; Finder will ask once for the batch.";
+"space.trash.review.elevationBadge" = "Admin";
+"space.trash.permanent.open" = "Delete Permanently…";
+"space.trash.permanent.title" = "Permanently delete %@ items · %@?";
+"space.trash.permanent.warning" = "These items will be removed immediately from disk without going to the Trash and cannot be put back. Protected system paths are still refused.";
+"space.trash.permanent.back" = "Back to Move to Trash";
+"space.trash.permanent.confirm" = "Delete Permanently";
+"space.trash.permanent.working" = "Deleting permanently…";
+"space.trash.permanent.resultTitle" = "Permanently deleted %@ items · %@ freed";
+"space.trash.permanent.allDone" = "All items have been permanently removed. See the operation log for details.";
+"space.trash.permanent.someFailed" = "Some items could not be deleted; the reasons are listed below.";

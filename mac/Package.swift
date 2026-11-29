@@ -75,6 +75,7 @@ let package = Package(
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
+                .linkedFramework("QuickLookUI"),
             ]
         ),
         .testTarget(

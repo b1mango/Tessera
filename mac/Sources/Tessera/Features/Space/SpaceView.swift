@@ -19,6 +19,19 @@ struct SpaceView: View {
                     statusOverlay
                 }
             }
+            .overlay(alignment: .topTrailing) {
+                if space.showsSearchResults && !space.isAwaitingAccess {
+                    searchResultsOverlay
+                }
+            }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { space.isPresentingTrashReview },
+                set: { if !$0 { space.dismissTrashFlow() } }
+            )
+        ) {
+            SpaceTrashReviewSheet(space: space)
         }
     }
 
@@ -244,6 +257,95 @@ struct SpaceView: View {
             Format.count(Int(space.filesPerSecond))
         )
     }
+
+    // MARK: Full-tree search results overlay
+
+    private var searchResultsOverlay: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                if space.isSearching {
+                    ProgressView().controlSize(.small)
+                    Text(L10n.string("space.search.searching"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(L10n.format("space.search.count", Format.count(space.searchResults.count)))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Button {
+                    space.clearSearch()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(L10n.string("space.search.clear"))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            if space.searchResults.isEmpty && !space.isSearching {
+                Text(L10n.string("space.search.empty"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 20)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(space.searchResults) { hit in
+                            Button {
+                                space.reveal(node: hit.id)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: hit.isDirectory ? "folder.fill" : "doc")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 14)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(hit.name)
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        if let path = hit.path {
+                                            Text(path)
+                                                .font(.system(size: 10.5, design: .monospaced))
+                                                .foregroundStyle(.tertiary)
+                                                .lineLimit(1)
+                                                .truncationMode(.head)
+                                        }
+                                    }
+                                    Spacer(minLength: 8)
+                                    Text(Format.bytes(hit.allocSize))
+                                        .font(.system(size: 11.5))
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            Divider().padding(.leading, 34)
+                        }
+                    }
+                }
+                .frame(maxHeight: 280)
+            }
+        }
+        .frame(width: 360)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.12)))
+        .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
+        .padding(.top, 10)
+        .padding(.trailing, 12)
+    }
 }
 
 /// Quiet floating status line at the bottom of the canvas.
@@ -285,7 +387,40 @@ struct SpaceInspectorView: View {
             case .suggestions: suggestions
             case .check: check
             }
+            if space.hasMarkedItems {
+                Divider()
+                pendingTrashBar
+            }
         }
+    }
+
+    private var pendingTrashBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "trash")
+                .font(.system(size: 12))
+                .foregroundStyle(.red)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(
+                    L10n.format(
+                        "space.mark.barTitle", Format.count(space.markedItems.count),
+                        Format.bytes(space.markedTotalBytes))
+                )
+                .font(.system(size: 11.5, weight: .semibold))
+                .monospacedDigit()
+                .lineLimit(1)
+                Button(L10n.string("space.mark.clear")) { space.clearMarks() }
+                    .buttonStyle(.link)
+                    .font(.system(size: 10.5))
+            }
+            Spacer(minLength: 4)
+            Button(L10n.string("space.mark.review")) { space.beginTrashReview() }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(.bar)
     }
 
     // MARK: Details
@@ -325,12 +460,17 @@ struct SpaceInspectorView: View {
                             .font(.system(size: 11, design: .monospaced))
                             .textSelection(.enabled)
                             .lineLimit(5)
-                        HStack {
+                        HStack(spacing: 6) {
                             Button(L10n.string("action.revealInFinder")) { FinderService.reveal(path) }
+                            Button(L10n.string("action.quickLook")) { space.quickLook(node: detail.id) }
                             Button(L10n.string("action.copyPath")) { FinderService.copyPath(path) }
+                        }
+                        .controlSize(.small)
+                        HStack(spacing: 6) {
                             if space.canDrill(into: detail.id) {
                                 Button(L10n.string("action.drillIn")) { space.drill(into: detail.id) }
                             }
+                            markButton(for: detail)
                         }
                         .controlSize(.small)
                     }
@@ -339,6 +479,25 @@ struct SpaceInspectorView: View {
             .formStyle(.grouped)
         } else {
             placeholder("space.inspector.empty", symbol: "rectangle.split.3x3")
+        }
+    }
+
+    @ViewBuilder private func markButton(for detail: SpaceNodeDetail) -> some View {
+        let state = space.markState(for: detail.id)
+        switch state {
+        case .marked:
+            Button(L10n.string("space.mark.unmark")) { space.toggleMark(node: detail.id) }
+        case .coveredByAncestor:
+            Button(L10n.string("space.mark.covered")) {}
+                .disabled(true)
+        case .unmarked:
+            if space.canMark(node: detail.id) {
+                Button(role: .destructive) {
+                    space.toggleMark(node: detail.id)
+                } label: {
+                    Text(L10n.string("space.mark.mark"))
+                }
+            }
         }
     }
 

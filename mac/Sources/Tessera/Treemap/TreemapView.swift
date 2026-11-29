@@ -499,10 +499,15 @@ final class TreemapNSView: NSView {
 
     override func keyDown(with event: NSEvent) {
         let command = event.modifierFlags.contains(.command)
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option])
         switch event.keyCode {
         case 36, 76:  // return, enter
             if let selected = model.selected, model.canDrill(into: selected) { model.drill(into: selected) }
-        case 51:  // delete
+        case 49 where modifiers.isEmpty:  // space: Quick Look
+            model.quickLook()
+        case 51 where command:  // ⌘⌫: mark or unmark selected item
+            model.toggleMarkSelection()
+        case 51:  // ⌫: enclosing folder
             model.goUp()
         case 53:  // escape
             if zoom.target.zoom != 1 {
@@ -584,6 +589,7 @@ final class TreemapNSView: NSView {
             title = labelText(for: rect.node).name
             bytes = info.allocSize
             var notes = [info.category.title]
+            if model.markState(for: rect.node) != .unmarked { notes.append(L10n.string("space.flag.marked")) }
             if info.isCleanable { notes.append(L10n.string("space.flag.cleanable")) }
             if info.isNoPermission { notes.append(L10n.string("space.flag.noPermission")) }
             if info.isDataless { notes.append(L10n.string("space.flag.dataless")) }
@@ -611,9 +617,24 @@ final class TreemapNSView: NSView {
         }
         if let path = model.path(of: node) {
             menu.addItem(item(L10n.string("action.revealInFinder"), #selector(revealFromMenu(_:)), path))
+            menu.addItem(item(L10n.string("action.quickLook"), #selector(quickLookFromMenu(_:)), path))
             menu.addItem(item(L10n.string("action.copyPath"), #selector(copyFromMenu(_:)), path))
+            let markState = model.markState(forPath: path)
+            if markState == .marked {
+                menu.addItem(.separator())
+                menu.addItem(item(L10n.string("space.mark.unmark"), #selector(toggleMarkFromMenu(_:)), NSNumber(value: node)))
+            } else if markState == .coveredByAncestor {
+                menu.addItem(.separator())
+                let covered = NSMenuItem(title: L10n.string("space.mark.covered"), action: nil, keyEquivalent: "")
+                covered.isEnabled = false
+                menu.addItem(covered)
+            } else if model.canMark(node: node) {
+                menu.addItem(.separator())
+                menu.addItem(item(L10n.string("space.mark.mark"), #selector(toggleMarkFromMenu(_:)), NSNumber(value: node)))
+            }
         }
         if model.canGoUp {
+            menu.addItem(.separator())
             menu.addItem(item(L10n.string("action.goUp"), #selector(upFromMenu(_:)), nil))
         }
         menu.addItem(.separator())
@@ -636,8 +657,16 @@ final class TreemapNSView: NSView {
         if let path = sender.representedObject as? String { FinderService.reveal(path) }
     }
 
+    @objc private func quickLookFromMenu(_ sender: NSMenuItem) {
+        if let path = sender.representedObject as? String { QuickLookService.shared.preview(path: path) }
+    }
+
     @objc private func copyFromMenu(_ sender: NSMenuItem) {
         if let path = sender.representedObject as? String { FinderService.copyPath(path) }
+    }
+
+    @objc private func toggleMarkFromMenu(_ sender: NSMenuItem) {
+        if let node = sender.representedObject as? NSNumber { model.toggleMark(node: node.uint32Value) }
     }
 
     @objc private func upFromMenu(_ sender: NSMenuItem) {

@@ -135,6 +135,24 @@ final class CoreTree: @unchecked Sendable {
         return cursor
     }
 
+    /// Searches `root`'s subtree for nodes whose names contain every
+    /// whitespace-separated token in `query` (Unicode case-insensitive),
+    /// sorted by descending allocation size.
+    func search(root: UInt32 = CoreTree.rootNode, query: String, limit: Int = 80) -> [UInt32] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, limit > 0 else { return [] }
+        return withExtendedLifetime(self) {
+            var buffer = [UInt32](repeating: 0, count: limit)
+            let count = buffer.withUnsafeMutableBufferPointer { ptr -> Int in
+                guard let base = ptr.baseAddress else { return 0 }
+                return trimmed.withCString { cQuery in
+                    ts_tree_search(handle, root, cQuery, base, ptr.count)
+                }
+            }
+            return Array(buffer.prefix(count))
+        }
+    }
+
     // MARK: Suggestions
 
     func suggestions() -> [CoreSuggestion] {

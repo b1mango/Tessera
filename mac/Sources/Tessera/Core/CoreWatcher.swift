@@ -53,11 +53,12 @@ final class CoreWatcher {
 ///
 /// Start, every refresh and the final free all happen on that one thread.
 final class CoreWatchThread: @unchecked Sendable {
-    /// Cancellation flag shared with the thread (not with `self`, so dropping
-    /// the last reference to the wrapper still stops the loop).
+    /// Cancellation and wake flag shared with the thread (not with `self`, so
+    /// dropping the last reference to the wrapper still stops the loop).
     private final class StopSignal: @unchecked Sendable {
         let condition = NSCondition()
         var cancelled = false  // guarded by `condition`
+        var flushNow = false  // guarded by `condition`
     }
 
     private let signal: StopSignal
@@ -79,13 +80,15 @@ final class CoreWatchThread: @unchecked Sendable {
             guard let watcher = CoreWatcher(tree: tree, usePrivateSize: usePrivateSize) else { return }
             while true {
                 signal.condition.lock()
-                if !signal.cancelled {
+                if !signal.cancelled && !signal.flushNow {
                     _ = signal.condition.wait(until: Date(timeIntervalSinceNow: interval))
                 }
                 let stop = signal.cancelled
+                let flush = signal.flushNow
+                signal.flushNow = false
                 signal.condition.unlock()
                 if stop { break }
-                if case .updated(let next) = watcher.refresh(flush: false) {
+                if case .updated(let next) = watcher.refresh(flush: flush) {
                     onUpdate(next)
                 }
             }
@@ -99,6 +102,14 @@ final class CoreWatchThread: @unchecked Sendable {
 
     func start() {
         thread.start()
+    }
+
+    /// Wakes the watcher immediately and flushes pending FSEvents (e.g. after a deletion).
+    func triggerRefresh() {
+        signal.condition.lock()
+        signal.flushNow = true
+        signal.condition.signal()
+        signal.condition.unlock()
     }
 
     /// Stops the loop; the watcher is freed on its own thread.
