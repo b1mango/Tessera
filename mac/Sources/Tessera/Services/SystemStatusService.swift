@@ -61,9 +61,81 @@ enum SystemStatusService {
     static let fullDiskAccessSettingsURL = URL(
         string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
 
+    /// Files that only Full Disk Access can open. Opening them read-only (and
+    /// closing at once) makes `tccd` record a denial for this app, which is the
+    /// closest public mechanism to getting it listed in System Settings. These
+    /// paths never raise a per-folder consent prompt; they fail silently.
+    static var fullDiskAccessRegistrationProbes: [String] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return [
+            "/Library/Application Support/com.apple.TCC/TCC.db",
+            "\(home)/Library/Safari/Bookmarks.plist",
+            "\(home)/Library/Mail",
+        ]
+    }
+
+    /// Read-only touch of every registration probe. Returns how many opened.
+    @discardableResult
+    static func touchFullDiskAccessProbes(_ paths: [String] = fullDiskAccessRegistrationProbes) -> Int {
+        var opened = 0
+        for path in paths {
+            let descriptor = open(path, O_RDONLY | O_NONBLOCK)
+            if descriptor >= 0 {
+                close(descriptor)
+                opened += 1
+            }
+        }
+        return opened
+    }
+
+    /// Probes first so the app is more likely to be listed, then opens the
+    /// Full Disk Access pane. macOS offers no public way to scroll to or
+    /// highlight one row, so the guide card also offers a draggable app icon.
     @MainActor
     static func openFullDiskAccessSettings() {
+        touchFullDiskAccessProbes()
         NSWorkspace.shared.open(fullDiskAccessSettingsURL)
+    }
+
+    /// The running application bundle (what the user drags into the list).
+    static var applicationBundleURL: URL { Bundle.main.bundleURL }
+
+    @MainActor
+    static func revealApplicationInFinder() {
+        NSWorkspace.shared.activateFileViewerSelecting([applicationBundleURL])
+    }
+}
+
+/// User folders guarded by per-folder privacy consent (TCC). Without Full
+/// Disk Access, merely listing them makes macOS show one prompt per folder,
+/// so automatic work must not touch them. Matching is purely lexical.
+enum ProtectedLocations {
+    static let homeRelative = [
+        "Desktop", "Documents", "Downloads", "Pictures", "Movies", "Music",
+        "Library/Mobile Documents", "Library/Mail", "Library/Messages", "Library/Safari",
+        "Library/Containers", "Library/Group Containers", "Library/Calendars",
+        "Library/Application Support/AddressBook", "Library/Application Support/CallHistoryDB",
+        "Library/HomeKit", "Library/Cookies",
+    ]
+
+    /// Removable and network volumes have their own consent prompt.
+    static let absolute = ["/Volumes"]
+
+    /// Whether `path` is one of the guarded folders or lies inside one.
+    static func contains(_ path: String, home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> Bool {
+        let path = URL(fileURLWithPath: path).standardized.path
+        let homes = [home, "/System/Volumes/Data" + home]
+        for base in homes {
+            for relative in homeRelative where isSameOrInside(path, base + "/" + relative) {
+                return true
+            }
+        }
+        return absolute.contains { isSameOrInside(path, $0) }
+    }
+
+    /// Component-aware prefix test: `/a/b` is inside `/a`, `/ab` is not.
+    static func isSameOrInside(_ path: String, _ base: String) -> Bool {
+        path == base || path.hasPrefix(base.hasSuffix("/") ? base : base + "/")
     }
 }
 

@@ -100,6 +100,9 @@ struct SpaceCheck: Equatable, Sendable {
 final class SpaceModel {
     enum Phase: Equatable, Sendable {
         case idle, loadingCache, scanning, ready
+        /// Waiting for Full Disk Access; nothing is read, so macOS shows no
+        /// per-folder consent prompts. The view shows the one-time guide.
+        case awaitingAccess
         case failed(String)
     }
 
@@ -146,6 +149,10 @@ final class SpaceModel {
     var searchText = ""
     var inspectorTab: InspectorTab = .details
 
+    /// Last known Full Disk Access state, pushed by `SystemStatusModel`;
+    /// `nil` until the first probe finishes.
+    private(set) var fullDiskAccess: Bool?
+
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var focusRef = SpaceNodeRef.root
     @ObservationIgnored private var selectedRef: SpaceNodeRef?
@@ -176,14 +183,42 @@ final class SpaceModel {
     func activate() {
         guard !activated else { return }
         activated = true
-        load(location)
+        load(location, userInitiated: false)
+    }
+
+    // MARK: Full Disk Access gate
+
+    /// Whether loading `location` must wait for Full Disk Access. The home
+    /// folder and the startup disk contain Desktop, Documents, Downloads and
+    /// Mail, so scanning them without it makes macOS prompt folder by folder.
+    /// A remembered folder inside a guarded location is held back only when
+    /// restored automatically; a folder the user just picked is scanned.
+    static func requiresFullDiskAccess(_ location: SpaceLocation, userInitiated: Bool) -> Bool {
+        switch location {
+        case .home, .startupDisk: true
+        case .folder(let path): !userInitiated && ProtectedLocations.contains(path)
+        case .code: !userInitiated && ProtectedLocations.contains(SpaceLocation.codePath)
+        case .demo: false
+        }
+    }
+
+    var isAwaitingAccess: Bool { phase == .awaitingAccess }
+
+    /// Receives each Full Disk Access probe. Once access appears while the
+    /// guide is showing, the held-back location starts loading at once.
+    func updateFullDiskAccess(_ granted: Bool?) {
+        if fullDiskAccess != granted { fullDiskAccess = granted }
+        if granted == true, phase == .awaitingAccess {
+            load(location)
+        }
     }
 
     // MARK: Loading
 
     /// Switches location: cached snapshot first, then FSEvents replay, or a
-    /// fresh scan when no usable cache exists.
-    func load(_ location: SpaceLocation) {
+    /// fresh scan when no usable cache exists. Without Full Disk Access the
+    /// guarded locations stop at `.awaitingAccess` and read nothing.
+    func load(_ location: SpaceLocation, userInitiated: Bool = true) {
         activated = true
         stopWork()
         self.location = location
@@ -196,6 +231,11 @@ final class SpaceModel {
         progress = nil
         isFromCache = false
         cacheDate = nil
+
+        if fullDiskAccess != true, Self.requiresFullDiskAccess(location, userInitiated: userInitiated) {
+            phase = .awaitingAccess
+            return
+        }
 
         guard let path = location.path else {
             if let demo = CoreTree.demo() {
@@ -243,6 +283,10 @@ final class SpaceModel {
     /// Discards the snapshot and scans the current location again.
     func rescan() {
         guard location != .demo else { return }
+        if fullDiskAccess != true, Self.requiresFullDiskAccess(location, userInitiated: true) {
+            load(location)
+            return
+        }
         stopWork()
         startScan()
     }

@@ -15,7 +15,7 @@ struct PermissionsView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                FullDiskAccessCard(system: model.system)
+                FullDiskAccessGuideCard(system: model.system)
                 GroupBox {
                     VStack(alignment: .leading, spacing: 8) {
                         Label(L10n.string("permissions.roadmap.title"), systemImage: "calendar")
@@ -36,42 +36,6 @@ struct PermissionsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
-}
-
-/// Full Disk Access status and guidance. Detection is a read-only probe.
-struct FullDiskAccessCard: View {
-    let system: SystemStatusModel
-
-    var body: some View {
-        GroupBox {
-            HStack(alignment: .top, spacing: 14) {
-                Image(systemName: granted ? "checkmark.shield" : "exclamationmark.shield")
-                    .font(.system(size: 26))
-                    .foregroundStyle(granted ? Color.green : Color.orange)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(L10n.string(granted ? "fda.card.granted" : "fda.card.missing"))
-                        .font(.system(size: 13, weight: .semibold))
-                    Text(L10n.string(granted ? "fda.card.grantedBody" : "fda.card.missingBody"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack {
-                        if !granted {
-                            Button(L10n.string("fda.open")) { SystemStatusService.openFullDiskAccessSettings() }
-                                .buttonStyle(.borderedProminent)
-                        }
-                        Button(L10n.string("fda.recheck")) { system.refresh() }
-                    }
-                    .controlSize(.small)
-                    .padding(.top, 2)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(6)
-        }
-    }
-
-    private var granted: Bool { system.hasFullDiskAccess == true }
 }
 
 struct PermissionsInspectorView: View {

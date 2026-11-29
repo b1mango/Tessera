@@ -215,3 +215,52 @@
 "permissions.roadmap.3" = "Reset an app's grants when uninstalling it";
 "permissions.inspector" = "Permission audit not available yet";
 "permissions.inspector.hint" = "This version checks Full Disk Access only.";
+
+/* Apps: batch checks and deletion */
+"apps.check.header" = "Check to move to the Trash in one batch";
+"apps.check.tooltip" = "Check “%@” to move it to the Trash with the others";
+"apps.check.protected" = "Protected system app; it cannot be deleted";
+"apps.check.menu.on" = "Check for Batch Delete";
+"apps.check.menu.off" = "Uncheck";
+"apps.check.all" = "Check All Deletable";
+"apps.check.none" = "Uncheck All";
+"apps.check.help" = "Check every deletable app in the current search and filter (Apple system apps excluded)";
+"apps.batch.summary" = "%@ apps selected · %@ total";
+"apps.batch.clear" = "Clear Selection";
+"apps.batch.trash" = "Move to Trash…";
+
+/* Trash review and result */
+"trash.review.title" = "Move %@ apps to the Trash · %@";
+"trash.review.explain" = "These apps go to the Trash, where “Put Back” restores them. Every item is written to the operation log (~/Library/Logs/Tessera/operations.jsonl). App data folders are not deleted.";
+"trash.review.running" = "%@ of them are running and will be asked to quit first; apps that do not quit are left in place.";
+"trash.review.runningBadge" = "Running";
+"trash.review.working" = "Moving to the Trash…";
+"trash.review.confirm" = "Move to Trash";
+"trash.result.title" = "Moved %@ to the Trash · %@ freed";
+"trash.result.allDone" = "All done. Select an item in the Trash and choose “Put Back” if you need it again.";
+"trash.result.someFailed" = "Some items could not be deleted; the reasons are listed below. Moved items can be put back from the Trash.";
+"trash.result.openLog" = "Show Operation Log";
+"trash.result.done" = "Done";
+"trash.reject.notAbsolute" = "Not an absolute path; refused";
+"trash.reject.root" = "The root folder is protected; refused";
+"trash.reject.home" = "Your home folder and its parents are protected; refused";
+"trash.reject.system" = "Protected system location (%@); refused";
+"trash.reject.folder" = "Protected folder (%@); refused";
+"trash.reject.self" = "Tessera cannot delete itself while running";
+"trash.reject.notFound" = "The item no longer exists";
+"trash.error.stillRunning" = "The app did not quit, so it was skipped. Quit it and try again.";
+
+/* Full Disk Access: one-time guide */
+"fda.guide.space.title" = "Grant access once, and the prompts stop";
+"fda.guide.space.body" = "Your home folder and the startup disk contain protected folders such as Desktop, Documents, Downloads and Mail. Scanning them without Full Disk Access makes macOS ask for each folder, one after another. With Full Disk Access every folder is allowed at once. Tessera is read-only and never changes files or system settings.";
+"fda.guide.step1" = "Click “Open Full Disk Access Settings” to open the right System Settings pane.";
+"fda.guide.step2" = "If Tessera is listed, turn its switch on. If not, drag the Tessera icon below into the list.";
+"fda.guide.step3" = "Come back to Tessera: access is re-checked automatically and the scan starts right away.";
+"fda.guide.reveal" = "Show Tessera in Finder";
+"fda.guide.open" = "Open Full Disk Access Settings";
+"fda.guide.alternatives" = "Not now:";
+"fda.guide.chooseFolder" = "Scan One Folder";
+"fda.guide.demo" = "View Demo Treemap";
+"fda.guide.note" = "macOS offers no public way for an app to scroll to its own row, and it does not list every app automatically. Tessera therefore makes one read-only probe so the system registers it, and offers a draggable icon as a fallback.";
+"fda.guide.dragHint" = "Drag into the System Settings list";
+"fda.guide.dragHelp" = "Drag the Tessera icon into the Full Disk Access list to add it";

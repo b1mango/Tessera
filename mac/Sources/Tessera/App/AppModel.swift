@@ -34,12 +34,17 @@ enum AppearanceMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// Startup-disk capacity and Full Disk Access, refreshed on activation.
+/// Startup-disk capacity and Full Disk Access, refreshed on activation (the
+/// root view refreshes on `NSApplication.didBecomeActiveNotification`, so
+/// returning from System Settings re-checks access without a click).
 @MainActor
 @Observable
 final class SystemStatusModel {
     private(set) var startupVolume: VolumeSnapshot?
     private(set) var hasFullDiskAccess: Bool?
+
+    /// Receives every probe result (the «Space» gate listens here).
+    @ObservationIgnored var onFullDiskAccessChange: (@MainActor (Bool?) -> Void)?
 
     func refresh() {
         Task {
@@ -47,7 +52,8 @@ final class SystemStatusModel {
                 (SystemStatusService.volume(), SystemStatusService.hasFullDiskAccess())
             }.value
             self.startupVolume = result.0
-            self.hasFullDiskAccess = result.1
+            if self.hasFullDiskAccess != result.1 { self.hasFullDiskAccess = result.1 }
+            self.onFullDiskAccessChange?(result.1)
         }
     }
 }
@@ -96,6 +102,8 @@ final class AppModel {
         self.apps = AppsModel(defaults: defaults)
         self.space = SpaceModel(defaults: defaults)
         self.appearance = AppearanceMode(rawValue: defaults.string(forKey: Self.appearanceKey) ?? "") ?? .system
+        let space = self.space
+        system.onFullDiskAccessChange = { space.updateFullDiskAccess($0) }
     }
 
     /// Called once the window appears.

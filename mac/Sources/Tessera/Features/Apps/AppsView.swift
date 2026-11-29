@@ -19,13 +19,53 @@ struct AppsView: View {
                     sortColumn: apps.query.sortColumn,
                     ascending: apps.query.ascending,
                     selectedID: apps.selectedID,
+                    checkedPaths: apps.checkedPaths,
                     onShowInSpace: { model.showInSpace(path: $0.path) }
                 )
                 overlay
             }
+            if !apps.checkedPaths.isEmpty {
+                Divider()
+                batchBar
+            }
             Divider()
             statusBar
         }
+        .sheet(
+            isPresented: Binding(
+                get: { apps.trashPhase != nil },
+                set: { if !$0 { apps.dismissTrashFlow() } })
+        ) {
+            AppTrashReviewSheet(apps: apps)
+        }
+    }
+
+    /// Quiet bar shown while rows are checked.
+    private var batchBar: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "checkmark.square.fill")
+                .foregroundStyle(Color.accentColor)
+            Text(
+                L10n.format(
+                    "apps.batch.summary", Format.count(apps.checkedPaths.count), Format.bytes(apps.checkedTotalBytes))
+            )
+            .font(.system(size: 12, weight: .medium))
+            .monospacedDigit()
+            Spacer(minLength: 8)
+            Button(L10n.string("apps.batch.clear")) { apps.uncheckAll() }
+                .buttonStyle(.borderless)
+            Button(role: .destructive) {
+                apps.beginTrashReview()
+            } label: {
+                Label(L10n.string("apps.batch.trash"), systemImage: "trash")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 14)
+        .frame(height: 38)
+        .background(Color.accentColor.opacity(0.06))
     }
 
     private var header: some View {
@@ -48,6 +88,19 @@ struct AppsView: View {
             .controlSize(.small)
 
             Spacer(minLength: 8)
+
+            Button {
+                apps.checkAllVisible()
+            } label: {
+                Label(L10n.string("apps.check.all"), systemImage: "checklist.checked")
+            }
+            .buttonStyle(.borderless)
+            .disabled(apps.checkableVisibleCount == 0)
+            .help(L10n.string("apps.check.help"))
+            if !apps.checkedPaths.isEmpty {
+                Button(L10n.string("apps.check.none")) { apps.uncheckAll() }
+                    .buttonStyle(.borderless)
+            }
 
             Menu {
                 ForEach(AppColumn.allCases) { column in

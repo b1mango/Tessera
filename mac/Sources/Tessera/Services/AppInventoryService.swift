@@ -80,6 +80,8 @@ struct AppInventoryService: Sendable {
         /// Overrides the standard folders (tests).
         var roots: [URL]?
         var maxConcurrency = 8
+        /// Known Full Disk Access state; `nil` probes it before scanning.
+        var hasFullDiskAccess: Bool?
     }
 
     static func defaultRoots(includeSystem: Bool) -> [URL] {
@@ -99,7 +101,8 @@ struct AppInventoryService: Sendable {
         progress: @escaping @Sendable (Int, Int) -> Void = { _, _ in }
     ) async -> [AppRecord] {
         let roots = options.roots ?? Self.defaultRoots(includeSystem: options.includeSystem)
-        let bundles = Self.appBundles(in: roots)
+        let hasFullDiskAccess = options.hasFullDiskAccess ?? SystemStatusService.hasFullDiskAccess()
+        let bundles = Self.appBundles(in: roots, skippingProtectedLinks: !hasFullDiskAccess)
         let casks = Self.homebrewCaskApps()
         let total = bundles.count
         progress(0, total)
@@ -128,7 +131,15 @@ struct AppInventoryService: Sendable {
 
     /// `.app` bundles directly in each root, plus one level of plain subfolders
     /// (for example `/Applications/Utilities`). Duplicates are dropped.
-    static func appBundles(in roots: [URL]) -> [URL] {
+    ///
+    /// With `skippingProtectedLinks` (no Full Disk Access), symbolic links whose
+    /// target lies in a consent-guarded folder (`~/Desktop`, `~/Downloads`, …)
+    /// are skipped without touching the target, so no folder prompt appears.
+    static func appBundles(
+        in roots: [URL],
+        skippingProtectedLinks: Bool = false,
+        home: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> [URL] {
         let fm = FileManager.default
         var seen = Set<String>()
         var result: [URL] = []
@@ -136,11 +147,15 @@ struct AppInventoryService: Sendable {
             let key = url.standardizedFileURL.path
             if seen.insert(key).inserted { result.append(url.standardizedFileURL) }
         }
-        for root in roots {
+        func isBlocked(_ url: URL) -> Bool {
+            skippingProtectedLinks && leadsIntoProtectedLocation(url, home: home)
+        }
+        for root in roots where !isBlocked(root) {
             guard let items = try? fm.contentsOfDirectory(
-                at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+                at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles])
             else { continue }
-            for item in items {
+            for item in items where !isBlocked(item) {
                 if item.pathExtension == "app" {
                     add(item)
                     continue
@@ -148,12 +163,31 @@ struct AppInventoryService: Sendable {
                 let isDirectory = (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
                 guard isDirectory,
                     let nested = try? fm.contentsOfDirectory(
-                        at: item, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+                        at: item, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles])
                 else { continue }
-                nested.filter { $0.pathExtension == "app" }.forEach(add)
+                nested.filter { $0.pathExtension == "app" && !isBlocked($0) }.forEach(add)
             }
         }
         return result
+    }
+
+    /// Whether `url`, or the chain of symbolic links starting at it, points into
+    /// a consent-guarded folder. Only `lstat`/`readlink` on the links outside
+    /// guarded folders are used; a guarded target itself is never touched.
+    static func leadsIntoProtectedLocation(
+        _ url: URL, home: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> Bool {
+        let fm = FileManager.default
+        var current = url.standardizedFileURL.path
+        for _ in 0..<16 {
+            if ProtectedLocations.contains(current, home: home) { return true }
+            guard let target = try? fm.destinationOfSymbolicLink(atPath: current) else { return false }
+            let base = (current as NSString).deletingLastPathComponent
+            let absolute = target.hasPrefix("/") ? target : base + "/" + target
+            current = URL(fileURLWithPath: absolute).standardized.path
+        }
+        // A loop of links: treat as unsafe rather than following it further.
+        return true
     }
 
     // MARK: One bundle

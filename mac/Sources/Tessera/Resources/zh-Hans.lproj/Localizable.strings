@@ -215,3 +215,52 @@
 "permissions.roadmap.3" = "卸载应用时联动重置其授权";
 "permissions.inspector" = "权限审计尚未提供";
 "permissions.inspector.hint" = "当前版本只检测完全磁盘访问权限。";
+
+/* 应用：批量勾选与删除 */
+"apps.check.header" = "勾选以批量移到废纸篓";
+"apps.check.tooltip" = "勾选「%@」以批量移到废纸篓";
+"apps.check.protected" = "系统保护的应用，不能删除";
+"apps.check.menu.on" = "勾选以批量删除";
+"apps.check.menu.off" = "取消勾选";
+"apps.check.all" = "全选可删项";
+"apps.check.none" = "取消全选";
+"apps.check.help" = "勾选当前搜索与筛选结果中所有可删除的应用（Apple 系统应用除外）";
+"apps.batch.summary" = "已选 %@ 个应用 · 合计 %@";
+"apps.batch.clear" = "取消选择";
+"apps.batch.trash" = "移到废纸篓…";
+
+/* 废纸篓复核与结果 */
+"trash.review.title" = "将 %@ 个应用移到废纸篓 · %@";
+"trash.review.explain" = "下列应用会移入废纸篓，可在废纸篓中「放回原处」；每一项都会写入操作日志（~/Library/Logs/Tessera/operations.jsonl）。应用的数据目录不会被删除。";
+"trash.review.running" = "其中 %@ 个正在运行，删除前会先请求它退出；未退出的不会被删除。";
+"trash.review.runningBadge" = "正在运行";
+"trash.review.working" = "正在移到废纸篓…";
+"trash.review.confirm" = "移到废纸篓";
+"trash.result.title" = "已移到废纸篓 %@ 个 · 释放 %@";
+"trash.result.allDone" = "全部完成。需要时可在废纸篓中选中并「放回原处」。";
+"trash.result.someFailed" = "部分项目未能删除，原因见下方。已成功的项目可在废纸篓中「放回原处」。";
+"trash.result.openLog" = "查看操作日志";
+"trash.result.done" = "完成";
+"trash.reject.notAbsolute" = "不是绝对路径，已拒绝";
+"trash.reject.root" = "根目录受保护，已拒绝";
+"trash.reject.home" = "用户主目录及其上级受保护，已拒绝";
+"trash.reject.system" = "系统受保护位置（%@），已拒绝";
+"trash.reject.folder" = "受保护的文件夹（%@），已拒绝";
+"trash.reject.self" = "不能删除正在运行的方寸自身";
+"trash.reject.notFound" = "文件已不存在";
+"trash.error.stillRunning" = "应用没有退出，已跳过。请先手动退出后再试。";
+
+/* 完全磁盘访问：一次授权引导 */
+"fda.guide.space.title" = "只需一次授权，就不会再逐个弹窗";
+"fda.guide.space.body" = "主目录和启动盘里有桌面、文稿、下载、邮件等受保护文件夹。没有完全磁盘访问权限时扫描它们，macOS 会一个接一个地弹出文件夹授权。开启完全磁盘访问权限后，所有目录一次放行。方寸只读，不会修改任何文件或系统设置。";
+"fda.guide.step1" = "点「去开启完全磁盘访问权限」，打开系统设置的对应页面。";
+"fda.guide.step2" = "列表里已有「方寸」就直接打开开关；没有的话，把下面的方寸图标拖进列表即可添加。";
+"fda.guide.step3" = "回到方寸窗口会自动检测，授权成功后立即开始扫描。";
+"fda.guide.reveal" = "在访达中定位本应用";
+"fda.guide.open" = "去开启完全磁盘访问权限";
+"fda.guide.alternatives" = "暂不授权：";
+"fda.guide.chooseFolder" = "选择单个文件夹扫描";
+"fda.guide.demo" = "查看演示树图";
+"fda.guide.note" = "macOS 不提供让第三方应用自动在列表中定位某一行的公开接口，也不会自动列出所有应用；因此方寸先做一次只读探测让系统登记本应用，并提供可拖拽的图标作为后备。";
+"fda.guide.dragHint" = "拖到系统设置的列表中";
+"fda.guide.dragHelp" = "把方寸图标拖进「完全磁盘访问权限」列表即可添加";

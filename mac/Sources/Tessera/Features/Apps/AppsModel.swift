@@ -2,7 +2,15 @@ import AppKit
 import Foundation
 import Observation
 
-/// State of the «Apps» section: the inventory, query, columns and selection.
+/// Review → run → result of a batch «Move to Trash».
+enum AppTrashPhase: Equatable, Sendable {
+    case review
+    case running
+    case finished(TrashBatchReport)
+}
+
+/// State of the «Apps» section: the inventory, query, columns, selection and
+/// the checked rows of a batch deletion.
 @MainActor
 @Observable
 final class AppsModel {
@@ -16,6 +24,16 @@ final class AppsModel {
     private(set) var lastScan: Date?
     private(set) var summary = AppInventorySummary()
     private(set) var visibleSummary = AppInventorySummary()
+
+    /// Paths ticked in the checkbox column (independent of row selection).
+    private(set) var checkedPaths: Set<String> = []
+
+    /// Batch deletion flow; `nil` when the review sheet is closed.
+    private(set) var trashPhase: AppTrashPhase?
+    /// Applications listed in the review sheet, frozen when it opens.
+    private(set) var trashCandidates: [AppRecord] = []
+    /// Candidates running when the review opened; they are asked to quit first.
+    private(set) var runningCandidatePaths: Set<String> = []
 
     var query = AppQuery() {
         didSet { if query != oldValue { refilter() } }
@@ -37,13 +55,17 @@ final class AppsModel {
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let service = AppInventoryService()
+    @ObservationIgnored private let inventoryRoots: [URL]?
+    @ObservationIgnored let trashService: TrashService
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var icons: [String: NSImage] = [:]
 
     static let includeSystemKey = "apps.includeSystem"
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, inventoryRoots: [URL]? = nil, trashService: TrashService = TrashService()) {
         self.defaults = defaults
+        self.inventoryRoots = inventoryRoots
+        self.trashService = trashService
         self.columns = AppColumnSettings.load(from: defaults)
         self.includeSystemApps = defaults.bool(forKey: Self.includeSystemKey)
     }
@@ -58,7 +80,7 @@ final class AppsModel {
         loadTask?.cancel()
         isLoading = true
         loadProgress = (0, 0)
-        let options = AppInventoryService.Options(includeSystem: includeSystemApps)
+        let options = AppInventoryService.Options(includeSystem: includeSystemApps, roots: inventoryRoots)
         let service = self.service
         // The model lives as long as the app, so strong captures are fine.
         let progress: @Sendable (Int, Int) -> Void = { done, total in
@@ -69,12 +91,20 @@ final class AppsModel {
                 await service.scan(options: options, progress: progress)
             }.value
             guard !Task.isCancelled else { return }
-            self.records = records
-            self.summary = AppInventorySummary(records)
+            self.install(records)
             self.lastScan = Date()
             self.isLoading = false
-            self.refilter()
         }
+    }
+
+    /// Replaces the inventory; checks of vanished apps are dropped.
+    func install(_ records: [AppRecord]) {
+        self.records = records
+        summary = AppInventorySummary(records)
+        let present = Set(records.map(\.path))
+        let kept = checkedPaths.intersection(present)
+        if kept != checkedPaths { checkedPaths = kept }
+        refilter()
     }
 
     func setSort(_ column: AppColumn, ascending: Bool) {
@@ -102,5 +132,91 @@ final class AppsModel {
         visibleRecords = query.apply(records)
         visibleSummary = AppInventorySummary(visibleRecords)
         listVersion &+= 1
+    }
+
+    // MARK: Checked rows
+
+    /// Apple system apps, protected paths and Tessera itself cannot be ticked.
+    func canCheck(_ record: AppRecord) -> Bool {
+        !record.isSystemLocation && !record.path.hasPrefix("/System/")
+            && trashService.rejection(for: record.url, resolveLinks: false) == nil
+    }
+
+    func isChecked(_ record: AppRecord) -> Bool { checkedPaths.contains(record.path) }
+
+    func setChecked(_ record: AppRecord, _ checked: Bool) {
+        if checked {
+            guard canCheck(record) else { return }
+            checkedPaths.insert(record.path)
+        } else {
+            checkedPaths.remove(record.path)
+        }
+    }
+
+    func toggleChecked(_ record: AppRecord) {
+        setChecked(record, !isChecked(record))
+    }
+
+    /// Ticks every deletable row that the current search and filter show.
+    func checkAllVisible() {
+        checkedPaths.formUnion(visibleRecords.filter(canCheck).map(\.path))
+    }
+
+    func uncheckAll() {
+        if !checkedPaths.isEmpty { checkedPaths = [] }
+    }
+
+    /// Visible deletable rows, for the «select all» button state.
+    var checkableVisibleCount: Int { visibleRecords.lazy.filter(canCheck).count }
+
+    /// Checked applications, largest first.
+    var checkedApps: [AppRecord] {
+        records.filter { checkedPaths.contains($0.path) }.sorted { $0.sizeBytes > $1.sizeBytes }
+    }
+
+    var checkedTotalBytes: UInt64 {
+        records.reduce(0) { checkedPaths.contains($1.path) ? $0 &+ $1.sizeBytes : $0 }
+    }
+
+    // MARK: Batch deletion
+
+    /// Opens the review sheet for the checked applications.
+    func beginTrashReview() {
+        let candidates = checkedApps
+        guard !candidates.isEmpty, trashPhase == nil else { return }
+        trashCandidates = candidates
+        runningCandidatePaths = TrashService.runningPaths(of: candidates.map(TrashTarget.init))
+        trashPhase = .review
+    }
+
+    var trashCandidatesBytes: UInt64 { trashCandidates.reduce(0) { $0 &+ $1.sizeBytes } }
+
+    /// Confirms the review: quits running copies, moves to the Trash, logs.
+    func confirmTrash() {
+        guard trashPhase == .review else { return }
+        Task { await performTrash() }
+    }
+
+    func performTrash() async {
+        guard trashPhase == .review, !trashCandidates.isEmpty else { return }
+        trashPhase = .running
+        let report = await trashService.trashApplications(trashCandidates.map(TrashTarget.init))
+        let removed = Set(report.succeeded.map(\.path))
+        checkedPaths.subtract(removed)
+        removed.forEach { icons[$0] = nil }
+        if !removed.isEmpty {
+            if let selectedID, removed.contains(selectedID) { self.selectedID = nil }
+            install(records.filter { !removed.contains($0.path) })
+            reload()
+        }
+        trashPhase = .finished(report)
+    }
+
+    /// Closes the sheet (not while items are moving).
+    func dismissTrashFlow() {
+        guard trashPhase != .running else { return }
+        trashPhase = nil
+        trashCandidates = []
+        runningCandidatePaths = []
     }
 }

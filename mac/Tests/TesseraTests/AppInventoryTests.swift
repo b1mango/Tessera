@@ -214,3 +214,222 @@ struct AppQueryTests {
         #expect(AppColumn.size.text(for: records[0]) == Format.bytes(UInt64(600)))
     }
 }
+
+@Suite("No folder prompts without Full Disk Access")
+struct ProtectedLocationTests {
+    @Test func recognisesGuardedFolders() {
+        let home = "/Users/tester"
+        #expect(ProtectedLocations.contains("/Users/tester/Desktop", home: home))
+        #expect(ProtectedLocations.contains("/Users/tester/Documents/Work/App.app", home: home))
+        #expect(ProtectedLocations.contains("/Users/tester/Downloads", home: home))
+        #expect(ProtectedLocations.contains("/Users/tester/Library/Mail/V10", home: home))
+        #expect(ProtectedLocations.contains("/System/Volumes/Data/Users/tester/Desktop", home: home))
+        #expect(ProtectedLocations.contains("/Volumes/External/App.app", home: home))
+        #expect(ProtectedLocations.contains("/Users/tester/Applications/../Downloads/X.app", home: home))
+        #expect(!ProtectedLocations.contains("/Users/tester", home: home))
+        #expect(!ProtectedLocations.contains("/Users/tester/Applications/Foo.app", home: home))
+        #expect(!ProtectedLocations.contains("/Users/tester/DesktopPictures", home: home))
+        #expect(!ProtectedLocations.contains("/Applications/Foo.app", home: home))
+        #expect(!ProtectedLocations.contains("/Users/tester/code", home: home))
+    }
+
+    @Test func skipsAppLinksIntoGuardedFoldersWithoutTouchingThem() throws {
+        let temp = try TemporaryTree("tessera-links")
+        // Directory listings report `/private/var/…`; keep every path canonical.
+        let base = URL(fileURLWithPath: temp.canonicalPath, isDirectory: true)
+        let home = base.appendingPathComponent("home").path
+        let root = base.appendingPathComponent("Applications", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        _ = try makeFakeApp(in: root, name: "Plain", info: [:])
+        // Targets need not exist: the check is lexical and never reads them.
+        try fm.createSymbolicLink(atPath: root.appendingPathComponent("Linked.app").path,
+            withDestinationPath: home + "/Downloads/Linked.app")
+        try fm.createSymbolicLink(atPath: root.appendingPathComponent("Relative.app").path,
+            withDestinationPath: "../home/Desktop/Relative.app")
+        try fm.createSymbolicLink(atPath: root.appendingPathComponent("Docs").path,
+            withDestinationPath: home + "/Documents/Apps")
+        // A link chain that only later enters a guarded folder.
+        let hop = base.appendingPathComponent("hop.app").path
+        try fm.createSymbolicLink(atPath: hop, withDestinationPath: home + "/Downloads/Deep.app")
+        try fm.createSymbolicLink(atPath: root.appendingPathComponent("Chained.app").path, withDestinationPath: hop)
+
+        let guarded = AppInventoryService.appBundles(in: [root], skippingProtectedLinks: true, home: home)
+        #expect(guarded.map(\.lastPathComponent) == ["Plain.app"])
+
+        let open = AppInventoryService.appBundles(in: [root], skippingProtectedLinks: false, home: home)
+        #expect(Set(open.map(\.lastPathComponent)) == ["Plain.app", "Linked.app", "Relative.app", "Chained.app"])
+
+        #expect(AppInventoryService.leadsIntoProtectedLocation(root.appendingPathComponent("Chained.app"), home: home))
+        #expect(!AppInventoryService.leadsIntoProtectedLocation(root.appendingPathComponent("Plain.app"), home: home))
+        // A guarded root (for example ~/Applications linked into ~/Desktop) is skipped as a whole.
+        let linkedRoot = base.appendingPathComponent("LinkedRoot").path
+        try fm.createSymbolicLink(atPath: linkedRoot, withDestinationPath: home + "/Desktop/Apps")
+        #expect(
+            AppInventoryService.appBundles(
+                in: [URL(fileURLWithPath: linkedRoot)], skippingProtectedLinks: true, home: home
+            ).isEmpty)
+    }
+}
+
+@Suite("Apps checkboxes for batch deletion")
+@MainActor
+struct AppsCheckTests {
+    private func makeModel() throws -> (AppsModel, UserDefaults, String) {
+        let suite = "tessera-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let service = TrashService(
+            log: OperationLog(directory: FileManager.default.temporaryDirectory.appendingPathComponent(suite)),
+            home: "/Users/tester",
+            selfBundle: URL(fileURLWithPath: "/Applications/Tessera.app"))
+        return (AppsModel(defaults: defaults, inventoryRoots: [], trashService: service), defaults, suite)
+    }
+
+    private var sample: [AppRecord] {
+        var calculator = record("Calculator", size: 50, publisher: "Apple Inc.", signing: .apple, source: .apple)
+        calculator.path = "/System/Applications/Calculator.app"
+        calculator.isSystemLocation = true
+        var tessera = record("Tessera", size: 5, signing: .selfSigned)
+        tessera.path = "/Applications/Tessera.app"
+        return [
+            record("Visual Studio Code", size: 600, publisher: "Microsoft Corporation", source: .homebrew),
+            record("Fixture", size: 900, signing: .unsigned),
+            record("Pages", size: 450, publisher: "Apple Inc.", signing: .appStore, source: .appStore),
+            calculator,
+            tessera,
+        ]
+    }
+
+    @Test func checksRowsAndTotalsSizes() throws {
+        let (apps, defaults, suite) = try makeModel()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let records = sample
+        apps.install(records)
+
+        apps.setChecked(records[0], true)
+        apps.setChecked(records[1], true)
+        #expect(apps.checkedPaths.count == 2)
+        #expect(apps.checkedApps.map(\.name) == ["Fixture", "Visual Studio Code"])
+        #expect(apps.checkedTotalBytes == 1_500)
+
+        apps.toggleChecked(records[1])
+        #expect(apps.checkedApps.map(\.name) == ["Visual Studio Code"])
+        #expect(apps.checkedTotalBytes == 600)
+        apps.setChecked(records[0], false)
+        #expect(apps.checkedPaths.isEmpty && apps.checkedTotalBytes == 0)
+    }
+
+    @Test func systemAppsAndTesseraCannotBeChecked() throws {
+        let (apps, defaults, suite) = try makeModel()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let records = sample
+        apps.install(records)
+
+        #expect(!apps.canCheck(records[3]))  // /System/Applications
+        #expect(!apps.canCheck(records[4]))  // Tessera itself
+        #expect(apps.canCheck(records[2]))  // App Store apps outside /System may be deleted
+        apps.setChecked(records[3], true)
+        apps.setChecked(records[4], true)
+        #expect(apps.checkedPaths.isEmpty)
+    }
+
+    @Test func checkAllFollowsSearchAndFilter() throws {
+        let (apps, defaults, suite) = try makeModel()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        apps.install(sample)
+
+        #expect(apps.checkableVisibleCount == 3)
+        apps.checkAllVisible()
+        #expect(Set(apps.checkedApps.map(\.name)) == ["Visual Studio Code", "Fixture", "Pages"])
+        #expect(apps.checkedTotalBytes == 1_950)
+        apps.uncheckAll()
+        #expect(apps.checkedPaths.isEmpty)
+
+        apps.query.searchText = "microsoft"
+        apps.checkAllVisible()
+        #expect(apps.checkedApps.map(\.name) == ["Visual Studio Code"])
+
+        apps.query.searchText = ""
+        apps.query.source = .unsigned
+        apps.checkAllVisible()
+        #expect(Set(apps.checkedApps.map(\.name)) == ["Visual Studio Code", "Fixture"])
+
+        apps.query.source = .apple
+        #expect(apps.checkableVisibleCount == 0)  // only Calculator, which is protected
+
+        // Checks of apps that disappear after a reload are dropped.
+        apps.install(sample.filter { $0.name != "Fixture" })
+        #expect(apps.checkedApps.map(\.name) == ["Visual Studio Code"])
+        #expect(apps.checkedTotalBytes == 600)
+    }
+}
+
+@Suite("Space waits for Full Disk Access")
+@MainActor
+struct SpaceAccessGateTests {
+    private func makeSpace(location: String) throws -> (SpaceModel, UserDefaults, String) {
+        let suite = "tessera-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.set(location, forKey: SpaceModel.locationKey)
+        return (SpaceModel(defaults: defaults), defaults, suite)
+    }
+
+    @Test func homeAndStartupDiskNeverScanWithoutAccess() throws {
+        for location in ["home", "startupDisk"] {
+            let (space, defaults, suite) = try makeSpace(location: location)
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            // Access not known yet: nothing starts.
+            space.activate()
+            #expect(space.phase == .awaitingAccess)
+            #expect(!space.isScanning && !space.hasTree && space.progress == nil)
+
+            // Access known to be missing: still nothing.
+            space.updateFullDiskAccess(false)
+            #expect(space.phase == .awaitingAccess)
+            space.rescan()
+            #expect(space.phase == .awaitingAccess && !space.isScanning)
+            space.load(.home)
+            #expect(space.phase == .awaitingAccess)
+            space.load(.startupDisk)
+            #expect(space.phase == .awaitingAccess)
+            #expect(!space.isScanning && !space.hasTree)
+        }
+    }
+
+    @Test func alternativesWorkWithoutAccess() throws {
+        let (space, defaults, suite) = try makeSpace(location: "home")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        space.updateFullDiskAccess(false)
+        space.activate()
+        #expect(space.phase == .awaitingAccess)
+
+        space.load(.demo)
+        #expect(space.phase == .ready)
+        #expect(space.hasTree)
+        // A protected folder restored at launch waits; the same folder picked by the user does not.
+        let desktop = SpaceLocation.homePath + "/Desktop"
+        #expect(SpaceModel.requiresFullDiskAccess(.folder(desktop), userInitiated: false))
+        #expect(!SpaceModel.requiresFullDiskAccess(.folder(desktop), userInitiated: true))
+        #expect(!SpaceModel.requiresFullDiskAccess(.folder("/Applications"), userInitiated: false))
+        #expect(SpaceModel.requiresFullDiskAccess(.home, userInitiated: true))
+        #expect(SpaceModel.requiresFullDiskAccess(.startupDisk, userInitiated: true))
+        #expect(!SpaceModel.requiresFullDiskAccess(.demo, userInitiated: false))
+    }
+
+    @Test func grantingAccessStartsTheHeldBackLocation() throws {
+        let (space, defaults, suite) = try makeSpace(location: "startupDisk")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        space.updateFullDiskAccess(false)
+        space.activate()
+        #expect(space.phase == .awaitingAccess)
+
+        space.updateFullDiskAccess(true)
+        #expect(space.fullDiskAccess == true)
+        #expect(space.phase != .awaitingAccess)
+        #expect(space.location == .startupDisk)
+        // Stop before any real work runs (the cache read task has not started yet).
+        space.load(.demo)
+        #expect(space.phase == .ready)
+    }
+}

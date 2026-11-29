@@ -12,10 +12,43 @@ struct SpaceView: View {
             header
             Divider()
             ZStack(alignment: .bottom) {
-                canvas
-                statusOverlay
+                if space.isAwaitingAccess {
+                    accessGate
+                } else {
+                    canvas
+                    statusOverlay
+                }
             }
         }
+    }
+
+    /// Shown instead of scanning when Full Disk Access is missing, so macOS
+    /// never prompts for Desktop, Documents, Downloads… one after another.
+    private var accessGate: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                if space.fullDiskAccess == nil {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(L10n.string("fda.checking"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 60)
+                } else {
+                    FullDiskAccessGuideCard(
+                        system: model.system,
+                        context: .space,
+                        onChooseFolder: { space.chooseFolder() },
+                        onShowDemo: { space.load(.demo) }
+                    )
+                    .frame(maxWidth: 600)
+                    .padding(28)
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: Header
@@ -197,7 +230,7 @@ struct SpaceView: View {
                 }
                 .buttonStyle(.link)
             }
-        case .idle, .ready:
+        case .idle, .ready, .awaitingAccess:
             EmptyView()
         }
     }

@@ -13,7 +13,11 @@ struct AppsTableView: NSViewRepresentable {
     let sortColumn: AppColumn
     let ascending: Bool
     let selectedID: String?
+    let checkedPaths: Set<String>
     let onShowInSpace: (AppRecord) -> Void
+
+    /// Fixed, non-hideable first column holding the batch checkboxes.
+    static let checkColumnID = NSUserInterfaceItemIdentifier("check")
 
     func makeCoordinator() -> AppsTableCoordinator {
         AppsTableCoordinator(model: model)
@@ -33,6 +37,15 @@ struct AppsTableView: NSViewRepresentable {
         table.gridStyleMask = []
         table.focusRingType = .none
 
+        let check = NSTableColumn(identifier: Self.checkColumnID)
+        check.title = ""
+        check.headerToolTip = L10n.string("apps.check.header")
+        check.width = 22
+        check.minWidth = 22
+        check.maxWidth = 22
+        check.resizingMask = []
+        table.addTableColumn(check)
+
         for column in AppColumn.allCases {
             let tableColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(column.rawValue))
             tableColumn.title = column.title
@@ -49,6 +62,9 @@ struct AppsTableView: NSViewRepresentable {
         // Restores user widths and order; visibility comes from AppColumnSettings.
         table.autosaveName = "TesseraAppsTable"
         table.autosaveTableColumns = true
+        // Autosave may restore an order saved before the checkbox column existed.
+        let checkIndex = table.column(withIdentifier: Self.checkColumnID)
+        if checkIndex > 0 { table.moveColumn(checkIndex, toColumn: 0) }
 
         let scroll = NSScrollView()
         scroll.documentView = table
@@ -67,7 +83,7 @@ struct AppsTableView: NSViewRepresentable {
         coordinator.onShowInSpace = onShowInSpace
         coordinator.update(
             listVersion: listVersion, columns: columns, sortColumn: sortColumn, ascending: ascending,
-            selectedID: selectedID)
+            selectedID: selectedID, checkedPaths: checkedPaths)
     }
 }
 
@@ -77,6 +93,7 @@ final class AppsTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDe
     private weak var table: NSTableView?
     private var rows: [AppRecord] = []
     private var lastVersion = -1
+    private var lastChecked: Set<String> = []
     private var isApplyingState = false
     private let headerMenu = NSMenu()
     private let rowMenu = NSMenu()
@@ -99,7 +116,8 @@ final class AppsTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDe
     }
 
     func update(
-        listVersion: Int, columns: AppColumnSettings, sortColumn: AppColumn, ascending: Bool, selectedID: String?
+        listVersion: Int, columns: AppColumnSettings, sortColumn: AppColumn, ascending: Bool, selectedID: String?,
+        checkedPaths: Set<String>
     ) {
         guard let table else { return }
         isApplyingState = true
@@ -118,8 +136,12 @@ final class AppsTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDe
 
         if listVersion != lastVersion {
             lastVersion = listVersion
+            lastChecked = checkedPaths
             rows = model.visibleRecords
             table.reloadData()
+        } else if checkedPaths != lastChecked {
+            lastChecked = checkedPaths
+            refreshCheckboxes(in: table)
         }
 
         let wanted = selectedID.flatMap { id in rows.firstIndex { $0.id == id } }
@@ -140,16 +162,56 @@ final class AppsTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDe
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard let tableColumn, let column = AppColumn(rawValue: tableColumn.identifier.rawValue),
-            rows.indices.contains(row)
-        else { return nil }
+        guard let tableColumn, rows.indices.contains(row) else { return nil }
         let record = rows[row]
+        if tableColumn.identifier == AppsTableView.checkColumnID {
+            let cell =
+                tableView.makeView(withIdentifier: AppCheckCell.reuseID, owner: self) as? AppCheckCell
+                ?? AppCheckCell()
+            cell.onToggle = { [weak self] path, checked in self?.setChecked(path: path, checked) }
+            configure(cell, record: record)
+            return cell
+        }
+        guard let column = AppColumn(rawValue: tableColumn.identifier.rawValue) else { return nil }
         let identifier = NSUserInterfaceItemIdentifier("cell.\(column.rawValue)")
         let cell =
             tableView.makeView(withIdentifier: identifier, owner: self) as? AppTableCell
             ?? AppTableCell(column: column, identifier: identifier)
         cell.configure(record: record, icon: column == .name ? model.icon(for: record) : nil)
         return cell
+    }
+
+    private func configure(_ cell: AppCheckCell, record: AppRecord) {
+        let enabled = model.canCheck(record)
+        cell.configure(
+            path: record.path, checked: model.isChecked(record), enabled: enabled,
+            toolTip: enabled
+                ? L10n.format("apps.check.tooltip", record.name)
+                : L10n.string("apps.check.protected"))
+    }
+
+    /// Updates checkbox states in place; row selection is untouched.
+    private func refreshCheckboxes(in table: NSTableView) {
+        let column = table.column(withIdentifier: AppsTableView.checkColumnID)
+        guard column >= 0 else { return }
+        let visible = table.rows(in: table.visibleRect)
+        guard visible.length > 0 else { return }
+        for row in visible.location..<(visible.location + visible.length) where rows.indices.contains(row) {
+            if let cell = table.view(atColumn: column, row: row, makeIfNecessary: false) as? AppCheckCell {
+                configure(cell, record: rows[row])
+            }
+        }
+    }
+
+    private func setChecked(path: String, _ checked: Bool) {
+        guard let record = rows.first(where: { $0.path == path }) else { return }
+        model.setChecked(record, checked)
+    }
+
+    /// The checkbox column always stays first.
+    func tableView(_ tableView: NSTableView, shouldReorderColumn columnIndex: Int, toColumn newColumnIndex: Int) -> Bool {
+        let checkIndex = tableView.column(withIdentifier: AppsTableView.checkColumnID)
+        return columnIndex != checkIndex && newColumnIndex != checkIndex
     }
 
     func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
@@ -188,6 +250,12 @@ final class AppsTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDe
             add(L10n.string("action.showInSpace"), #selector(showInSpace(_:)), record, to: menu)
             menu.addItem(.separator())
             add(L10n.string("action.copyPath"), #selector(copyPath(_:)), record, to: menu)
+            if model.canCheck(record) {
+                menu.addItem(.separator())
+                add(
+                    L10n.string(model.isChecked(record) ? "apps.check.menu.off" : "apps.check.menu.on"),
+                    #selector(toggleCheck(_:)), record, to: menu)
+            }
         }
     }
 
@@ -230,9 +298,55 @@ final class AppsTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDe
         if let record = record(from: sender) { FinderService.copyPath(record.path) }
     }
 
+    @objc private func toggleCheck(_ sender: NSMenuItem) {
+        if let record = record(from: sender) { model.toggleChecked(record) }
+    }
+
     @objc private func doubleClicked(_ sender: Any?) {
         guard let table, rows.indices.contains(table.clickedRow) else { return }
         onShowInSpace?(rows[table.clickedRow])
+    }
+}
+
+/// Checkbox cell of the first column. Clicking the box toggles the check
+/// without changing the row selection.
+final class AppCheckCell: NSTableCellView {
+    static let reuseID = NSUserInterfaceItemIdentifier("cell.check")
+
+    private let checkbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    private var path = ""
+    var onToggle: ((String, Bool) -> Void)?
+
+    init() {
+        super.init(frame: .zero)
+        identifier = Self.reuseID
+        checkbox.translatesAutoresizingMaskIntoConstraints = false
+        checkbox.controlSize = .small
+        checkbox.target = self
+        checkbox.action = #selector(toggled(_:))
+        checkbox.setAccessibilityLabel(L10n.string("apps.check.header"))
+        addSubview(checkbox)
+        NSLayoutConstraint.activate([
+            checkbox.centerXAnchor.constraint(equalTo: centerXAnchor),
+            checkbox.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func configure(path: String, checked: Bool, enabled: Bool, toolTip: String) {
+        self.path = path
+        checkbox.state = checked && enabled ? .on : .off
+        checkbox.isEnabled = enabled
+        checkbox.toolTip = toolTip
+        self.toolTip = toolTip
+    }
+
+    @objc private func toggled(_ sender: NSButton) {
+        onToggle?(path, sender.state == .on)
     }
 }
 
