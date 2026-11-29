@@ -300,7 +300,7 @@ struct SpaceView: View {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(space.searchResults) { hit in
                             Button {
-                                space.reveal(node: hit.id)
+                                space.reveal(searchResult: hit)
                             } label: {
                                 HStack(spacing: 8) {
                                     Image(systemName: hit.isDirectory ? "folder.fill" : "doc")

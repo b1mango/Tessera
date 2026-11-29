@@ -1,4 +1,5 @@
 import AppKit
+@preconcurrency import QuickLookUI
 import SwiftUI
 
 /// Native `NSTableView` for the applications inventory: smooth scrolling,
@@ -302,6 +303,7 @@ final class AppsTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDe
     }
 
     @objc private func quickLook(_ sender: NSMenuItem) {
+        if let table { table.window?.makeFirstResponder(table) }
         if let record = record(from: sender) { QuickLookService.shared.preview(path: record.path) }
     }
 
@@ -324,6 +326,7 @@ final class AppsTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDe
 }
 
 /// `NSTableView` subclass that handles Spacebar Quick Look for the selected row
+/// and participates in AppKit's `QLPreviewPanelController` responder chain
 /// without intercepting typing in the toolbar search field.
 final class AppsNSTableView: NSTableView {
     var onQuickLook: (() -> Void)?
@@ -335,6 +338,24 @@ final class AppsNSTableView: NSTableView {
             return
         }
         super.keyDown(with: event)
+    }
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+        true
+    }
+
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        guard let panel else { return }
+        MainActor.assumeIsolated {
+            QuickLookService.shared.beginControl(of: panel)
+        }
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        guard let panel else { return }
+        MainActor.assumeIsolated {
+            QuickLookService.shared.endControl(of: panel)
+        }
     }
 }
 

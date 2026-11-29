@@ -59,6 +59,7 @@ final class AppsModel {
     @ObservationIgnored let trashService: TrashService
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var icons: [String: NSImage] = [:]
+    @ObservationIgnored private var trashCandidateIdentities: [String: FileIdentity] = [:]
 
     static let includeSystemKey = "apps.includeSystem"
 
@@ -180,12 +181,20 @@ final class AppsModel {
 
     // MARK: Batch deletion
 
-    /// Opens the review sheet for the checked applications.
+    /// Opens the review sheet for the checked applications and freezes their
+    /// on-disk identities so replacement before execution is detected.
     func beginTrashReview() {
         let candidates = checkedApps
         guard !candidates.isEmpty, trashPhase == nil else { return }
         trashCandidates = candidates
-        runningCandidatePaths = TrashService.runningPaths(of: candidates.map(TrashTarget.init))
+        var identities: [String: FileIdentity] = [:]
+        for record in candidates {
+            if let id = FileIdentity.capture(atPath: record.path) {
+                identities[record.path] = id
+            }
+        }
+        trashCandidateIdentities = identities
+        runningCandidatePaths = TrashService.runningPaths(of: candidates.map { TrashTarget($0) })
         trashPhase = .review
     }
 
@@ -200,7 +209,10 @@ final class AppsModel {
     func performTrash() async {
         guard trashPhase == .review, !trashCandidates.isEmpty else { return }
         trashPhase = .running
-        let report = await trashService.trashApplications(trashCandidates.map(TrashTarget.init))
+        let targets = trashCandidates.map { record in
+            TrashTarget(record, expectedIdentity: trashCandidateIdentities[record.path])
+        }
+        let report = await trashService.trashApplications(targets)
         let removed = Set(report.succeeded.map(\.path))
         checkedPaths.subtract(removed)
         removed.forEach { icons[$0] = nil }
@@ -217,6 +229,7 @@ final class AppsModel {
         guard trashPhase != .running else { return }
         trashPhase = nil
         trashCandidates = []
+        trashCandidateIdentities = [:]
         runningCandidatePaths = []
     }
 }

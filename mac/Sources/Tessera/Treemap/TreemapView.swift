@@ -1,6 +1,7 @@
 import AppKit
 import CTesseraCore
 import QuartzCore
+@preconcurrency import QuickLookUI
 import SwiftUI
 
 /// Model values that require the canvas to update. Read in the parent body,
@@ -608,21 +609,35 @@ final class TreemapNSView: NSView {
 
     // MARK: Context menu
 
+    private final class MenuTarget: NSObject {
+        let node: UInt32
+        let path: String?
+        let treeVersion: Int
+
+        init(node: UInt32, path: String?, treeVersion: Int) {
+            self.node = node
+            self.path = path
+            self.treeVersion = treeVersion
+        }
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let node = node(forIndex: hitIndex(at: canvasPoint(event))) else { return nil }
         if node != layoutFocus { model.select(node) }
+        let path = model.path(of: node)
+        let target = MenuTarget(node: node, path: path, treeVersion: model.treeVersion)
         let menu = NSMenu()
         if model.canDrill(into: node) {
-            menu.addItem(item(L10n.string("action.drillIn"), #selector(drillFromMenu(_:)), NSNumber(value: node)))
+            menu.addItem(item(L10n.string("action.drillIn"), #selector(drillFromMenu(_:)), target))
         }
-        if let path = model.path(of: node) {
+        if let path {
             menu.addItem(item(L10n.string("action.revealInFinder"), #selector(revealFromMenu(_:)), path))
             menu.addItem(item(L10n.string("action.quickLook"), #selector(quickLookFromMenu(_:)), path))
             menu.addItem(item(L10n.string("action.copyPath"), #selector(copyFromMenu(_:)), path))
             let markState = model.markState(forPath: path)
             if markState == .marked {
                 menu.addItem(.separator())
-                menu.addItem(item(L10n.string("space.mark.unmark"), #selector(toggleMarkFromMenu(_:)), NSNumber(value: node)))
+                menu.addItem(item(L10n.string("space.mark.unmark"), #selector(toggleMarkFromMenu(_:)), target))
             } else if markState == .coveredByAncestor {
                 menu.addItem(.separator())
                 let covered = NSMenuItem(title: L10n.string("space.mark.covered"), action: nil, keyEquivalent: "")
@@ -630,7 +645,7 @@ final class TreemapNSView: NSView {
                 menu.addItem(covered)
             } else if model.canMark(node: node) {
                 menu.addItem(.separator())
-                menu.addItem(item(L10n.string("space.mark.mark"), #selector(toggleMarkFromMenu(_:)), NSNumber(value: node)))
+                menu.addItem(item(L10n.string("space.mark.mark"), #selector(toggleMarkFromMenu(_:)), target))
             }
         }
         if model.canGoUp {
@@ -650,7 +665,11 @@ final class TreemapNSView: NSView {
     }
 
     @objc private func drillFromMenu(_ sender: NSMenuItem) {
-        if let node = sender.representedObject as? NSNumber { model.drill(into: node.uint32Value) }
+        guard let target = sender.representedObject as? MenuTarget,
+            let resolved = model.resolveNode(
+                id: target.node, path: target.path, expectedVersion: target.treeVersion)
+        else { return }
+        model.drill(into: resolved)
     }
 
     @objc private func revealFromMenu(_ sender: NSMenuItem) {
@@ -658,6 +677,7 @@ final class TreemapNSView: NSView {
     }
 
     @objc private func quickLookFromMenu(_ sender: NSMenuItem) {
+        window?.makeFirstResponder(self)
         if let path = sender.representedObject as? String { QuickLookService.shared.preview(path: path) }
     }
 
@@ -666,7 +686,31 @@ final class TreemapNSView: NSView {
     }
 
     @objc private func toggleMarkFromMenu(_ sender: NSMenuItem) {
-        if let node = sender.representedObject as? NSNumber { model.toggleMark(node: node.uint32Value) }
+        guard let target = sender.representedObject as? MenuTarget,
+            let resolved = model.resolveNode(
+                id: target.node, path: target.path, expectedVersion: target.treeVersion)
+        else { return }
+        model.toggleMark(node: resolved)
+    }
+
+    // MARK: Quick Look panel controller
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+        true
+    }
+
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        guard let panel else { return }
+        MainActor.assumeIsolated {
+            QuickLookService.shared.beginControl(of: panel)
+        }
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        guard let panel else { return }
+        MainActor.assumeIsolated {
+            QuickLookService.shared.endControl(of: panel)
+        }
     }
 
     @objc private func upFromMenu(_ sender: NSMenuItem) {

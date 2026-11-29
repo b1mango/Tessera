@@ -133,9 +133,39 @@ enum ProtectedLocations {
         return absolute.contains { isSameOrInside(path, $0) }
     }
 
-    /// Component-aware prefix test: `/a/b` is inside `/a`, `/ab` is not.
+    /// Whether scanning `path` recursively would enter any guarded folder
+    /// (either `path` lies inside one, or is an ancestor of one such as
+    /// `~/Library` or `~/Library/Application Support`).
+    static func intersects(_ path: String, home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> Bool {
+        let path = URL(fileURLWithPath: path).standardized.path
+        let homes = [home, "/System/Volumes/Data" + home]
+        for base in homes {
+            for relative in homeRelative {
+                let guarded = base + "/" + relative
+                if isSameOrInside(path, guarded) || isSameOrInside(guarded, path) {
+                    return true
+                }
+            }
+        }
+        return absolute.contains { isSameOrInside(path, $0) || isSameOrInside($0, path) }
+    }
+
+    /// Component-aware, case-insensitive prefix test (matches default APFS
+    /// semantics and is strictly safer on case-sensitive volumes):
+    /// `/a/b` is inside `/a`, `/ab` is not.
     static func isSameOrInside(_ path: String, _ base: String) -> Bool {
-        path == base || path.hasPrefix(base.hasSuffix("/") ? base : base + "/")
+        let lhs = normalizedForComparison(path)
+        let rhs = normalizedForComparison(base)
+        if rhs == "/" { return lhs.hasPrefix("/") }
+        return lhs == rhs || lhs.hasPrefix(rhs + "/")
+    }
+
+    private static func normalizedForComparison(_ raw: String) -> String {
+        var normalized = URL(fileURLWithPath: raw).standardized.path
+        while normalized.count > 1 && normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized.lowercased()
     }
 }
 

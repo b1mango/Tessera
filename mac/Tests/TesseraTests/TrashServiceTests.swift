@@ -104,27 +104,42 @@ struct TrashServiceTests {
         #expect(FileManager.default.fileExists(atPath: apps.appendingPathComponent("Broken.app").path))
 
         // One JSON object per line, keys sorted, readable back.
+        // Valid items write an `intent` entry before mutation, followed by `result`.
         let text = try String(contentsOf: service.log.fileURL, encoding: .utf8)
         let lines = text.split(separator: "\n")
-        #expect(lines.count == 5)
+        #expect(lines.count == 7)  // 2 intents (Good, Broken) + 5 results
         #expect(text.hasSuffix("\n"))
         for line in lines {
             let object = try #require(JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
-            #expect(Set(object.keys).isSuperset(of: ["timestamp", "action", "path", "bytes", "result"]))
+            #expect(Set(object.keys).isSuperset(of: ["timestamp", "action", "path", "bytes", "result", "operationID", "phase"]))
             #expect(line.hasPrefix(#"{"action":"trash.application""#))
         }
         let entries = try service.log.entries()
-        #expect(entries.map(\.result) == ["success", "rejected", "rejected", "rejected", "failed"])
-        #expect(entries.map(\.bytes) == [4096, 10, 20, 30, 40])
-        #expect(entries[0].path == apps.appendingPathComponent("Good.app").path)
-        #expect(entries[0].error == nil)
-        #expect(entries.dropFirst().allSatisfy { $0.error != nil })
+        let intentEntries = entries.filter { $0.phase == "intent" }
+        let resultEntries = entries.filter { $0.phase == "result" }
+        #expect(intentEntries.count == 2)
+        #expect(intentEntries.allSatisfy { $0.result == "pending" })
+        #expect(resultEntries.count == 5)
+        // Each valid item's intent appears before its result with matching operationID.
+        for intent in intentEntries {
+            let intentIndex = try #require(entries.firstIndex(of: intent))
+            let matchingResult = try #require(
+                resultEntries.first { $0.operationID == intent.operationID && $0.path == intent.path })
+            let resultIndex = try #require(entries.firstIndex(of: matchingResult))
+            #expect(intentIndex < resultIndex)
+        }
+        let resultByPath = Dictionary(uniqueKeysWithValues: resultEntries.map { ($0.path, $0) })
+        #expect(resultByPath[apps.appendingPathComponent("Good.app").path]?.result == "success")
+        #expect(resultByPath["/System/Applications/Calculator.app"]?.result == "rejected")
+        #expect(resultByPath[apps.appendingPathComponent("Missing.app").path]?.result == "rejected")
+        #expect(resultByPath[apps.appendingPathComponent("Tessera.app").path]?.result == "rejected")
+        #expect(resultByPath[apps.appendingPathComponent("Broken.app").path]?.result == "failed")
         let parser = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
         #expect(entries.allSatisfy { (try? parser.parse($0.timestamp)) != nil })
 
         // A second batch appends instead of overwriting.
         _ = await service.trashApplications([targets[1]])
-        #expect(try service.log.entries().count == 6)
+        #expect(try service.log.entries().count == 8)
     }
 
     @Test func defaultLogLocation() {
@@ -219,8 +234,12 @@ struct TrashServiceTests {
         #expect(report.freedBytes == 1536)
 
         let entries = try service.log.entries()
-        #expect(entries.map(\.action) == ["trash.item", "trash.item", "trash.item"])
-        #expect(entries.map(\.result) == ["success", "success", "rejected"])
+        let results = entries.filter { $0.phase == "result" }
+        #expect(entries.filter { $0.phase == "intent" }.count == 2)
+        #expect(results.count == 3)
+        #expect(results.allSatisfy { $0.action == "trash.item" })
+        #expect(Set(results.filter { $0.result == "success" }.map(\.path)) == Set([a.path, b.path]))
+        #expect(results.filter { $0.result == "rejected" }.map(\.path) == ["/System/Library/CoreServices"])
 
         // Cancelled administrator auth marks every batch item failed with a localized message.
         let c = try temp.file("data/c.bin", bytes: 64)
@@ -261,8 +280,108 @@ struct TrashServiceTests {
         #expect(!FileManager.default.fileExists(atPath: victim.path))
 
         let entries = try service.log.entries()
-        #expect(entries.map(\.action) == ["delete.permanent", "delete.permanent", "delete.permanent"])
-        #expect(entries.map(\.result) == ["success", "rejected", "rejected"])
+        let results = entries.filter { $0.phase == "result" }
+        #expect(entries.filter { $0.phase == "intent" }.count == 1)
+        #expect(results.count == 3)
+        #expect(results.allSatisfy { $0.action == "delete.permanent" })
+        #expect(results.filter { $0.result == "success" }.map(\.path) == [victim.path])
+        #expect(Set(results.filter { $0.result == "rejected" }.map(\.path)) == Set(["/usr/bin/env", "/"]))
+    }
+
+    @Test func refusesCaseAliasesAndIntermediateSymlinksIntoProtectedTrees() throws {
+        // Case-insensitive aliases on APFS must still be rejected.
+        #expect(rejection("/system/library") == .protectedSystemPath("/System"))
+        #expect(rejection("/USR/Bin/true") == .protectedSystemPath("/usr"))
+        #expect(rejection("/users/TESTER") == .home)
+        #expect(rejection("/users/tester/desktop") == .protectedFolder(home + "/Desktop"))
+        #expect(rejection("/applications") == .protectedFolder("/Applications"))
+        #expect(rejection("/applications/tessera.app") == .runningApplication)
+
+        // Intermediate directory symlink pointing into /usr must be rejected.
+        let temp = try TemporaryTree("tessera-symlink-guard")
+        let linkToUsr = temp.url.appendingPathComponent("escape")
+        try FileManager.default.createSymbolicLink(atPath: linkToUsr.path, withDestinationPath: "/usr")
+        let throughLink = linkToUsr.appendingPathComponent("bin/true")
+        #expect(
+            TrashService.rejection(
+                for: throughLink, home: temp.url.appendingPathComponent("home").path, selfBundle: selfBundle,
+                resolveLinks: true) == .protectedSystemPath("/usr"))
+
+        // A leaf symlink inside a writable temp directory pointing at /System may still be unlinked as a link.
+        let leafLink = temp.url.appendingPathComponent("sys-link")
+        try FileManager.default.createSymbolicLink(atPath: leafLink.path, withDestinationPath: "/System")
+        #expect(
+            TrashService.rejection(
+                for: leafLink, home: temp.url.appendingPathComponent("home").path, selfBundle: selfBundle,
+                resolveLinks: true) == nil)
+    }
+
+    @Test func detectsReplacedFileBeforePermanentDeleteAndDoesNotFollowSymlinks() async throws {
+        let temp = try TemporaryTree("tessera-toctou")
+        let logs = temp.url.appendingPathComponent("Logs", isDirectory: true)
+        let original = try temp.file("work/doc.txt", bytes: 100)
+        let originalIdentity = try #require(FileIdentity.capture(atPath: original.path))
+
+        // Simulate another process atomically replacing the file with a new inode at the same path.
+        let replacement = temp.url.appendingPathComponent("work/doc.txt.new")
+        try Data("important replacement".utf8).write(to: replacement)
+        _ = try FileManager.default.replaceItemAt(original, withItemAt: replacement)
+
+        let service = TrashService(
+            log: OperationLog(directory: logs),
+            home: temp.url.appendingPathComponent("home").path,
+            selfBundle: temp.url.appendingPathComponent("Tessera.app"))
+        let report = await service.permanentlyDeleteItems([
+            TrashTarget(url: original, name: "doc.txt", bytes: 100, expectedIdentity: originalIdentity)
+        ])
+        #expect(report.succeeded.isEmpty)
+        #expect(report.failed.first?.error == TrashRejection.identityChanged.message)
+        // Replacement file is untouched!
+        #expect(try String(contentsOf: original, encoding: .utf8) == "important replacement")
+
+        // Permanent deletion of a directory containing a symlink must NOT delete the symlink's target.
+        let external = try temp.file("keep/precious.txt", bytes: 42)
+        let victimDir = temp.url.appendingPathComponent("victim-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: victimDir, withIntermediateDirectories: true)
+        try temp.file("victim-dir/nested/a.bin", bytes: 16)
+        let nestedLink = victimDir.appendingPathComponent("link-to-precious")
+        try FileManager.default.createSymbolicLink(atPath: nestedLink.path, withDestinationPath: external.path)
+        let dirIdentity = try #require(FileIdentity.capture(atPath: victimDir.path))
+
+        let dirReport = await service.permanentlyDeleteItems([
+            TrashTarget(url: victimDir, name: "victim-dir", bytes: 16, expectedIdentity: dirIdentity)
+        ])
+        #expect(dirReport.succeeded.count == 1)
+        #expect(!FileManager.default.fileExists(atPath: victimDir.path))
+        #expect(FileManager.default.fileExists(atPath: external.path))
+    }
+
+    @Test func abortsDeletionWhenAuditLogCannotBeWritten() async throws {
+        let temp = try TemporaryTree("tessera-unwritable-log")
+        let victim = try temp.file("data/target.bin", bytes: 128)
+        // Point OperationLog.directory at an existing regular file so directory creation fails.
+        let blockingFile = try temp.file("not-a-directory", bytes: 4)
+
+        let service = TrashService(
+            log: OperationLog(directory: blockingFile),
+            home: temp.url.appendingPathComponent("home").path,
+            selfBundle: temp.url.appendingPathComponent("Tessera.app"))
+
+        let report = await service.permanentlyDeleteItems([
+            TrashTarget(url: victim, name: "target.bin", bytes: 128)
+        ])
+        #expect(report.succeeded.isEmpty)
+        #expect(report.failed.count == 1)
+        #expect(report.auditLogError != nil)
+        // Victim must remain untouched when write-ahead intent logging fails.
+        #expect(FileManager.default.fileExists(atPath: victim.path))
+    }
+
+    @Test func autoRestoreRequiresFullDiskAccessForAncestorsOfProtectedFolders() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        #expect(SpaceModel.requiresFullDiskAccess(.folder(home + "/Library"), userInitiated: false))
+        #expect(SpaceModel.requiresFullDiskAccess(.folder(home + "/Library/Application Support"), userInitiated: false))
+        #expect(!SpaceModel.requiresFullDiskAccess(.folder(home + "/Library"), userInitiated: true))
     }
 
     @Test func spaceModelMarksNormalizesAncestorsAndDeletes() async throws {

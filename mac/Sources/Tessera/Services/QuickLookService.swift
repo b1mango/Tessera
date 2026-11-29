@@ -2,17 +2,37 @@ import AppKit
 import Foundation
 @preconcurrency import QuickLookUI
 
-/// Single-item Quick Look preview controller using macOS's native
-/// `QLPreviewPanel`. Triggered by Spacebar in the apps table or treemap, or
-/// from context menus, without intercepting typing in search fields.
+/// Single-item Quick Look preview controller cooperating with AppKit's
+/// `QLPreviewPanelController` responder chain. Only mutates the shared panel's
+/// `dataSource`/`delegate` while an owning view (`TreemapNSView` or
+/// `AppsNSTableView`) holds panel control via `beginPreviewPanelControl` /
+/// `endPreviewPanelControl`.
 @MainActor
 final class QuickLookService: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     static let shared = QuickLookService()
 
     private var previewURL: URL?
+    private weak var activePanel: QLPreviewPanel?
 
     private override init() {
         super.init()
+    }
+
+    /// Called by responder-chain views in `beginPreviewPanelControl(_:)`.
+    func beginControl(of panel: QLPreviewPanel) {
+        activePanel = panel
+        panel.dataSource = self
+        panel.delegate = self
+        panel.reloadData()
+    }
+
+    /// Called by responder-chain views in `endPreviewPanelControl(_:)`.
+    func endControl(of panel: QLPreviewPanel) {
+        if activePanel === panel {
+            if panel.dataSource === self { panel.dataSource = nil }
+            if panel.delegate === self { panel.delegate = nil }
+            activePanel = nil
+        }
     }
 
     /// Toggles Quick Look for `path`. Pressing Space again on the same item
@@ -41,12 +61,9 @@ final class QuickLookService: NSObject, QLPreviewPanelDataSource, QLPreviewPanel
         show(url: URL(fileURLWithPath: path))
     }
 
-    /// If the panel is already open, follows selection changes smoothly.
+    /// If this controller owns a visible panel, follows selection/navigation changes.
     func updateIfVisible(path: String?) {
-        guard QLPreviewPanel.sharedPreviewPanelExists(),
-            let panel = QLPreviewPanel.shared(),
-            panel.isVisible
-        else { return }
+        guard let panel = activePanel, panel.isVisible else { return }
         guard let path, !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
             previewURL = nil
             panel.reloadData()
@@ -55,8 +72,6 @@ final class QuickLookService: NSObject, QLPreviewPanelDataSource, QLPreviewPanel
         let url = URL(fileURLWithPath: path)
         if previewURL?.standardizedFileURL != url.standardizedFileURL {
             previewURL = url
-            panel.dataSource = self
-            panel.delegate = self
             panel.reloadData()
         }
     }
@@ -72,10 +87,15 @@ final class QuickLookService: NSObject, QLPreviewPanelDataSource, QLPreviewPanel
     private func show(url: URL) {
         previewURL = url
         guard let panel = QLPreviewPanel.shared() else { return }
-        panel.dataSource = self
-        panel.delegate = self
-        panel.reloadData()
+        if activePanel === panel {
+            panel.reloadData()
+        }
         panel.makeKeyAndOrderFront(nil)
+        // Ask AppKit to negotiate control with the current key window responder chain.
+        panel.updateController()
+        if activePanel === panel {
+            panel.reloadData()
+        }
     }
 
     // MARK: QLPreviewPanelDataSource

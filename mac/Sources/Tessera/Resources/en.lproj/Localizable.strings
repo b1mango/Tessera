@@ -249,8 +249,11 @@
 "trash.reject.folder" = "Protected folder (%@); refused";
 "trash.reject.self" = "Tessera cannot delete itself while running";
 "trash.reject.notFound" = "The item no longer exists";
+"trash.reject.identityChanged" = "The item changed or was replaced after review; skipped. Please review again.";
 "trash.error.stillRunning" = "The app did not quit, so it was skipped. Quit it and try again.";
 "trash.error.authCancelled" = "Administrator authentication was cancelled; item not deleted.";
+"trash.error.logWriteFailed" = "Audit log could not be written (%@); deletion aborted";
+"trash.result.auditLogFailed" = "Warning: some audit log entries could not be written (%@). The list above reflects file deletion outcomes only.";
 
 /* Full Disk Access: one-time guide */
 "fda.guide.space.title" = "Full Disk Access needed";

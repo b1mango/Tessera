@@ -34,8 +34,8 @@ struct SpaceTrashReviewSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 Label(
                     L10n.format(
-                        "space.trash.review.title", Format.count(space.markedItems.count),
-                        Format.bytes(space.markedTotalBytes)),
+                        "space.trash.review.title", Format.count(space.reviewItems.count),
+                        Format.bytes(space.reviewTotalBytes)),
                     systemImage: "trash"
                 )
                 .font(.system(size: 15, weight: .semibold))
@@ -44,7 +44,7 @@ struct SpaceTrashReviewSheet: View {
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                if space.markedItems.contains(where: \.mayRequireElevation) {
+                if space.reviewItems.contains(where: \.mayRequireElevation) {
                     Label(L10n.string("space.trash.review.elevation"), systemImage: "lock.shield")
                         .font(.system(size: 12))
                         .foregroundStyle(.orange)
@@ -52,7 +52,7 @@ struct SpaceTrashReviewSheet: View {
             }
             .padding(20)
             Divider()
-            List(space.markedItems) { item in
+            List(space.reviewItems) { item in
                 itemRow(item, removable: !running)
             }
             .listStyle(.inset)
@@ -83,7 +83,7 @@ struct SpaceTrashReviewSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
-                .disabled(running || space.markedItems.isEmpty)
+                .disabled(running || space.reviewItems.isEmpty)
             }
             .padding(16)
         }
@@ -96,8 +96,8 @@ struct SpaceTrashReviewSheet: View {
             VStack(alignment: .leading, spacing: 8) {
                 Label(
                     L10n.format(
-                        "space.trash.permanent.title", Format.count(space.markedItems.count),
-                        Format.bytes(space.markedTotalBytes)),
+                        "space.trash.permanent.title", Format.count(space.reviewItems.count),
+                        Format.bytes(space.reviewTotalBytes)),
                     systemImage: "exclamationmark.octagon.fill"
                 )
                 .font(.system(size: 15, weight: .semibold))
@@ -110,7 +110,7 @@ struct SpaceTrashReviewSheet: View {
             }
             .padding(20)
             Divider()
-            List(space.markedItems) { item in
+            List(space.reviewItems) { item in
                 itemRow(item, removable: false)
             }
             .listStyle(.inset)
@@ -135,7 +135,7 @@ struct SpaceTrashReviewSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
-                .disabled(running || space.markedItems.isEmpty)
+                .disabled(running || space.reviewItems.isEmpty)
             }
             .padding(16)
         }
@@ -216,6 +216,12 @@ struct SpaceTrashReviewSheet: View {
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+                if let logError = report.auditLogError {
+                    Label(L10n.format("trash.result.auditLogFailed", logError), systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .padding(20)
             Divider()
