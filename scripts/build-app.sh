@@ -17,6 +17,9 @@ cp "$RESOURCES/Info.plist" "$APP_PATH/Contents/Info.plist"
 if [[ -f "$RESOURCES/AppIcon.icns" ]]; then
     cp "$RESOURCES/AppIcon.icns" "$APP_PATH/Contents/Resources/AppIcon.icns"
 fi
+if [[ -f "$RESOURCES/AppIcon.png" ]]; then
+    cp "$RESOURCES/AppIcon.png" "$APP_PATH/Contents/Resources/AppIcon.png"
+fi
 shopt -s nullglob
 for resource in "$RESOURCES"/*.lproj "$BIN_DIR"/*.bundle; do
     ditto "$resource" "$APP_PATH/Contents/Resources/$(basename "$resource")"
@@ -39,7 +42,10 @@ else
     SIGNATURE='ad-hoc 签名'
     echo '可运行 just cert 创建固定开发证书，以保持完全磁盘访问权限。'
 fi
+if [[ -f "$RESOURCES/AppIcon.png" ]]; then
+    xcrun swift "$ROOT/scripts/set-macos-icon.swift" "$RESOURCES/AppIcon.png" "$APP_PATH"
+fi
 rm -rf "$DESTINATION"
-ditto "$APP_PATH" "$DESTINATION"
+ditto --rsrc --extattr "$APP_PATH" "$DESTINATION"
 touch "$DESTINATION"
 echo "已生成 ${DESTINATION}（${SIGNATURE}）。"

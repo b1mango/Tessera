@@ -22,6 +22,13 @@ struct TesseraApp: App {
 /// Lets `swift run` behave like a regular foreground app outside a bundle.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Use the transparent master PNG for the running Dock icon so macOS 26/27
+        // keeps the borderless 3D silhouette instead of wrapping it in a gray plate.
+        if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "png"),
+            let icon = NSImage(contentsOf: iconURL)
+        {
+            NSApp.applicationIconImage = icon
+        }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
     }
