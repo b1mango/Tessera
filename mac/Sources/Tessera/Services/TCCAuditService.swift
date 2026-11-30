@@ -1076,17 +1076,19 @@ struct TCCAuditService: Sendable {
         }
         var rawRows: [SortableRow] = []
         try eachRow(db, query) { statement in
+            // Strictly validate ALL 6 columns' SQLite storage classes BEFORE skipping
+            // empty/NULL service or client rows so malformed types never slip past.
             let serviceBytes = try strictNullableTextBytes(statement, 0)
             let clientBytes = try strictNullableTextBytes(statement, 1)
+            let rawClientType = try strictNullableInt64(statement, 2)
+            let rawAuth = try strictNullableInt64(statement, 3)
+            let rawModified = try strictNullableInt64(statement, 4)
+            let rawIndirectBytes = try strictNullableTextBytes(statement, 5)
             guard let serviceBytes, !serviceBytes.isEmpty,
                 let service = String(bytes: serviceBytes, encoding: .utf8),
                 let clientBytes, !clientBytes.isEmpty,
                 let client = String(bytes: clientBytes, encoding: .utf8)
             else { return }
-            let rawClientType = try strictNullableInt64(statement, 2)
-            let rawAuth = try strictNullableInt64(statement, 3)
-            let rawModified = try strictNullableInt64(statement, 4)
-            let rawIndirectBytes = try strictNullableTextBytes(statement, 5)
             let rawIndirect = rawIndirectBytes.flatMap { String(bytes: $0, encoding: .utf8) }
             let authorization = rawAuth.flatMap { Int(exactly: $0) }
             let state: TCCAuthState = switch (modern, authorization) {

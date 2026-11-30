@@ -218,8 +218,8 @@ final class AppsModel {
         runningCandidatePaths = runningCandidatePaths.filter { visibleAppPaths.contains($0) }
         planLeftovers.removeAll { item in
             let owners = leftoverOwners[item.path] ?? []
-            let hasVisibleOwner = owners.isEmpty || !owners.isDisjoint(with: visibleAppPaths)
-            return !hasVisibleOwner || !restrictedPaths.canInspect(item.path, recursively: true)
+            let allOwnersVisible = !owners.isEmpty && owners.isSubset(of: visibleAppPaths)
+            return !allOwnersVisible || !restrictedPaths.canInspect(item.path, recursively: true)
         }
         let visibleLeftoverPaths = Set(planLeftovers.map(\.path))
         selectedLeftoverPaths = selectedLeftoverPaths.filter { visibleLeftoverPaths.contains($0) }
@@ -242,8 +242,8 @@ final class AppsModel {
         lastPkgForgetResults.removeAll { !commandResultVisibleWithoutFDA($0, restrictedPaths: restrictedPaths) }
         let keptItems = report.items.filter { item in
             guard restrictedPaths.canInspect(item.path, recursively: true) else { return false }
-            if let owners = leftoverOwners[item.path], !owners.isEmpty {
-                return !owners.isDisjoint(with: visibleAppPaths)
+            if let owners = leftoverOwners[item.path] {
+                return !owners.isEmpty && owners.isSubset(of: visibleAppPaths)
             }
             return true
         }
@@ -254,6 +254,32 @@ final class AppsModel {
             dismissTrashFlow()
         } else {
             trashPhase = .finished(TrashBatchReport(items: keptItems, auditLogError: report.auditLogError))
+        }
+    }
+
+    private func recordSkippedCommandAudit(
+        _ result: inout CommandActionResult,
+        action: String,
+        target: String,
+        status: String,
+        auditLogError: inout String?
+    ) {
+        do {
+            try trashService.log.append(
+                OperationLogEntry(
+                    timestamp: TrashService.timestamp(),
+                    operationID: result.id,
+                    phase: "result",
+                    action: action,
+                    path: target,
+                    bytes: 0,
+                    result: status,
+                    error: result.error
+                ))
+        } catch {
+            let detail = error.localizedDescription
+            result.auditLogError = detail
+            if auditLogError == nil { auditLogError = detail }
         }
     }
 
@@ -1014,23 +1040,29 @@ final class AppsModel {
                 }
             }
             guard allCopiesIntact else {
-                let fail = CommandActionResult(
+                var fail = CommandActionResult(
                     title: L10n.format("tcc.reset.action", "All \(batch.bundleID)"),
                     command: "/usr/bin/tccutil reset All \(batch.bundleID)",
                     succeeded: false,
                     error: TrashRejection.identityChanged.message
                 )
+                recordSkippedCommandAudit(
+                    &fail, action: "tcc_reset_uninstall", target: "All \(batch.bundleID)",
+                    status: "rejected", auditLogError: &auditLogError)
                 ownerPathsByCommandID[fail.id] = batchOwners
                 tccResetResults.append(fail)
                 continue
             }
             if hasExternalOrUnverifiableCopy(of: batch.bundleID, verifiedBatchCopies: verifiedCopies) {
-                let fail = CommandActionResult(
+                var fail = CommandActionResult(
                     title: L10n.format("tcc.reset.action", "All \(batch.bundleID)"),
                     command: "/usr/bin/tccutil reset All \(batch.bundleID)",
                     succeeded: false,
                     error: L10n.string("tcc.error.externalCopyExists")
                 )
+                recordSkippedCommandAudit(
+                    &fail, action: "tcc_reset_uninstall", target: "All \(batch.bundleID)",
+                    status: "skipped", auditLogError: &auditLogError)
                 ownerPathsByCommandID[fail.id] = batchOwners
                 tccResetResults.append(fail)
                 continue
@@ -1077,12 +1109,15 @@ final class AppsModel {
                     for: target, forceStop: forceStopRunning, shouldContinue: batchStillValid)
                 guard batchStillValid() else { break }
                 if !stopped {
-                    let fail = CommandActionResult(
+                    var fail = CommandActionResult(
                         title: L10n.format("uninstall.action.cask", entry.token),
                         command: "brew uninstall --cask \(entry.token)",
                         succeeded: false,
                         error: L10n.string("trash.error.stillRunning")
                     )
+                    recordSkippedCommandAudit(
+                        &fail, action: "brew_uninstall", target: entry.token,
+                        status: "failed", auditLogError: &auditLogError)
                     ownerPathsByCommandID[fail.id] = caskOwners
                     caskResults.append(fail)
                     continue
