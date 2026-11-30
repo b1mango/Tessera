@@ -394,8 +394,7 @@ struct TCCAuditService: Sendable {
             if Task.isCancelled { return .unverified }
             guard url.isFileURL else { continue }
             let stdPath = LibraryScanPaths.standardized(url.path)
-            if Self.isConfirmedSystemTrash(stdPath, home: home, mountedRoots: mountedRoots) { continue }
-            // Check lexical/FDA policy BEFORE probing volume paths or touching the filesystem.
+            // Enforce lexical/FDA policy BEFORE checking Trash or probing any volume path.
             guard paths.canInspect(stdPath) else {
                 sawUnverified = true
                 continue
@@ -404,9 +403,13 @@ struct TCCAuditService: Sendable {
                 sawUnverified = true
                 continue
             }
-            if Self.isConfirmedSystemTrash(CoreTree.canonicalPath(stdPath), home: home, mountedRoots: mountedRoots) {
+            if Self.isConfirmedSystemTrash(stdPath, home: home, mountedRoots: mountedRoots) { continue }
+            let canonical = CoreTree.canonicalPath(stdPath)
+            guard paths.canInspect(canonical) else {
+                sawUnverified = true
                 continue
             }
+            if Self.isConfirmedSystemTrash(canonical, home: home, mountedRoots: mountedRoots) { continue }
             switch Self.pathStatus(stdPath, paths: paths, mountedRoots: mountedRoots) {
             case .installed: return .installed
             case .unverified: sawUnverified = true
@@ -417,8 +420,8 @@ struct TCCAuditService: Sendable {
     }
 
     /// Queries the live kernel mount table via `getfsstat` and returns standardized
-    /// lowercase mount point roots (e.g. `"/"`, `"/volumes/external"`). Returns `nil`
-    /// if the mount table cannot be read (callers must fail closed).
+    /// mount point roots preserving original case (e.g. `"/"`, `"/Volumes/External"`).
+    /// Returns `nil` if the mount table cannot be read (callers must fail closed).
     static func currentMountedVolumeRoots() -> Set<String>? {
         let count = getfsstat(nil, 0, MNT_NOWAIT)
         guard count > 0 else { return nil }
@@ -437,14 +440,70 @@ struct TCCAuditService: Sendable {
                     String(cString: $0)
                 }
             }
-            roots.insert(LibraryScanPaths.standardized(path).lowercased())
+            roots.insert(LibraryScanPaths.standardized(path))
         }
         return roots
     }
 
-    /// True ONLY when `path` resides inside a confirmed macOS system Trash
-    /// (`~/.Trash` or `<active-mount-root>/.Trashes`). Arbitrary directories
-    /// named `.Trash` (such as `/Applications/.Trash`) are never exempted.
+    /// Returns true ONLY when `candidatePath` is inside a real, symlink-free
+    /// directory verified at `trashRoot` without any symlink escaping `trashRoot`.
+    private static func isInsideVerifiedRealDirectory(_ candidatePath: String, root trashRoot: String) -> Bool {
+        let rootFD = SystemStatusService.openNoFollow(path: trashRoot, expectDirectory: true)
+        guard rootFD >= 0 else { return false }
+        var rootStat = stat()
+        let okRoot = fstat(rootFD, &rootStat) == 0 && (rootStat.st_mode & S_IFMT) == S_IFDIR
+        close(rootFD)
+        guard okRoot else { return false }
+
+        let stdRoot = LibraryScanPaths.standardized(trashRoot)
+        let stdCandidate = LibraryScanPaths.standardized(candidatePath)
+        guard stdCandidate != stdRoot else { return false }
+
+        // Ensure candidate lies under the verified trash root (checking both lexical
+        // containment and real ancestor identity so case-sensitive volumes never alias).
+        let canonicalRoot = CoreTree.canonicalPath(stdRoot)
+        let canonicalCandidate = CoreTree.canonicalPath(stdCandidate)
+        guard canonicalCandidate.hasPrefix(canonicalRoot == "/" ? "/" : canonicalRoot + "/") else {
+            return false
+        }
+
+        // Walk each intermediate component strictly below `stdRoot` with `lstat`
+        // to reject any symlink redirecting out of (or within) Trash, and verify the
+        // candidate's parent directory is physically on the same filesystem inside `trashRoot`.
+        let rootPrefix = stdRoot == "/" ? "/" : stdRoot + "/"
+        guard stdCandidate.hasPrefix(rootPrefix) else {
+            // Also accept when `candidatePath` uses the canonical spelling of `stdRoot` (e.g. `/private/var/...`).
+            let canonPrefix = canonicalRoot == "/" ? "/" : canonicalRoot + "/"
+            guard stdCandidate.hasPrefix(canonPrefix) else { return false }
+            let suffix = String(stdCandidate.dropFirst(canonPrefix.count))
+            return hasNoEscapingSymlink(below: canonicalRoot, relative: suffix, expectedCanonicalRoot: canonicalRoot)
+        }
+        let suffix = String(stdCandidate.dropFirst(rootPrefix.count))
+        return hasNoEscapingSymlink(below: stdRoot, relative: suffix, expectedCanonicalRoot: canonicalRoot)
+    }
+
+    private static func hasNoEscapingSymlink(below root: String, relative: String, expectedCanonicalRoot: String) -> Bool {
+        let components = relative.split(separator: "/")
+        guard !components.isEmpty else { return false }
+        var cursor = root
+        for component in components {
+            cursor = ZapRuleCatalog.joinPath(cursor, String(component))
+            var st = stat()
+            if lstat(cursor, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFLNK { return false }
+            } else if errno != ENOENT {
+                return false
+            }
+        }
+        let canon = CoreTree.canonicalPath(cursor)
+        let prefix = expectedCanonicalRoot == "/" ? "/" : expectedCanonicalRoot + "/"
+        return canon.hasPrefix(prefix)
+    }
+
+    /// True ONLY when `path` resides strictly inside a verified real macOS system Trash
+    /// (`~/.Trash` or `<verified-mounted-root>/.Trashes`) with no symlink redirection.
+    /// Arbitrary directories named `.Trash` (such as `/Applications/.Trash`) and symlinked
+    /// or unverifiable Trash directories are NEVER exempted.
     static func isConfirmedSystemTrash(
         _ path: String,
         home: String = FileManager.default.homeDirectoryForCurrentUser.path,
@@ -453,22 +512,23 @@ struct TCCAuditService: Sendable {
         let stdPath = LibraryScanPaths.standardized(path)
         let stdHome = LibraryScanPaths.standardized(home)
         let userTrash = ZapRuleCatalog.joinPath(stdHome, ".Trash")
-        if ProtectedLocations.isSameOrInside(stdPath, userTrash) { return true }
-        let canonicalUserTrash = CoreTree.canonicalPath(userTrash)
-        if ProtectedLocations.isSameOrInside(stdPath, canonicalUserTrash) { return true }
+        if isInsideVerifiedRealDirectory(stdPath, root: userTrash) {
+            return true
+        }
         guard let mountedRoots else { return false }
         for root in mountedRoots {
             let volTrashes = ZapRuleCatalog.joinPath(root, ".Trashes")
-            if ProtectedLocations.isSameOrInside(stdPath, volTrashes) {
+            if isInsideVerifiedRealDirectory(stdPath, root: volTrashes) {
                 return true
             }
         }
         return false
     }
 
-    /// Verifies `/Volumes/<name>` against the live kernel mount table instead of
-    /// trusting an empty leftover mount directory. Returns `true` (fail-closed)
-    /// when the mount table is unavailable or the volume is not mounted.
+    /// Verifies `/Volumes/<name>` against the live kernel mount table (preserving
+    /// original case and matching by real `(dev, ino)` identity on case-insensitive
+    /// volumes) instead of trusting an empty leftover mount directory. Returns `true`
+    /// (fail-closed) when the mount table is unavailable or the volume is not mounted.
     static func isOnUnmountedVolume(
         _ path: String,
         mountedRoots: Set<String>? = currentMountedVolumeRoots()
@@ -478,18 +538,31 @@ struct TCCAuditService: Sendable {
         guard parts.count >= 2, parts[0].lowercased() == "volumes" else { return false }
         guard let mountedRoots else { return true }
         let volumeName = String(parts[1])
-        let mountRoot = "/volumes/" + volumeName.lowercased()
-        if mountedRoots.contains(mountRoot) { return false }
+        let exactMountRoot = "/\(parts[0])/\(volumeName)"
+        if mountedRoots.contains(exactMountRoot) { return false }
         // Startup disk alias `/Volumes/<StartupDisk> -> /` is a symlink to `/` rather than a separate mount entry.
         if mountedRoots.contains("/") {
-            let exactMountPath = "/Volumes/" + volumeName
             var linkStat = stat()
-            if lstat(exactMountPath, &linkStat) == 0,
+            if lstat(exactMountRoot, &linkStat) == 0,
                 (linkStat.st_mode & S_IFMT) == S_IFLNK,
-                let target = try? FileManager.default.destinationOfSymbolicLink(atPath: exactMountPath),
+                let target = try? FileManager.default.destinationOfSymbolicLink(atPath: exactMountRoot),
                 LibraryScanPaths.standardized(target) == "/"
             {
                 return false
+            }
+        }
+        // On case-insensitive volumes, only accept a differently-cased spelling if
+        // its physical `(dev, ino)` matches a real mounted root in `mountedRoots`.
+        var candidateStat = stat()
+        if lstat(exactMountRoot, &candidateStat) == 0, (candidateStat.st_mode & S_IFMT) == S_IFDIR {
+            for mounted in mountedRoots where mounted.caseInsensitiveCompare(exactMountRoot) == .orderedSame {
+                var mountedStat = stat()
+                if stat(mounted, &mountedStat) == 0,
+                    mountedStat.st_dev == candidateStat.st_dev,
+                    mountedStat.st_ino == candidateStat.st_ino
+                {
+                    return false
+                }
             }
         }
         return true
@@ -601,13 +674,14 @@ struct TCCAuditService: Sendable {
     }
 
     /// Reads a regular non-symlink file inside `dirFD` strictly into memory via
-    /// `openat(O_RDONLY | O_NOFOLLOW | O_CLOEXEC)` and returns its before/after `fstat`.
+    /// `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` (so FIFOs never
+    /// block before `fstat` rejects them) and returns its before/after `fstat`.
     private static func readRegularFileInMemory(
         dirFD: Int32,
         name: String,
         maxBytes: Int = maxSnapshotBytes
     ) throws -> (bytes: [UInt8], before: FileFingerprint, after: FileFingerprint) {
-        let fd = openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw DatabaseError.invalidFile }
         defer { close(fd) }
         var beforeStat = stat()
@@ -913,16 +987,26 @@ struct TCCAuditService: Sendable {
             flags
         )
         if rc != SQLITE_OK {
-            sqlite3_free(rawBuffer)
+            // `SQLITE_DESERIALIZE_FREEONCLOSE` guarantees SQLite frees `rawBuffer`
+            // even on error before returning; do NOT call `sqlite3_free(rawBuffer)`.
             throw DatabaseError.sqlite(rc)
         }
         // Note: SQLite's `memdb` reports `sqlite3_db_readonly == 0` for `:memory:` handles
         // even when `SQLITE_DESERIALIZE_READONLY` enforces `SQLITE_READONLY` on all writes;
-        // enforce `PRAGMA query_only = ON` and `trusted_schema = OFF` as defense-in-depth.
+        // enforce `PRAGMA query_only = ON`, `trusted_schema = OFF`, and `temp_store = MEMORY`
+        // so SQLite never spills any temp sort/index data to disk.
         sqlite3_extended_result_codes(db, 1)
         sqlite3_progress_handler(db, 1_000, { _ in Task.isCancelled ? 1 : 0 }, nil)
-        let pragma = sqlite3_exec(db, "PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;", nil, nil, nil)
+        let pragma = sqlite3_exec(
+            db, "PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY;",
+            nil, nil, nil
+        )
         guard pragma == SQLITE_OK else { throw DatabaseError.sqlite(pragma) }
+        var tempStoreValue: Int?
+        try eachRow(db, "PRAGMA temp_store") { statement in
+            tempStoreValue = integer(statement, 0)
+        }
+        guard tempStoreValue == 2 else { throw DatabaseError.sqlite(SQLITE_MISUSE) }
 
         var columns = Set<String>()
         try eachRow(db, "PRAGMA table_info(access)") { statement in
@@ -935,12 +1019,10 @@ struct TCCAuditService: Sendable {
         let auth = modern ? "auth_value" : "allowed"
         let modified = columns.contains("last_modified") ? "last_modified" : "NULL"
         let indirect = columns.contains("indirect_object_identifier") ? "indirect_object_identifier" : "NULL"
-        // Select only fixed, known columns. Order duplicates independently of table layout.
-        let query = """
-            SELECT service, client, client_type, \(auth), \(modified), \(indirect)
-            FROM access ORDER BY 1, 2, 3, 6, 5, 4
-            """
-        var rows: [Row] = []
+        // Select only fixed, known columns without SQL `ORDER BY` (sort strictly in memory
+        // so SQLite never allocates temporary B-trees or spills to disk).
+        let query = "SELECT service, client, client_type, \(auth), \(modified), \(indirect) FROM access"
+        var rawRows: [(row: Row, rawAuth: Int, rawModified: Int?, rawIndirect: String?)] = []
         try eachRow(db, query) { statement in
             guard let service = text(statement, 0), !service.isEmpty,
                 let client = text(statement, 1), !client.isEmpty
@@ -952,13 +1034,37 @@ struct TCCAuditService: Sendable {
             case (_, 0): .denied
             default: .unknown
             }
-            let date = integer(statement, 4).map { Date(timeIntervalSince1970: Double($0)) }
-            let indirectObject = text(statement, 5)
-            rows.append(Row(
+            let modifiedInt = integer(statement, 4)
+            let date = modifiedInt.map { Date(timeIntervalSince1970: Double($0)) }
+            let rawIndirect = text(statement, 5)
+            let row = Row(
                 service: service, client: client, clientType: integer(statement, 2) ?? -1, authState: state,
-                lastModified: date, indirectObject: indirectObject == "UNUSED" ? nil : indirectObject))
+                lastModified: date, indirectObject: rawIndirect == "UNUSED" ? nil : rawIndirect)
+            rawRows.append((row, authorization ?? Int.min, modifiedInt, rawIndirect))
         }
-        return rows
+        rawRows.sort { lhs, rhs in
+            if lhs.row.service != rhs.row.service { return lhs.row.service < rhs.row.service }
+            if lhs.row.client != rhs.row.client { return lhs.row.client < rhs.row.client }
+            if lhs.row.clientType != rhs.row.clientType { return lhs.row.clientType < rhs.row.clientType }
+            if lhs.rawIndirect != rhs.rawIndirect {
+                switch (lhs.rawIndirect, rhs.rawIndirect) {
+                case (nil, .some): return true
+                case (.some, nil): return false
+                case (let l?, let r?): return l < r
+                case (nil, nil): break
+                }
+            }
+            if lhs.rawModified != rhs.rawModified {
+                switch (lhs.rawModified, rhs.rawModified) {
+                case (nil, .some): return true
+                case (.some, nil): return false
+                case (let l?, let r?): return l < r
+                case (nil, nil): break
+                }
+            }
+            return lhs.rawAuth < rhs.rawAuth
+        }
+        return rawRows.map(\.row)
     }
 
     private static func eachRow(_ db: OpaquePointer, _ sql: String, visit: (OpaquePointer) -> Void) throws {

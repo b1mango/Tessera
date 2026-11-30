@@ -235,6 +235,12 @@ final class SpaceModel {
     @ObservationIgnored private var watcher: CoreWatchThread?
     @ObservationIgnored private var watcherToken: UUID?
     @ObservationIgnored private var cacheSaveGeneration: UInt64 = 0
+    /// Monotonic generation bumped only when `stopWork()` cancels active space
+    /// loading/scanning/watching, so non-protected folder scans keep running smoothly
+    /// across FDA state transitions while protected revocation drops stale async results.
+    @ObservationIgnored private var workGeneration: UInt64 = 0
+    /// Monotonic generation bumped on every effective FDA permission transition so
+    /// in-flight destructive batches never continue across a revocation/re-grant cycle.
     @ObservationIgnored private var fdaEpoch: UInt64 = 0
     @ObservationIgnored private var activated = false
 
@@ -354,12 +360,33 @@ final class SpaceModel {
             let keptReview = reviewItems.filter { !ProtectedLocations.contains($0.path, home: home) }
             if keptReview.count != reviewItems.count {
                 reviewItems = keptReview
+                runningReviewPaths = runningReviewPaths.filter { !ProtectedLocations.contains($0, home: home) }
                 if reviewItems.isEmpty {
                     trashPhase = nil
                     runningReviewPaths = []
                 }
             }
-        case .running, .finished, nil:
+        case .running:
+            // Remove protected paths from visible running sheet items immediately;
+            // `performTrash` also stops dispatching further items via `shouldContinue`
+            // and filters protected paths before publishing `.finished`.
+            reviewItems.removeAll { ProtectedLocations.contains($0.path, home: home) }
+            runningReviewPaths = runningReviewPaths.filter { !ProtectedLocations.contains($0, home: home) }
+        case .finished(let report, let permanent):
+            let keptItems = report.items.filter { !ProtectedLocations.contains($0.path, home: home) }
+            if keptItems.count != report.items.count {
+                if keptItems.isEmpty && report.auditLogError == nil {
+                    trashPhase = nil
+                    reviewItems = []
+                    runningReviewPaths = []
+                } else {
+                    trashPhase = .finished(
+                        report: TrashBatchReport(items: keptItems, auditLogError: report.auditLogError),
+                        permanent: permanent
+                    )
+                }
+            }
+        case nil:
             break
         }
     }
@@ -531,14 +558,14 @@ final class SpaceModel {
 
         phase = .loadingCache
         let cacheURL = ScanCache.url(forRoot: path)
-        let epoch = fdaEpoch
+        let workGen = workGeneration
         loadTask = Task {
             let cached = await Task.detached(priority: .userInitiated) { () -> CoreTree? in
                 guard let tree = CoreTree.loadCache(from: cacheURL) else { return nil }
                 let root = tree.rootPath.map(CoreTree.canonicalPath)
                 return root == CoreTree.canonicalPath(path) ? tree : nil
             }.value
-            guard !Task.isCancelled, self.fdaEpoch == epoch, self.location == location else { return }
+            guard !Task.isCancelled, self.workGeneration == workGen, self.location == location else { return }
             if let cached {
                 self.isFromCache = true
                 self.cacheDate = ScanCache.modificationDate(of: cacheURL)
@@ -594,10 +621,10 @@ final class SpaceModel {
         scanStartedAt = Date()
         filesPerSecond = 0
         let location = self.location
-        let epoch = self.fdaEpoch
+        let workGen = self.workGeneration
         scanTask = Task {
             var lastGeneration: UInt64?
-            while !Task.isCancelled, self.fdaEpoch == epoch {
+            while !Task.isCancelled, self.workGeneration == workGen {
                 guard let peek = session.poll(includeSnapshot: false) else { break }
                 self.updateProgress(peek.progress)
                 let finished = peek.progress.isFinished
@@ -605,13 +632,13 @@ final class SpaceModel {
                     lastGeneration = peek.progress.generation
                     // Each generation is an immutable snapshot: the treemap grows as it scans.
                     if let snapshot = session.poll(includeSnapshot: true), let tree = snapshot.tree,
-                        self.fdaEpoch == epoch, self.location == location
+                        self.workGeneration == workGen, self.location == location
                     {
                         self.install(tree)
                     }
                 }
                 if finished {
-                    guard self.fdaEpoch == epoch else { break }
+                    guard self.workGeneration == workGen else { break }
                     self.finishScan(session: session, state: peek.progress.state)
                     break
                 }
@@ -649,17 +676,17 @@ final class SpaceModel {
         let rootPath = tree.rootPath
         cacheSaveGeneration &+= 1
         let saveGen = cacheSaveGeneration
-        let epoch = fdaEpoch
+        let workGen = workGeneration
         Task {
-            if persist, let rootPath, self.fdaEpoch == epoch {
+            if persist, let rootPath, self.workGeneration == workGen {
                 _ = await ScanCacheCoordinator.shared.saveIfLatest(
                     tree: tree, rootPath: rootPath, generation: saveGen)
             }
             let result = await Task.detached(priority: .utility) { () -> ([CoreSuggestion], Int) in
                 (tree.suggestions(), tree.noPermissionCount())
             }.value
-            // Strictly bind derived metadata to the exact tree instance and FDA epoch.
-            guard self.fdaEpoch == epoch, self.tree === tree else { return }
+            // Strictly bind derived metadata to the exact tree instance and work generation.
+            guard self.workGeneration == workGen, self.tree === tree else { return }
             self.suggestions = result.0
             self.check?.noPermissionDirectories = result.1
             if persist, let rootPath { self.cacheDate = ScanCache.modificationDate(of: ScanCache.url(forRoot: rootPath)) }
@@ -668,14 +695,14 @@ final class SpaceModel {
         let token = UUID()
         watcherToken = token
         let watcher = CoreWatchThread(tree: tree) { next in
-            Task { @MainActor in self.applyWatched(next, token: token, epoch: epoch) }
+            Task { @MainActor in self.applyWatched(next, token: token, workGen: workGen) }
         }
         self.watcher = watcher
         watcher.start()
     }
 
-    private func applyWatched(_ next: CoreTree, token: UUID, epoch: UInt64) {
-        guard self.fdaEpoch == epoch, watcher != nil, watcherToken == token, next.rootPath == tree?.rootPath else {
+    private func applyWatched(_ next: CoreTree, token: UUID, workGen: UInt64) {
+        guard self.workGeneration == workGen, watcher != nil, watcherToken == token, next.rootPath == tree?.rootPath else {
             return
         }
         install(next)
@@ -684,20 +711,21 @@ final class SpaceModel {
         cacheSaveGeneration &+= 1
         let saveGen = cacheSaveGeneration
         Task {
-            if let rootPath, self.fdaEpoch == epoch {
+            if let rootPath, self.workGeneration == workGen {
                 _ = await ScanCacheCoordinator.shared.saveIfLatest(
                     tree: next, rootPath: rootPath, generation: saveGen)
             }
             let result = await Task.detached(priority: .utility) { () -> ([CoreSuggestion], Int) in
                 (next.suggestions(), next.noPermissionCount())
             }.value
-            guard self.fdaEpoch == epoch, self.tree === next else { return }
+            guard self.workGeneration == workGen, self.tree === next else { return }
             self.suggestions = result.0
             self.check?.noPermissionDirectories = result.1
         }
     }
 
     private func stopWork() {
+        workGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
         scanTask?.cancel()
@@ -958,11 +986,11 @@ final class SpaceModel {
             return
         }
         searchTask?.cancel()
-        let epoch = fdaEpoch
+        let workGen = workGeneration
         searchTask = Task {
             // Debounce rapid keystrokes and 100ms streaming snapshots before launching a walk.
             try? await Task.sleep(for: .milliseconds(80))
-            guard !Task.isCancelled, self.fdaEpoch == epoch else { return }
+            guard !Task.isCancelled, self.workGeneration == workGen else { return }
             let liveQuery = self.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !liveQuery.isEmpty, let liveTree = self.tree else {
                 self.isSearching = false
@@ -997,7 +1025,7 @@ final class SpaceModel {
                 self.scheduleSearch()
                 return
             }
-            guard !Task.isCancelled, self.fdaEpoch == epoch, self.tree === liveTree, self.treeVersion == version else {
+            guard !Task.isCancelled, self.workGeneration == workGen, self.tree === liveTree, self.treeVersion == version else {
                 return
             }
             self.searchResults = hits
@@ -1154,28 +1182,49 @@ final class SpaceModel {
                 url: URL(fileURLWithPath: $0.path), name: $0.name, bytes: $0.allocSize,
                 expectedIdentity: $0.identity)
         }
+        let continueBatch: @MainActor () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.fdaEpoch == batchEpoch
+        }
         let report =
             permanent
-            ? await trashService.permanentlyDeleteItems(targets, forceStopRunning: forceStopRunning)
+            ? await trashService.permanentlyDeleteItems(
+                targets, forceStopRunning: forceStopRunning, shouldContinue: continueBatch)
             : await trashService.trashItems(
                 targets,
                 requireIdentity: true,
                 forceStopRunning: forceStopRunning,
-                shouldContinue: { [weak self] in
-                    guard let self else { return false }
-                    return self.fdaEpoch == batchEpoch || self.fullDiskAccess == true
-                }
+                shouldContinue: continueBatch
             )
         let removed = Set(report.succeeded.map { Self.standardized($0.path) })
         if !removed.isEmpty {
             markedItems.removeAll { removed.contains($0.path) }
             markedPaths = Set(markedItems.map(\.path))
             reviewItems.removeAll { removed.contains($0.path) }
-            if let watcher {
-                watcher.triggerRefresh()
-            } else if location != .demo, phase == .ready {
-                rescan()
+            if self.fdaEpoch == batchEpoch {
+                if let watcher {
+                    watcher.triggerRefresh()
+                } else if location != .demo, phase == .ready {
+                    rescan()
+                }
             }
+        }
+        if self.fdaEpoch != batchEpoch {
+            // FDA changed during execution: filter protected paths out of the UI sheet
+            // (full ground-truth results remain in `operations.jsonl`).
+            let home = trashService.home
+            let filtered = report.items.filter { !ProtectedLocations.contains($0.path, home: home) }
+            if filtered.isEmpty && report.auditLogError == nil {
+                trashPhase = nil
+                reviewItems = []
+                runningReviewPaths = []
+            } else {
+                trashPhase = .finished(
+                    report: TrashBatchReport(items: filtered, auditLogError: report.auditLogError),
+                    permanent: permanent
+                )
+            }
+            return
         }
         trashPhase = .finished(report: report, permanent: permanent)
     }

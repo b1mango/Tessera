@@ -993,11 +993,13 @@ struct TrashService {
     /// requires a previously captured `expectedIdentity` so no unverified or
     /// replaced object can ever be permanently deleted.
     func permanentlyDeleteItems(
-        _ targets: [TrashTarget], forceStopRunning: Bool = false
+        _ targets: [TrashTarget],
+        forceStopRunning: Bool = false,
+        shouldContinue: (@MainActor () -> Bool)? = nil
     ) async -> TrashBatchReport {
         await execute(
             targets, action: "delete.permanent", permanent: true, requireIdentity: true,
-            forceStopRunning: forceStopRunning, shouldContinue: nil)
+            forceStopRunning: forceStopRunning, shouldContinue: shouldContinue)
     }
 
     private func execute(
@@ -1048,6 +1050,17 @@ struct TrashService {
         for (index, target) in targets.enumerated() {
             let operationID = UUID().uuidString
             let path = target.url.path
+
+            if let shouldContinue, !shouldContinue() {
+                let message = L10n.string("trash.error.permissionChanged")
+                outcomes[index].error = message
+                do {
+                    try writeLog(
+                        operationID: operationID, phase: "result", target: target, result: "rejected",
+                        error: message)
+                } catch { recordAuditError(error) }
+                continue
+            }
 
             if let rejection = rejection(for: target.url, resolveLinks: true) {
                 outcomes[index].error = rejection.message

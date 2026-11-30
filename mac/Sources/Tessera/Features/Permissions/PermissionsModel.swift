@@ -299,7 +299,7 @@ final class PermissionsModel {
     }
 
     func performActiveReset() async {
-        guard !isExecutingReset, let sheet = activeSheet else { return }
+        guard fullDiskAccess == true, !isExecutingReset, let sheet = activeSheet else { return }
         let batchEpoch = fdaEpoch
         activeResetID &+= 1
         let resetID = activeResetID
@@ -332,7 +332,8 @@ final class PermissionsModel {
         // Whole-service `SystemPolicyAllFiles` reset revokes Tessera's own Full Disk Access:
         // ALWAYS invalidate FDA globally independent of `batchEpoch`/`resetID` (even if FDA
         // flickered `true -> false -> true` while `tccutil` ran), cancel scans, scrub all
-        // protected TCC data, and preserve the result sheet only if this reset is still active.
+        // protected TCC data, invalidate any newer protected confirmation sheet, and keep
+        // the result sheet ONLY when this reset is still the active reset.
         if resetTargetService == "SystemPolicyAllFiles" && result.succeeded {
             let isCurrentReset = self.activeResetID == resetID
             fdaEpoch &+= 1
@@ -344,9 +345,12 @@ final class PermissionsModel {
             fullDiskAccess = false
             report = TCCAuditReport(requiresFullDiskAccess: true)
             selectedEntryID = nil
+            isExecutingReset = false
             if isCurrentReset {
-                isExecutingReset = false
                 activeSheet = .result(result)
+            } else {
+                activeResetID &+= 1
+                activeSheet = nil
             }
             onFullDiskAccessInvalidated?()
             return

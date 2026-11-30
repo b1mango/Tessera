@@ -455,37 +455,92 @@ struct M7TCCAuditTests {
 
         // P1 #1b: Active uncheckpointed WAL database in a clean writable dir recovers committed
         // WAL rows strictly in memory (zero temp files, zero `-shm`, source DB/WAL byte-for-byte
-        // and directory entries unchanged), while discarding uncommitted spilled WAL frames.
+        // and directory entries unchanged), while discarding uncommitted trailing WAL frames.
         let liveWALDir = fixture.url("LiveWALSource")
         try FileManager.default.createDirectory(at: liveWALDir, withIntermediateDirectories: true)
         let liveSrcDB = liveWALDir.appendingPathComponent("TCC.db")
         var liveWriter: OpaquePointer?
         #expect(sqlite3_open(liveSrcDB.path, &liveWriter) == SQLITE_OK)
         #expect(sqlite3_exec(liveWriter, """
+            PRAGMA page_size=512;
             PRAGMA journal_mode=WAL;
-            PRAGMA cache_size=2;
+            PRAGMA wal_autocheckpoint=0;
             CREATE TABLE access (service TEXT, client TEXT, client_type INTEGER, auth_value INTEGER, last_modified INTEGER, indirect_object_identifier TEXT);
             INSERT INTO access VALUES ('kTCCServiceCamera', 'com.vendor.walonly', 0, 2, 1750000000, 'UNUSED');
             """, nil, nil, nil) == SQLITE_OK)
-        // Spill an uncommitted transaction into the WAL (dbSizeInPages == 0 frames) so replay must discard it.
-        #expect(sqlite3_exec(liveWriter, """
-            BEGIN IMMEDIATE;
-            INSERT INTO access VALUES ('kTCCServiceCamera', 'com.vendor.uncommitted', 0, 2, 1750000000, 'UNUSED');
-            INSERT INTO access VALUES ('kTCCServiceMicrophone', '\(String(repeating: "x", count: 8192))', 0, 2, 1750000000, 'UNUSED');
-            """, nil, nil, nil) == SQLITE_OK)
-        // Copy only TCC.db + TCC.db-wal (no -shm) to a clean writable directory to prove our scan never mutates source.
+        // Execute a second multi-page transaction so SQLite emits multiple genuine salt/checksum-valid
+        // WAL frames (`dbSizeInPages == 0`) followed by a final commit frame (`dbSizeInPages > 0`).
+        // Dropping ONLY that final commit frame yields an authentic uncommitted trailing WAL!
+        var secondTxnSQL = "BEGIN IMMEDIATE;\n"
+        for i in 0..<12 {
+            secondTxnSQL += "INSERT INTO access VALUES ('kTCCServiceCamera', 'com.vendor.uncommitted.\(i).\(String(repeating: "u", count: 350))', 0, 2, 1750000000, 'UNUSED');\n"
+        }
+        secondTxnSQL += "COMMIT;"
+        #expect(sqlite3_exec(liveWriter, secondTxnSQL, nil, nil, nil) == SQLITE_OK)
+        // Copy TCC.db and the WAL truncated right before the second transaction's commit frame
+        // into a clean writable directory (no -shm) to prove our scan never mutates source.
         let cleanWALDir = fixture.url("CleanWALOnly")
         try FileManager.default.createDirectory(at: cleanWALDir, withIntermediateDirectories: true)
         let cleanWALDB = cleanWALDir.appendingPathComponent("TCC.db")
         let cleanWALFile = URL(fileURLWithPath: cleanWALDB.path + "-wal")
         try FileManager.default.copyItem(at: liveSrcDB, to: cleanWALDB)
-        try FileManager.default.copyItem(at: URL(fileURLWithPath: liveSrcDB.path + "-wal"), to: cleanWALFile)
-        _ = sqlite3_exec(liveWriter, "ROLLBACK;", nil, nil, nil)
+        let fullWALBytes = try Data(contentsOf: URL(fileURLWithPath: liveSrcDB.path + "-wal"))
         sqlite3_close(liveWriter)
+
+        let fullWAL = [UInt8](fullWALBytes)
+        #expect(fullWAL.count >= 32)
+        let fullBE32: (Int) -> UInt32 = { off in
+            (UInt32(fullWAL[off]) << 24) | (UInt32(fullWAL[off + 1]) << 16)
+                | (UInt32(fullWAL[off + 2]) << 8) | UInt32(fullWAL[off + 3])
+        }
+        let walPageSize = Int(fullBE32(8))
+        let walFrameStride = 24 + walPageSize
+        #expect(fullWAL.count > 32 + walFrameStride * 2)
+        let truncatedUncommittedWAL = Data(fullWAL.dropLast(walFrameStride))
+        try truncatedUncommittedWAL.write(to: cleanWALFile)
 
         let dirBefore = try FileManager.default.contentsOfDirectory(atPath: cleanWALDir.path).sorted()
         let dbBytesBefore = try Data(contentsOf: cleanWALDB)
         let walBytesBefore = try Data(contentsOf: cleanWALFile)
+
+        // Prove the WAL fixture ACTUALLY contains at least one complete uncommitted trailing
+        // frame (`dbSizeInPages == 0`) AFTER the last commit frame carrying `com.vendor.uncommitted`.
+        do {
+            let w = [UInt8](walBytesBefore)
+            #expect(w.count >= 32)
+            let be32: (Int) -> UInt32 = { off in
+                (UInt32(w[off]) << 24) | (UInt32(w[off + 1]) << 16) | (UInt32(w[off + 2]) << 8) | UInt32(w[off + 3])
+            }
+            let walPS = Int(be32(8))
+            let walSalt1 = be32(16)
+            let walSalt2 = be32(20)
+            let stride = 24 + walPS
+            var off = 32
+            var lastCommitIndex = -1
+            var trailingUncommittedFrameHasMarker = false
+            var frameIdx = 0
+            let marker = Data("com.vendor.uncommitted".utf8)
+            while off + stride <= w.count {
+                let dbSize = be32(off + 4)
+                let s1 = be32(off + 8)
+                let s2 = be32(off + 12)
+                if s1 != walSalt1 || s2 != walSalt2 { break }
+                if dbSize > 0 {
+                    lastCommitIndex = frameIdx
+                    trailingUncommittedFrameHasMarker = false
+                } else if lastCommitIndex >= 0 {
+                    let pageData = Data(w[(off + 24)..<(off + stride)])
+                    if pageData.range(of: marker) != nil {
+                        trailingUncommittedFrameHasMarker = true
+                    }
+                }
+                frameIdx += 1
+                off += stride
+            }
+            #expect(lastCommitIndex >= 0)
+            #expect(trailingUncommittedFrameHasMarker)
+        }
+
         let walAudit = TCCAuditService(
             userDatabasePath: cleanWALDB.path,
             systemDatabasePath: fixture.url("NoSys/TCC.db").path,
@@ -504,9 +559,9 @@ struct M7TCCAuditTests {
         #expect(walBytesBefore == walBytesAfter)
         #expect(!FileManager.default.fileExists(atPath: cleanWALDB.path + "-shm"))
         #expect(walReport.entries.contains { $0.client == "com.vendor.walonly" && $0.authState == .allowed })
-        #expect(!walReport.entries.contains { $0.client == "com.vendor.uncommitted" })
+        #expect(!walReport.entries.contains { $0.client.hasPrefix("com.vendor.uncommitted") })
 
-        // P1 #1c: Symlinked parent directory for TCC.db must be rejected component-by-component.
+        // P1 #1c: Symlinked parent directory AND non-regular FIFO must be rejected immediately without blocking.
         let symParent = fixture.url("SymParent")
         try FileManager.default.createSymbolicLink(at: symParent, withDestinationURL: cleanWALDir)
         let symParentAudit = TCCAuditService(
@@ -520,6 +575,22 @@ struct M7TCCAuditTests {
         )
         let symParentReport = symParentAudit.scan(installedApps: [])
         #expect(symParentReport.entries.isEmpty && symParentReport.userDatabaseError != nil)
+
+        let fifoDir = fixture.url("FIFODir")
+        try FileManager.default.createDirectory(at: fifoDir, withIntermediateDirectories: true)
+        let fifoPath = fifoDir.appendingPathComponent("TCC.db").path
+        #expect(mkfifo(fifoPath, 0o600) == 0)
+        let fifoAudit = TCCAuditService(
+            userDatabasePath: fifoPath,
+            systemDatabasePath: fixture.url("NoSys/TCC.db").path,
+            hasFullDiskAccess: true,
+            systemAppRoots: [],
+            runningBundleIDsProvider: { [] },
+            isBundleIDRegistered: { _ in false },
+            now: { now }
+        )
+        let fifoReport = fifoAudit.scan(installedApps: [])
+        #expect(fifoReport.entries.isEmpty && fifoReport.userDatabaseError != nil)
 
         // P1 #4 & #7: `openNoFollow` rejects leaf and parent symlinks so FDA probes cannot be redirected.
         let realProbeDir = fixture.url("RealProbeDir")
@@ -538,14 +609,28 @@ struct M7TCCAuditTests {
         #expect(SystemStatusService.openNoFollow(path: parentSymlinkFile.path, expectDirectory: false) == -1)
         #expect(SystemStatusService.touchFullDiskAccessProbes([leafSymlink.path, parentSymlinkFile.path]) == 0)
 
-        // P1 #5 & #4: Mount-table verification — leftover `/Volumes/<name>` not in mount table is `.unverified`, NOT `.orphan`.
+        // P1 #5 & #4: Mount-table verification preserves case and verifies real Trash directories.
         #expect(TCCAuditService.isOnUnmountedVolume("/Volumes/LeftoverMount/App.app", mountedRoots: ["/"]))
-        #expect(!TCCAuditService.isOnUnmountedVolume("/Volumes/MountedDisk/App.app", mountedRoots: ["/", "/volumes/mounteddisk"]))
+        #expect(!TCCAuditService.isOnUnmountedVolume("/Volumes/MountedDisk/App.app", mountedRoots: ["/", "/Volumes/MountedDisk"]))
+        // Different case without matching physical `(dev, ino)` is treated as unmounted (case-sensitive safe).
+        #expect(TCCAuditService.isOnUnmountedVolume("/Volumes/mounteddisk/App.app", mountedRoots: ["/", "/Volumes/MountedDisk"]))
         #expect(TCCAuditService.isOnUnmountedVolume("/Volumes/MountedDisk/App.app", mountedRoots: nil))
-        // Arbitrary `.Trash` directories outside confirmed system Trash are NOT exempted.
+
+        // Arbitrary `.Trash` directories, symlinked Trash, and symlinks escaping Trash are NEVER exempted.
+        let realHomeTrash = fixture.url("Home/.Trash")
+        try FileManager.default.createDirectory(at: realHomeTrash, withIntermediateDirectories: true)
+        let fakeTrashTarget = fixture.url("Home/ApplicationsKeep")
+        try FileManager.default.createDirectory(at: fakeTrashTarget, withIntermediateDirectories: true)
+        let escapingLinkInTrash = realHomeTrash.appendingPathComponent("Escape")
+        try FileManager.default.createSymbolicLink(at: escapingLinkInTrash, withDestinationURL: fakeTrashTarget)
         #expect(!TCCAuditService.isConfirmedSystemTrash("/Applications/.Trash/Keep.app", home: fixture.url("Home").path, mountedRoots: ["/"]))
-        #expect(TCCAuditService.isConfirmedSystemTrash(fixture.url("Home/.Trash/Old.app").path, home: fixture.url("Home").path, mountedRoots: ["/"]))
-        #expect(TCCAuditService.isConfirmedSystemTrash("/Volumes/MountedDisk/.Trashes/501/Old.app", home: fixture.url("Home").path, mountedRoots: ["/", "/volumes/mounteddisk"]))
+        #expect(TCCAuditService.isConfirmedSystemTrash(realHomeTrash.appendingPathComponent("Old.app").path, home: fixture.url("Home").path, mountedRoots: ["/"]))
+        #expect(!TCCAuditService.isConfirmedSystemTrash(escapingLinkInTrash.appendingPathComponent("Live.app").path, home: fixture.url("Home").path, mountedRoots: ["/"]))
+        // Symlinked `~/.Trash` itself must never exempt its target directory.
+        let symHome = fixture.url("SymTrashHome")
+        try FileManager.default.createDirectory(at: symHome, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symHome.appendingPathComponent(".Trash"), withDestinationURL: fakeTrashTarget)
+        #expect(!TCCAuditService.isConfirmedSystemTrash(fakeTrashTarget.appendingPathComponent("Live.app").path, home: symHome.path, mountedRoots: ["/"]))
 
         // P1 #5: nil lastUsedDate and running apps are NOT flagged dormant;
         // offline external volume & missing Apple binary are `.unverified`, NOT `.orphan`.
@@ -794,6 +879,100 @@ struct M7TCCAuditTests {
         #expect(staleCommands.all.filter { $0.0 == "tccutil" }.isEmpty)
         #expect(appsA2.lastTCCResetResults.count == 1 && !appsA2.lastTCCResetResults[0].succeeded)
 
+        // Case A3: Missing identity on ANY same-ID candidate disables reset for the entire bundle ID,
+        // AND relocating a parent directory while replacing it with a symlink (keeping item+parent inode)
+        // is caught by the frozen review-time canonical path check.
+        let goodCopy = try fixture.app("Applications/GoodPair.app", id: "com.vendor.missingid", name: "GoodPair")
+        let phantomCopy = AppRecord(
+            path: fixture.url("Applications/MissingPair.app").path,
+            name: "MissingPair", sizeBytes: 1024, version: "1.0", bundleID: "com.vendor.missingid",
+            minOS: "14.0", publisher: "Vendor", certificate: "", signingKind: .developerID,
+            teamID: "", installDate: nil, modifiedDate: nil, lastUsedDate: nil,
+            installSource: .manual, architecture: .appleSilicon, isSystemLocation: false
+        )
+        let missingCommands = LockedCommands()
+        let logA3 = OperationLog(directory: fixture.url("LogsMissingID"))
+        let appsA3 = AppsModel(
+            defaults: UserDefaults(suiteName: "tessera.m7.missingid.\(UUID().uuidString)")!,
+            trashService: TrashService(
+                log: logA3,
+                home: fixture.url("Home").path,
+                selfBundle: fixture.url("Self/Tessera.app"),
+                recycle: { try FileManager.default.removeItem(at: $0) }
+            ),
+            leftoverService: AppLeftoverService(
+                home: fixture.url("Home").path,
+                systemLibraryRoot: fixture.url("SysLib").path,
+                zapCatalog: .init(rules: []),
+                hasFullDiskAccess: true
+            ),
+            tccResetService: TCCResetService(
+                log: logA3,
+                runner: { _, args in
+                    missingCommands.record("tccutil", args)
+                    return AppReceiptService.CommandOutput(status: 0, output: Data(), error: "")
+                }
+            ),
+            registeredApplicationURLsProvider: { _ in [] },
+            mountedVolumeRootsProvider: { ["/"] },
+            fullDiskAccess: true
+        )
+        appsA3.install([goodCopy, phantomCopy])
+        appsA3.setChecked(goodCopy, true)
+        appsA3.setChecked(phantomCopy, true)
+        appsA3.beginTrashReview()
+        for _ in 0..<200 where appsA3.isScanningPlans {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(appsA3.resettableTCCAppCandidates.isEmpty)
+        appsA3.resetTCCBeforeUninstall = true
+        await appsA3.performTrash()
+        #expect(missingCommands.all.isEmpty)
+
+        // Parent directory relocated + symlinked back (same item & immediate parent inode, different canonical path).
+        let nestedApp = try fixture.app("ParentDir/Nested.app", id: "com.vendor.parentmove", name: "Nested")
+        let parentDir = fixture.url("ParentDir")
+        let movedParentDir = fixture.url("MovedParentDir")
+        let parentCommands = LockedCommands()
+        let logA4 = OperationLog(directory: fixture.url("LogsParentMove"))
+        let appsA4 = AppsModel(
+            defaults: UserDefaults(suiteName: "tessera.m7.parentmove.\(UUID().uuidString)")!,
+            trashService: TrashService(
+                log: logA4,
+                home: fixture.url("Home").path,
+                selfBundle: fixture.url("Self/Tessera.app"),
+                recycle: { try FileManager.default.removeItem(at: $0) }
+            ),
+            leftoverService: AppLeftoverService(
+                home: fixture.url("Home").path,
+                systemLibraryRoot: fixture.url("SysLib").path,
+                zapCatalog: .init(rules: []),
+                hasFullDiskAccess: true
+            ),
+            tccResetService: TCCResetService(
+                log: logA4,
+                runner: { _, args in
+                    parentCommands.record("tccutil", args)
+                    return AppReceiptService.CommandOutput(status: 0, output: Data(), error: "")
+                }
+            ),
+            registeredApplicationURLsProvider: { id in id == "com.vendor.parentmove" ? [nestedApp.url] : [] },
+            mountedVolumeRootsProvider: { ["/"] },
+            fullDiskAccess: true
+        )
+        appsA4.install([nestedApp])
+        appsA4.setChecked(nestedApp, true)
+        appsA4.beginTrashReview()
+        for _ in 0..<200 where appsA4.isScanningPlans {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(appsA4.resettableTCCAppCandidates.map(\.bundleID) == ["com.vendor.parentmove"])
+        appsA4.resetTCCBeforeUninstall = true
+        try FileManager.default.moveItem(at: parentDir, to: movedParentDir)
+        try FileManager.default.createSymbolicLink(at: parentDir, withDestinationURL: movedParentDir)
+        await appsA4.performTrash()
+        #expect(parentCommands.all.isEmpty)
+
         // Case B: Mid-uninstall FDA revocation during Phase 1 prevents Phase 2 from dispatching
         // protected leftovers (e.g. `~/Library/Containers/<bundleID>`).
         let midApp = try fixture.app("Applications/MidRevoke.app", id: "com.vendor.midrevoke", name: "MidRevoke")
@@ -1014,5 +1193,103 @@ struct M7TCCAuditTests {
         appModel.system.onFullDiskAccessChange?(false)
         let bytesAfterRevoke = spaceModel.tree?.nodeInfo(CoreTree.rootNode)?.allocSize ?? 0
         #expect(bytesAfterRevoke == appRec.sizeBytes)
+
+        // Verify non-protected folder scan in SpaceModel completes cleanly across an FDA toggle (never stalls).
+        let plainDir = fixture.url("PlainFolder")
+        _ = try fixture.file("PlainFolder/alpha.txt", bytes: 2048)
+        spaceModel.load(.folder(plainDir.path), userInitiated: true)
+        spaceModel.updateFullDiskAccess(true)
+        for _ in 0..<200 where spaceModel.phase != .ready {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(spaceModel.phase == .ready && spaceModel.tree != nil)
+
+        // Verify permanent delete stops dispatching subsequent items after FDA revocation
+        // and scrubs protected paths from the UI sheet.
+        let pFile1 = try fixture.file("Home/Documents/p1.bin", bytes: 512)
+        let pFile2 = try fixture.file("Home/Documents/p2.bin", bytes: 512)
+        let permDeleted = LockedCommands()
+        @MainActor final class SpaceRef { var model: SpaceModel? }
+        let sRef = SpaceRef()
+        let permSpace = SpaceModel(
+            defaults: UserDefaults(suiteName: "tessera.m7.perm.\(UUID().uuidString)")!,
+            trashService: TrashService(
+                log: OperationLog(directory: fixture.url("LogsPermSpace")),
+                home: fixture.url("Home").path,
+                selfBundle: fixture.url("Self/Tessera.app"),
+                removePermanently: { url, _ in
+                    permDeleted.record("perm", [url.path])
+                    try FileManager.default.removeItem(at: url)
+                    await MainActor.run {
+                        sRef.model?.updateFullDiskAccess(false)
+                    }
+                }
+            )
+        )
+        sRef.model = permSpace
+        permSpace.updateFullDiskAccess(true)
+        let docsDir = fixture.url("Home/Documents")
+        permSpace.load(.folder(docsDir.path), userInitiated: true)
+        for _ in 0..<200 where permSpace.phase != .ready {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        if let tree = permSpace.tree,
+            let n1 = tree.node(atPath: pFile1.path),
+            let n2 = tree.node(atPath: pFile2.path)
+        {
+            permSpace.toggleMark(node: n1)
+            permSpace.toggleMark(node: n2)
+            permSpace.beginTrashReview()
+            await permSpace.performTrash(permanent: true, forceStopRunning: false)
+            #expect(permDeleted.all.count == 1)
+            #expect(permSpace.trashPhase == nil)
+        } else {
+            Issue.record("Expected test files in scanned tree")
+        }
+
+        // Verify an earlier whole-service `SystemPolicyAllFiles` reset completing after a
+        // `false -> true` FDA flicker cancels any newly-opened confirmation sheet.
+        final class FlickerGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var enteredFlag = false
+            private let sem = DispatchSemaphore(value: 0)
+            var entered: Bool { lock.withLock { enteredFlag } }
+            func wait() {
+                lock.withLock { enteredFlag = true }
+                _ = sem.wait(timeout: .now() + 5)
+            }
+            func release() { sem.signal() }
+        }
+        let flickerGate = FlickerGate()
+        let flickerPerm = PermissionsModel(
+            auditService: audit,
+            resetService: TCCResetService(
+                log: OperationLog(directory: fixture.url("LogsFlicker")),
+                runner: { _, _ in
+                    flickerGate.wait()
+                    return AppReceiptService.CommandOutput(status: 0, output: Data(), error: "")
+                }
+            ),
+            fullDiskAccess: true
+        )
+        flickerPerm.installedAppsProvider = { ([appRec], true, 1) }
+        flickerPerm.scan()
+        for _ in 0..<200 where flickerPerm.isScanning {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        flickerPerm.requestResetWholeService(TCCServiceDescriptor.forService("kTCCServiceSystemPolicyAllFiles"))
+        let firstResetTask = Task { await flickerPerm.performActiveReset() }
+        for _ in 0..<200 where !flickerGate.entered {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        // Flicker FDA off and back on, then open a different confirmation sheet while first reset is still running.
+        flickerPerm.updateFullDiskAccess(false)
+        flickerPerm.updateFullDiskAccess(true)
+        flickerPerm.requestResetWholeService(TCCServiceDescriptor.forService("kTCCServiceCamera"))
+        #expect(flickerPerm.activeSheet != nil)
+        flickerGate.release()
+        await firstResetTask.value
+        #expect(flickerPerm.fullDiskAccess == false)
+        #expect(flickerPerm.activeSheet == nil)
     }
 }
