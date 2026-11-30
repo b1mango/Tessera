@@ -1076,15 +1076,17 @@ struct TCCAuditService: Sendable {
         }
         var rawRows: [SortableRow] = []
         try eachRow(db, query) { statement in
-            guard let serviceBytes = rawTextBytes(statement, 0), !serviceBytes.isEmpty,
+            let serviceBytes = try strictNullableTextBytes(statement, 0)
+            let clientBytes = try strictNullableTextBytes(statement, 1)
+            guard let serviceBytes, !serviceBytes.isEmpty,
                 let service = String(bytes: serviceBytes, encoding: .utf8),
-                let clientBytes = rawTextBytes(statement, 1), !clientBytes.isEmpty,
+                let clientBytes, !clientBytes.isEmpty,
                 let client = String(bytes: clientBytes, encoding: .utf8)
             else { return }
-            let rawClientType = integer64(statement, 2)
-            let rawAuth = integer64(statement, 3)
-            let rawModified = integer64(statement, 4)
-            let rawIndirectBytes = rawTextBytes(statement, 5)
+            let rawClientType = try strictNullableInt64(statement, 2)
+            let rawAuth = try strictNullableInt64(statement, 3)
+            let rawModified = try strictNullableInt64(statement, 4)
+            let rawIndirectBytes = try strictNullableTextBytes(statement, 5)
             let rawIndirect = rawIndirectBytes.flatMap { String(bytes: $0, encoding: .utf8) }
             let authorization = rawAuth.flatMap { Int(exactly: $0) }
             let state: TCCAuthState = switch (modern, authorization) {
@@ -1148,7 +1150,7 @@ struct TCCAuditService: Sendable {
         return rawRows.map(\.row)
     }
 
-    private static func eachRow(_ db: OpaquePointer, _ sql: String, visit: (OpaquePointer) -> Void) throws {
+    private static func eachRow(_ db: OpaquePointer, _ sql: String, visit: (OpaquePointer) throws -> Void) throws {
         var statement: OpaquePointer?
         let prepared = sqlite3_prepare_v3(db, sql, -1, UInt32(SQLITE_PREPARE_NO_VTAB), &statement, nil)
         guard prepared == SQLITE_OK, let statement else { throw DatabaseError.sqlite(prepared) }
@@ -1158,7 +1160,7 @@ struct TCCAuditService: Sendable {
             let status = sqlite3_step(statement)
             if status == SQLITE_DONE { return }
             guard status == SQLITE_ROW else { throw DatabaseError.sqlite(status) }
-            visit(statement)
+            try visit(statement)
         }
     }
 
@@ -1169,6 +1171,34 @@ struct TCCAuditService: Sendable {
         // Preserve raw UTF-8 bytes (including embedded NUL) for exact SQLite BINARY ordering.
         let count = Int(sqlite3_column_bytes(statement, column))
         return Array(UnsafeBufferPointer(start: bytes, count: count))
+    }
+
+    /// Distinguishes genuine `SQLITE_NULL` from unsupported storage classes (e.g. INTEGER/REAL/BLOB
+    /// in a TEXT column) so non-NULL values can never be silently mis-sorted as NULL.
+    private static func strictNullableTextBytes(_ statement: OpaquePointer, _ column: Int32) throws -> [UInt8]? {
+        switch sqlite3_column_type(statement, column) {
+        case SQLITE_NULL:
+            return nil
+        case SQLITE_TEXT:
+            guard let bytes = sqlite3_column_text(statement, column) else { return [] }
+            let count = Int(sqlite3_column_bytes(statement, column))
+            return Array(UnsafeBufferPointer(start: bytes, count: count))
+        default:
+            throw DatabaseError.unsupportedSchema
+        }
+    }
+
+    /// Distinguishes genuine `SQLITE_NULL` from unsupported storage classes (e.g. REAL `1.5`,
+    /// TEXT, or BLOB in an INTEGER column), failing closed instead of coalescing to `nil`.
+    private static func strictNullableInt64(_ statement: OpaquePointer, _ column: Int32) throws -> Int64? {
+        switch sqlite3_column_type(statement, column) {
+        case SQLITE_NULL:
+            return nil
+        case SQLITE_INTEGER:
+            return sqlite3_column_int64(statement, column)
+        default:
+            throw DatabaseError.unsupportedSchema
+        }
     }
 
     private static func text(_ statement: OpaquePointer, _ column: Int32) -> String? {

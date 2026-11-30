@@ -130,12 +130,16 @@ struct AppUninstallService {
         return report
     }
 
-    func forgetPackages(_ pkgIDs: [String]) async -> UninstallBatchReport {
+    func forgetPackages(
+        _ pkgIDs: [String],
+        shouldContinue: (@MainActor () -> Bool)? = nil
+    ) async -> UninstallBatchReport {
         let action = "pkgutil_forget"
         let executable = AppReceiptService.pkgutil
         var report = UninstallBatchReport(pkgForgetResults: [])
         var seen = Set<String>()
         for id in pkgIDs where seen.insert(id).inserted {
+            if let shouldContinue, !shouldContinue() { break }
             let title = L10n.format("uninstall.action.forget", id)
             guard AppReceiptService.validPkgID(id) else {
                 let rejection = rejected(
@@ -147,6 +151,10 @@ struct AppUninstallService {
             var attempt = await execute(executable, ["--forget", id], action: action, target: id, title: title)
             if report.auditLogError == nil { report.auditLogError = attempt.auditError }
             if attempt.permissionDenied && attempt.auditError == nil {
+                if let shouldContinue, !shouldContinue() {
+                    report.pkgForgetResults?.append(attempt.result)
+                    break
+                }
                 // The package ID is passed as argv, not embedded in the AppleScript.
                 // `quoted form of` protects the operand in the only shell command.
                 let script = """

@@ -301,17 +301,21 @@ final class SpaceModel {
 
     /// True if `location` OR its resolved canonical scan root (e.g. a symlink such as
     /// `~/code -> ~/Documents` resolved by Rust's scanner) requires Full Disk Access.
+    /// Always checks lexical policy and component-wise `canInspect` FIRST before any
+    /// `realpath` call so auto-restore without FDA never probes protected directories.
     private static func locationOrCanonicalRequiresFDA(
         _ location: SpaceLocation,
         canonicalRoot: String?,
-        home: String
+        home: String,
+        allowRealpath: Bool = false
     ) -> Bool {
         if requiresFullDiskAccess(location, userInitiated: false) { return true }
         let scanPaths = LibraryScanPaths(home: home, hasFullDiskAccess: false)
         if let requested = location.path {
             if ProtectedLocations.intersects(requested, home: home) { return true }
             if !scanPaths.canInspect(requested, recursively: true) { return true }
-            if let resolved = CoreTree.strictCanonicalPath(requested),
+            if allowRealpath,
+                let resolved = CoreTree.strictCanonicalPath(requested),
                 ProtectedLocations.intersects(resolved, home: home)
             {
                 return true
@@ -572,8 +576,9 @@ final class SpaceModel {
         cacheDate = nil
         currentRootRequiresFDA = Self.locationOrCanonicalRequiresFDA(
             location,
-            canonicalRoot: location.path.flatMap(CoreTree.strictCanonicalPath),
-            home: trashService.home
+            canonicalRoot: nil,
+            home: trashService.home,
+            allowRealpath: fullDiskAccess == true
         )
 
         if fullDiskAccess != true,

@@ -109,6 +109,9 @@ final class AppsModel {
     @ObservationIgnored private var leftoverIdentities: [String: FileIdentity] = [:]
     @ObservationIgnored private var leftoverOwners: [String: Set<String>] = [:]
     @ObservationIgnored private var bundledUninstallerIdentities: [String: (appURL: URL, identity: FileIdentity)] = [:]
+    /// Maps each command result ID (`tccutil`, `brew`, `pkgutil`) to its owning candidate `.app` paths
+    /// so FDA revocation scrubs protected command output from visible sheets while keeping audit logs intact.
+    @ObservationIgnored private var commandResultOwnerPaths: [String: Set<String>] = [:]
 
     static let includeSystemKey = "apps.includeSystem"
 
@@ -199,40 +202,58 @@ final class AppsModel {
                 trashPhase = .review
                 rebuildPlansForCurrentCandidates()
             } else if trashPhase == .running {
-                // Scrub protected candidates, options and leftover previews from the visible
-                // running sheet immediately (the in-flight `ExecutionSnapshot` stays intact
-                // for audit logging while `batchStillValid` halts further side effects).
-                let restrictedPaths = LibraryScanPaths(home: trashService.home, hasFullDiskAccess: false)
-                trashCandidates.removeAll { !restrictedPaths.canInspect($0.path, recursively: false) }
-                uninstallPlans.removeAll { !restrictedPaths.canInspect($0.app.path, recursively: false) }
-                brewCaskSelectedAppPaths = brewCaskSelectedAppPaths.filter {
-                    restrictedPaths.canInspect($0, recursively: false)
-                }
-                runningCandidatePaths = runningCandidatePaths.filter {
-                    restrictedPaths.canInspect($0, recursively: false)
-                }
-                planLeftovers.removeAll { !restrictedPaths.canInspect($0.path, recursively: true) }
-                selectedLeftoverPaths = selectedLeftoverPaths.filter {
-                    restrictedPaths.canInspect($0, recursively: true)
-                }
+                scrubVisibleTrashStateForRevokedFDA()
             } else if case .finished(let report) = trashPhase {
-                // Remove protected candidate/leftover paths from an already-open finished result sheet
-                // (full ground-truth results remain in `operations.jsonl`).
-                let restrictedPaths = LibraryScanPaths(home: trashService.home, hasFullDiskAccess: false)
-                trashCandidates.removeAll { !restrictedPaths.canInspect($0.path, recursively: false) }
-                uninstallPlans.removeAll { !restrictedPaths.canInspect($0.app.path, recursively: false) }
-                planLeftovers.removeAll { !restrictedPaths.canInspect($0.path, recursively: true) }
-                let keptItems = report.items.filter { restrictedPaths.canInspect($0.path, recursively: true) }
-                if keptItems.count != report.items.count {
-                    if keptItems.isEmpty && lastTCCResetResults.isEmpty && lastCaskResults.isEmpty
-                        && lastPkgForgetResults.isEmpty && report.auditLogError == nil
-                    {
-                        dismissTrashFlow()
-                    } else {
-                        trashPhase = .finished(TrashBatchReport(items: keptItems, auditLogError: report.auditLogError))
-                    }
-                }
+                scrubFinishedTrashStateForRevokedFDA(report: report)
             }
+        }
+    }
+
+    private func scrubVisibleTrashStateForRevokedFDA() {
+        let restrictedPaths = LibraryScanPaths(home: trashService.home, hasFullDiskAccess: false)
+        trashCandidates.removeAll { !restrictedPaths.canInspect($0.path, recursively: false) }
+        let visibleAppPaths = Set(trashCandidates.map(\.path))
+        uninstallPlans.removeAll { !visibleAppPaths.contains($0.app.path) }
+        brewCaskSelectedAppPaths = brewCaskSelectedAppPaths.filter { visibleAppPaths.contains($0) }
+        runningCandidatePaths = runningCandidatePaths.filter { visibleAppPaths.contains($0) }
+        planLeftovers.removeAll { item in
+            let owners = leftoverOwners[item.path] ?? []
+            let hasVisibleOwner = owners.isEmpty || !owners.isDisjoint(with: visibleAppPaths)
+            return !hasVisibleOwner || !restrictedPaths.canInspect(item.path, recursively: true)
+        }
+        let visibleLeftoverPaths = Set(planLeftovers.map(\.path))
+        selectedLeftoverPaths = selectedLeftoverPaths.filter { visibleLeftoverPaths.contains($0) }
+    }
+
+    private func commandResultVisibleWithoutFDA(
+        _ result: CommandActionResult,
+        restrictedPaths: LibraryScanPaths
+    ) -> Bool {
+        guard let owners = commandResultOwnerPaths[result.id], !owners.isEmpty else { return false }
+        return owners.allSatisfy { restrictedPaths.canInspect($0, recursively: false) }
+    }
+
+    private func scrubFinishedTrashStateForRevokedFDA(report: TrashBatchReport) {
+        let restrictedPaths = LibraryScanPaths(home: trashService.home, hasFullDiskAccess: false)
+        scrubVisibleTrashStateForRevokedFDA()
+        let visibleAppPaths = Set(trashCandidates.map(\.path))
+        lastTCCResetResults.removeAll { !commandResultVisibleWithoutFDA($0, restrictedPaths: restrictedPaths) }
+        lastCaskResults.removeAll { !commandResultVisibleWithoutFDA($0, restrictedPaths: restrictedPaths) }
+        lastPkgForgetResults.removeAll { !commandResultVisibleWithoutFDA($0, restrictedPaths: restrictedPaths) }
+        let keptItems = report.items.filter { item in
+            guard restrictedPaths.canInspect(item.path, recursively: true) else { return false }
+            if let owners = leftoverOwners[item.path], !owners.isEmpty {
+                return !owners.isDisjoint(with: visibleAppPaths)
+            }
+            return true
+        }
+        if keptItems.isEmpty && lastTCCResetResults.isEmpty && lastCaskResults.isEmpty
+            && lastPkgForgetResults.isEmpty && report.auditLogError == nil
+        {
+            trashPhase = nil
+            dismissTrashFlow()
+        } else {
+            trashPhase = .finished(TrashBatchReport(items: keptItems, auditLogError: report.auditLogError))
         }
     }
 
@@ -705,10 +726,8 @@ final class AppsModel {
                 continue
             }
             guard let canonical = CoreTree.strictCanonicalPath(stdPath) else {
-                // Only treat as gone when the original path is genuinely absent (not a dangling symlink or unreadable).
-                if case .absent = FileIdentity.probe(atPath: stdPath) {
-                    continue
-                }
+                // Any failure to strictly resolve a registered copy (ENOENT, ENOTDIR, dangling link,
+                // or unreadable path) fails closed and skips resetting the entire bundle ID.
                 return true
             }
             guard scanPaths.canInspect(canonical) else { return true }
@@ -853,12 +872,14 @@ final class AppsModel {
             trashPhase = .confirmingStopRunning
             return
         }
-        Task { await performTrash(forceStopRunning: false) }
+        let expectedEpoch = fdaEpoch
+        Task { await performTrash(forceStopRunning: false, expectedEpoch: expectedEpoch) }
     }
 
     func confirmStopRunningAndTrash() {
         guard trashPhase == .confirmingStopRunning else { return }
-        Task { await performTrash(forceStopRunning: true) }
+        let expectedEpoch = fdaEpoch
+        Task { await performTrash(forceStopRunning: true, expectedEpoch: expectedEpoch) }
     }
 
     func cancelStopRunningConfirmation() {
@@ -884,16 +905,21 @@ final class AppsModel {
         let receiptsByAppPath: [String: [String]]
     }
 
-    func performTrash(forceStopRunning: Bool = false) async {
-        guard trashPhase == .review || trashPhase == .confirmingStopRunning, !trashCandidates.isEmpty else { return }
+    func performTrash(forceStopRunning: Bool = false, expectedEpoch: UInt64? = nil) async {
+        let batchEpoch = expectedEpoch ?? fdaEpoch
+        guard self.fdaEpoch == batchEpoch,
+            trashPhase == .review || trashPhase == .confirmingStopRunning,
+            !trashCandidates.isEmpty
+        else { return }
         // Wait for any in-flight plan scan to finish before freezing the
         // immutable execution snapshot so plans are never silently truncated.
         if isScanningPlans, let pending = planTask {
             await pending.value
-            guard trashPhase == .review || trashPhase == .confirmingStopRunning else { return }
+            guard self.fdaEpoch == batchEpoch,
+                trashPhase == .review || trashPhase == .confirmingStopRunning
+            else { return }
         }
         trashPhase = .running
-        let batchEpoch = fdaEpoch
 
         let symlinkPaths = Set(
             trashCandidates.filter { trashCandidateIdentities[$0.path]?.isSymlink == true }.map(\.path)
@@ -952,6 +978,7 @@ final class AppsModel {
         var caskResults: [CommandActionResult] = []
         var brewRemovedPaths = Set<String>()
         var auditLogError: String?
+        var ownerPathsByCommandID: [String: Set<String>] = [:]
         let batchStillValid: @MainActor () -> Bool = { [weak self] in
             guard let self else { return false }
             return self.fdaEpoch == snapshot.batchEpoch
@@ -964,6 +991,7 @@ final class AppsModel {
         // AND confirm no external or unverifiable registered copy exists before invoking `tccutil`.
         for batch in snapshot.resetTCCBatches {
             guard batchStillValid() else { break }
+            let batchOwners = Set(batch.copies.map(\.path))
             var verifiedCopies: [VerifiedBatchCopy] = []
             var allCopiesIntact = !batch.copies.isEmpty
             for copy in batch.copies {
@@ -986,29 +1014,30 @@ final class AppsModel {
                 }
             }
             guard allCopiesIntact else {
-                tccResetResults.append(
-                    CommandActionResult(
-                        title: L10n.format("tcc.reset.action", "All \(batch.bundleID)"),
-                        command: "/usr/bin/tccutil reset All \(batch.bundleID)",
-                        succeeded: false,
-                        error: TrashRejection.identityChanged.message
-                    )
+                let fail = CommandActionResult(
+                    title: L10n.format("tcc.reset.action", "All \(batch.bundleID)"),
+                    command: "/usr/bin/tccutil reset All \(batch.bundleID)",
+                    succeeded: false,
+                    error: TrashRejection.identityChanged.message
                 )
+                ownerPathsByCommandID[fail.id] = batchOwners
+                tccResetResults.append(fail)
                 continue
             }
             if hasExternalOrUnverifiableCopy(of: batch.bundleID, verifiedBatchCopies: verifiedCopies) {
-                tccResetResults.append(
-                    CommandActionResult(
-                        title: L10n.format("tcc.reset.action", "All \(batch.bundleID)"),
-                        command: "/usr/bin/tccutil reset All \(batch.bundleID)",
-                        succeeded: false,
-                        error: L10n.string("tcc.error.externalCopyExists")
-                    )
+                let fail = CommandActionResult(
+                    title: L10n.format("tcc.reset.action", "All \(batch.bundleID)"),
+                    command: "/usr/bin/tccutil reset All \(batch.bundleID)",
+                    succeeded: false,
+                    error: L10n.string("tcc.error.externalCopyExists")
                 )
+                ownerPathsByCommandID[fail.id] = batchOwners
+                tccResetResults.append(fail)
                 continue
             }
             guard batchStillValid() else { break }
             let results = await tccResetService.resetAppBeforeUninstall(bundleID: batch.bundleID, services: ["All"])
+            for r in results { ownerPathsByCommandID[r.id] = batchOwners }
             tccResetResults.append(contentsOf: results)
             if auditLogError == nil {
                 auditLogError = results.compactMap(\.auditLogError).first
@@ -1019,11 +1048,15 @@ final class AppsModel {
         // Verify epoch and frozen identity BEFORE stopping running processes, then re-verify after awaits.
         for entry in snapshot.brewApps {
             guard batchStillValid() else { break }
+            let caskOwners: Set<String> = [entry.app.path]
             guard let expectedID = entry.identity, !expectedID.isSymlink else {
                 let fail = await uninstallService.uninstallHomebrewCask(
                     token: entry.token, brewPrefix: entry.prefix,
                     expectedAppURL: entry.app.url, expectedIdentity: nil)
-                if let results = fail.caskResults { caskResults.append(contentsOf: results) }
+                if let results = fail.caskResults {
+                    for r in results { ownerPathsByCommandID[r.id] = caskOwners }
+                    caskResults.append(contentsOf: results)
+                }
                 if auditLogError == nil { auditLogError = fail.auditLogError }
                 continue
             }
@@ -1031,7 +1064,10 @@ final class AppsModel {
                 let fail = await uninstallService.uninstallHomebrewCask(
                     token: entry.token, brewPrefix: entry.prefix,
                     expectedAppURL: entry.app.url, expectedIdentity: expectedID)
-                if let results = fail.caskResults { caskResults.append(contentsOf: results) }
+                if let results = fail.caskResults {
+                    for r in results { ownerPathsByCommandID[r.id] = caskOwners }
+                    caskResults.append(contentsOf: results)
+                }
                 if auditLogError == nil { auditLogError = fail.auditLogError }
                 continue
             }
@@ -1041,14 +1077,14 @@ final class AppsModel {
                     for: target, forceStop: forceStopRunning, shouldContinue: batchStillValid)
                 guard batchStillValid() else { break }
                 if !stopped {
-                    caskResults.append(
-                        CommandActionResult(
-                            title: L10n.format("uninstall.action.cask", entry.token),
-                            command: "brew uninstall --cask \(entry.token)",
-                            succeeded: false,
-                            error: L10n.string("trash.error.stillRunning")
-                        )
+                    let fail = CommandActionResult(
+                        title: L10n.format("uninstall.action.cask", entry.token),
+                        command: "brew uninstall --cask \(entry.token)",
+                        succeeded: false,
+                        error: L10n.string("trash.error.stillRunning")
                     )
+                    ownerPathsByCommandID[fail.id] = caskOwners
+                    caskResults.append(fail)
                     continue
                 }
             }
@@ -1060,6 +1096,7 @@ final class AppsModel {
                 expectedIdentity: expectedID
             )
             if let results = caskReport.caskResults {
+                for r in results { ownerPathsByCommandID[r.id] = caskOwners }
                 caskResults.append(contentsOf: results)
                 if results.allSatisfy(\.succeeded), !results.isEmpty {
                     brewRemovedPaths.insert(entry.app.path)
@@ -1177,21 +1214,31 @@ final class AppsModel {
         )
 
         // PHASE 3: Forget exclusive `.pkg` receipts ONLY for real apps removed in Phase 1
-        // and only while the original execution epoch is still valid.
+        // and only while the original execution epoch is still valid (checked before each
+        // receipt and before any elevated admin retry).
         var pkgForgetResults: [CommandActionResult] = []
         if snapshot.forgetPkgReceipts && batchStillValid() {
-            let receiptsToForget = Array(
-                Set(
-                    removedRealAppPaths.flatMap { snapshot.receiptsByAppPath[$0] ?? [] }
-                )
-            ).sorted()
+            var ownersByReceiptID: [String: Set<String>] = [:]
+            for appPath in removedRealAppPaths {
+                for receiptID in snapshot.receiptsByAppPath[appPath] ?? [] {
+                    ownersByReceiptID[receiptID, default: []].insert(appPath)
+                }
+            }
+            let receiptsToForget = ownersByReceiptID.keys.sorted()
             if !receiptsToForget.isEmpty && batchStillValid() {
-                let forgetReport = await uninstallService.forgetPackages(receiptsToForget)
-                if let results = forgetReport.pkgForgetResults { pkgForgetResults = results }
+                let forgetReport = await uninstallService.forgetPackages(
+                    receiptsToForget, shouldContinue: batchStillValid)
+                if let results = forgetReport.pkgForgetResults {
+                    for (idx, r) in results.enumerated() where idx < receiptsToForget.count {
+                        ownerPathsByCommandID[r.id] = ownersByReceiptID[receiptsToForget[idx]] ?? []
+                    }
+                    pkgForgetResults = results
+                }
                 if combinedReport.auditLogError == nil { combinedReport.auditLogError = forgetReport.auditLogError }
             }
         }
 
+        commandResultOwnerPaths = ownerPathsByCommandID
         lastTCCResetResults = tccResetResults
         lastCaskResults = caskResults
         lastPkgForgetResults = pkgForgetResults
@@ -1207,23 +1254,10 @@ final class AppsModel {
             reload()
         }
         if !batchStillValid() {
-            // FDA changed during execution: never publish protected paths into the UI sheet
-            // (full ground-truth results remain in `operations.jsonl`).
-            let restrictedPaths = LibraryScanPaths(home: trashService.home, hasFullDiskAccess: false)
-            trashCandidates.removeAll { !restrictedPaths.canInspect($0.path, recursively: false) }
-            uninstallPlans.removeAll { !restrictedPaths.canInspect($0.app.path, recursively: false) }
-            planLeftovers.removeAll { !restrictedPaths.canInspect($0.path, recursively: true) }
-            combinedReport = TrashBatchReport(
-                items: combinedReport.items.filter { restrictedPaths.canInspect($0.path, recursively: true) },
-                auditLogError: combinedReport.auditLogError
-            )
-            if combinedReport.items.isEmpty && lastTCCResetResults.isEmpty && lastCaskResults.isEmpty
-                && lastPkgForgetResults.isEmpty && combinedReport.auditLogError == nil
-            {
-                trashPhase = nil
-                dismissTrashFlow()
-                return
-            }
+            // FDA changed during execution: filter protected candidates, leftovers and
+            // command results from the UI sheet (full ground-truth results remain in `operations.jsonl`).
+            scrubFinishedTrashStateForRevokedFDA(report: combinedReport)
+            return
         }
         trashPhase = .finished(combinedReport)
     }
@@ -1240,6 +1274,7 @@ final class AppsModel {
         leftoverIdentities = [:]
         leftoverOwners = [:]
         bundledUninstallerIdentities = [:]
+        commandResultOwnerPaths = [:]
         uninstallPlans = []
         planLeftovers = []
         selectedLeftoverPaths = []

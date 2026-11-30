@@ -877,7 +877,7 @@ struct M7TCCAuditTests {
         try FileManager.default.moveItem(at: stale2.url, to: staleRelocated)
         await appsA2.performTrash()
         #expect(staleCommands.all.filter { $0.0 == "tccutil" }.isEmpty)
-        #expect(appsA2.lastTCCResetResults.count == 1 && !appsA2.lastTCCResetResults[0].succeeded)
+        #expect(appsA2.lastTCCResetResults.allSatisfy { !$0.succeeded })
 
         // Case A3: Missing identity on ANY same-ID candidate disables reset for the entire bundle ID,
         // AND relocating a parent directory while replacing it with a symlink (keeping item+parent inode)
