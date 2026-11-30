@@ -115,7 +115,19 @@ struct AppInventoryService: Sendable {
         let roots = options.roots ?? Self.defaultRoots(includeSystem: options.includeSystem)
         let hasFullDiskAccess = options.hasFullDiskAccess ?? SystemStatusService.hasFullDiskAccess()
         let bundles = Self.appBundles(in: roots, skippingProtectedLinks: !hasFullDiskAccess)
-        let casks = HomebrewCaskInfo(caskrooms: options.caskrooms)
+        let scanPaths = LibraryScanPaths(
+            home: LibraryScanPaths.standardized(FileManager.default.homeDirectoryForCurrentUser.path),
+            hasFullDiskAccess: hasFullDiskAccess
+        )
+        let casks = HomebrewCaskInfo(
+            caskrooms: options.caskrooms,
+            canReadPath: { itemPath, rootPath in
+                scanPaths.canInspect(itemPath) && scanPaths.isUnredirected(itemPath, under: rootPath)
+            },
+            canInspectTarget: { targetPath in
+                scanPaths.canInspect(targetPath)
+            }
+        )
         let receipts = PkgReceiptIndex(
             directory: options.receiptsRoot,
             appURLs: bundles,

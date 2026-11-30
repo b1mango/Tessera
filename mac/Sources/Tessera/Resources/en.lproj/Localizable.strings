@@ -268,6 +268,7 @@
 "trash.error.authCancelled" = "Administrator authentication was cancelled; item not deleted.";
 "trash.error.finderAutomationDenied" = "Allow Tessera to control Finder in System Settings › Privacy & Security › Automation to trash administrator-owned apps.";
 "trash.error.finderFailed" = "Finder could not move this item to the Trash.";
+"trash.error.permissionChanged" = "Full Disk Access state changed; undispatched trash operations were aborted.";
 "trash.error.logWriteFailed" = "Audit log could not be written (%@); deletion aborted";
 "trash.result.auditLogFailed" = "Warning: some audit log entries could not be written (%@). The list above reflects file deletion outcomes only.";
 

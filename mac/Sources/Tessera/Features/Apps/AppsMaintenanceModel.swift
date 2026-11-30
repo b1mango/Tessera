@@ -82,6 +82,7 @@ final class AppsMaintenanceModel {
     private(set) var hasScannedOrphans = false
     private(set) var isScanningOrphans = false
     private(set) var orphanScanGeneration: UInt64 = 0
+    private(set) var orphanScanVersion: UInt64 = 0
     var orphanSearchText = ""
     var orphanSort: OrphanSort = .largest
     var selectedOrphanID: String?
@@ -94,6 +95,7 @@ final class AppsMaintenanceModel {
     private(set) var hasScannedStartup = false
     private(set) var isScanningStartup = false
     private(set) var startupScanGeneration: UInt64 = 0
+    private(set) var startupScanVersion: UInt64 = 0
     var startupSearchText = ""
     var startupCategoryFilter: StartupCategoryFilter = .all
     var startupBrokenOnly = false
@@ -109,6 +111,7 @@ final class AppsMaintenanceModel {
     private(set) var trashKind: MaintenanceTrashKind?
     private(set) var trashCandidates: [MaintenanceTrashCandidate] = []
     private(set) var reviewInventoryGeneration: UInt64 = 0
+    private(set) var reviewScanVersion: UInt64 = 0
 
     // MARK: FDA & dependencies
 
@@ -272,6 +275,7 @@ final class AppsMaintenanceModel {
             guard !Task.isCancelled, self.fdaEpoch == epoch, let report else { return }
             self.orphanReport = report
             self.orphanScanGeneration = generation
+            self.orphanScanVersion &+= 1
             self.hasScannedOrphans = true
             self.isScanningOrphans = false
             let trashable = Set(report.items.filter { self.canCheckOrphan($0) }.map(\.path))
@@ -317,6 +321,7 @@ final class AppsMaintenanceModel {
             guard !Task.isCancelled, self.fdaEpoch == epoch, let items else { return }
             self.startupItems = items
             self.startupScanGeneration = generation
+            self.startupScanVersion &+= 1
             self.hasScannedStartup = true
             self.isScanningStartup = false
             let trashable = Set(items.filter { self.canCheckStartup($0) }.map(\.id))
@@ -335,6 +340,7 @@ final class AppsMaintenanceModel {
     private func revalidateOpenOrphanReview(against freshItems: [OrphanItem], generation: UInt64) {
         let byPath = Dictionary(uniqueKeysWithValues: freshItems.map { ($0.path, $0) })
         reviewInventoryGeneration = generation
+        reviewScanVersion = orphanScanVersion
         trashCandidates = trashCandidates.map { candidate in
             guard let fresh = byPath[candidate.path],
                 fresh.canTrash,
@@ -363,6 +369,7 @@ final class AppsMaintenanceModel {
     private func revalidateOpenStartupReview(against freshItems: [StartupItem], generation: UInt64) {
         let byID = Dictionary(uniqueKeysWithValues: freshItems.map { ($0.id, $0) })
         reviewInventoryGeneration = generation
+        reviewScanVersion = startupScanVersion
         trashCandidates = trashCandidates.map { candidate in
             guard let fresh = byID[candidate.id],
                 fresh.canTrash,
@@ -611,6 +618,7 @@ final class AppsMaintenanceModel {
         reviewOrphansByPath = itemsByPath
         reviewStartupByID = [:]
         reviewInventoryGeneration = orphanScanGeneration
+        reviewScanVersion = orphanScanVersion
         trashPhase = .review
     }
 
@@ -670,6 +678,7 @@ final class AppsMaintenanceModel {
         reviewStartupByID = itemsByID
         reviewOrphansByPath = [:]
         reviewInventoryGeneration = startupScanGeneration
+        reviewScanVersion = startupScanVersion
         trashPhase = .review
     }
 
@@ -686,8 +695,8 @@ final class AppsMaintenanceModel {
             return false
         }
         switch trashKind {
-        case .orphans: return !isScanningOrphans
-        case .startupItems: return !isScanningStartup
+        case .orphans: return !isScanningOrphans && orphanScanVersion == reviewScanVersion
+        case .startupItems: return !isScanningStartup && startupScanVersion == reviewScanVersion
         case nil: return false
         }
     }
@@ -708,41 +717,58 @@ final class AppsMaintenanceModel {
     func performTrash() async {
         guard canConfirmTrash, !trashCandidates.isEmpty else { return }
         let batchEpoch = fdaEpoch
+        let batchInventoryGeneration = reviewInventoryGeneration
+        let batchScanVersion = reviewScanVersion
         let snapshot = trashCandidates
         let kind = trashKind
-        let orphansByPath = reviewOrphansByPath
-        let startupByID = reviewStartupByID
         let inventory = currentInventorySnapshot()
-        guard inventory.ready, inventory.generation == reviewInventoryGeneration else { return }
+        guard inventory.ready, inventory.generation == batchInventoryGeneration else { return }
         let orphanScanner = effectiveOrphanService
         let startupScanner = effectiveStartupService
         trashPhase = .running
 
-        // Live pre-execution revalidation off the main actor: catches an app
-        // reinstalled or plist replaced AFTER the review sheet opened.
+        // Live pre-execution revalidation reusing the FULL scanner rules (including
+        // path-component & installed-zap-rule overlap) in a single pass off the main actor.
         let eligibilityMap = await withTaskGroup(of: [String: Bool].self) { group in
             group.addTask(priority: .userInitiated) {
+                guard !Task.isCancelled else { return [:] }
                 var results: [String: Bool] = [:]
-                for candidate in snapshot where candidate.isVerified {
-                    if Task.isCancelled { break }
-                    switch kind {
-                    case .orphans:
-                        if let item = orphansByPath[candidate.path] {
-                            results[candidate.id] = orphanScanner.isStillEligibleForTrash(
-                                item, installedApps: inventory.records)
-                        } else {
+                switch kind {
+                case .orphans:
+                    let freshReport = orphanScanner.scan(installedApps: inventory.records)
+                    let byPath = Dictionary(uniqueKeysWithValues: freshReport.items.map { ($0.path, $0) })
+                    for candidate in snapshot where candidate.isVerified {
+                        guard let fresh = byPath[candidate.path],
+                            fresh.canTrash,
+                            let expected = candidate.expectedIdentity,
+                            !expected.isSymlink,
+                            fresh.fileIdentity == expected,
+                            FileIdentity.capture(atPath: candidate.path) == expected
+                        else {
                             results[candidate.id] = false
+                            continue
                         }
-                    case .startupItems:
-                        if let item = startupByID[candidate.id] {
-                            results[candidate.id] = startupScanner.isStillEligibleForTrash(
-                                item, installedApps: inventory.records)
-                        } else {
-                            results[candidate.id] = false
-                        }
-                    case nil:
-                        results[candidate.id] = false
+                        results[candidate.id] = true
                     }
+                case .startupItems:
+                    let freshItems = startupScanner.scan(installedApps: inventory.records)
+                    let byID = Dictionary(uniqueKeysWithValues: freshItems.map { ($0.id, $0) })
+                    for candidate in snapshot where candidate.isVerified {
+                        guard let fresh = byID[candidate.id],
+                            fresh.canTrash,
+                            let expected = candidate.expectedIdentity,
+                            !expected.isSymlink,
+                            !expected.isDirectory,
+                            fresh.fileIdentity == expected,
+                            FileIdentity.capture(atPath: candidate.path) == expected
+                        else {
+                            results[candidate.id] = false
+                            continue
+                        }
+                        results[candidate.id] = true
+                    }
+                case nil:
+                    break
                 }
                 return results
             }
@@ -750,8 +776,50 @@ final class AppsMaintenanceModel {
             return [:]
         }
 
-        // If FDA was revoked while revalidating, abort BEFORE handing anything to Finder.
-        guard self.fdaEpoch == batchEpoch else { return }
+        // If FDA changed while revalidating, abort BEFORE handing anything to Finder
+        // and ensure the sheet never stalls in `.running` (even on false -> true).
+        guard self.fdaEpoch == batchEpoch else {
+            if self.trashPhase == .running {
+                self.trashPhase = nil
+                self.trashKind = nil
+                self.trashCandidates = []
+                self.reviewOrphansByPath = [:]
+                self.reviewStartupByID = [:]
+            }
+            return
+        }
+
+        // Re-check inventory and maintenance scan versions right before dispatch;
+        // if either changed while revalidating, return to `.review` (revalidating
+        // candidates against the newer scan) instead of handing stale items to Finder.
+        let postInventory = currentInventorySnapshot()
+        let scanStillCurrent: Bool = {
+            switch kind {
+            case .orphans: !isScanningOrphans && orphanScanVersion == batchScanVersion
+            case .startupItems: !isScanningStartup && startupScanVersion == batchScanVersion
+            case nil: false
+            }
+        }()
+        guard postInventory.ready,
+            !isInventoryReloading,
+            postInventory.generation == batchInventoryGeneration,
+            scanStillCurrent
+        else {
+            trashPhase = .review
+            switch kind {
+            case .orphans:
+                if !isScanningOrphans {
+                    revalidateOpenOrphanReview(against: orphanReport.items, generation: orphanScanGeneration)
+                }
+            case .startupItems:
+                if !isScanningStartup {
+                    revalidateOpenStartupReview(against: startupItems, generation: startupScanGeneration)
+                }
+            case nil:
+                break
+            }
+            return
+        }
 
         var eligibleTargets: [TrashTarget] = []
         var skippedResults: [TrashItemResult] = []
@@ -792,11 +860,25 @@ final class AppsMaintenanceModel {
         let trashReport =
             eligibleTargets.isEmpty
             ? TrashBatchReport()
-            : await trashService.trashItems(eligibleTargets, requireIdentity: true, forceStopRunning: false)
+            : await trashService.trashItems(
+                eligibleTargets,
+                requireIdentity: true,
+                forceStopRunning: false,
+                shouldContinue: { [weak self] in self?.fdaEpoch == batchEpoch }
+            )
 
-        // If FDA was revoked while Finder was running, do NOT backfill stale state
-        // or republish protected paths into the UI (the real audit log was already written).
-        guard self.fdaEpoch == batchEpoch else { return }
+        // If FDA changed while Finder was running, do NOT backfill stale state or
+        // republish protected paths; clear `.running` if still active (e.g. false -> true).
+        guard self.fdaEpoch == batchEpoch else {
+            if self.trashPhase == .running {
+                self.trashPhase = nil
+                self.trashKind = nil
+                self.trashCandidates = []
+                self.reviewOrphansByPath = [:]
+                self.reviewStartupByID = [:]
+            }
+            return
+        }
 
         let combinedReport = TrashBatchReport(
             items: trashReport.items + skippedResults,

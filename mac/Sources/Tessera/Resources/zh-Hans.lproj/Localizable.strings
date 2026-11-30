@@ -268,6 +268,7 @@
 "trash.error.authCancelled" = "已取消管理员授权，未删除。";
 "trash.error.finderAutomationDenied" = "需要允许方寸控制「访达」以移入需管理员权限的应用：请在「系统设置 › 隐私与安全性 › 自动化」中开启后重试。";
 "trash.error.finderFailed" = "访达未能将此项目移到废纸篓。";
+"trash.error.permissionChanged" = "完全磁盘访问权限状态已变化，已中止尚未执行的删除操作。";
 "trash.error.logWriteFailed" = "审计日志无法写入（%@），已中止删除";
 "trash.result.auditLogFailed" = "注意：部分审计日志未能写入（%@），上方仅反映文件删除结果。";
 

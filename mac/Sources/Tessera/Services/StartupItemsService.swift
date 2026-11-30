@@ -132,7 +132,10 @@ struct StartupItemsService: Sendable {
         var items = scanLaunchdItems(installedApps: installedApps, paths: paths)
         var launchReferences: [(target: String, item: StartupItem)] = []
         for item in items {
-            var targets = [item.executablePath, item.programArguments.first].compactMap { $0 }
+            // Only use launchd's actual resolved executable target plus parsed
+            // wrapper operands; when `Program` is set, `ProgramArguments[0]` is
+            // merely argv[0] and must never be treated as a second executable.
+            var targets = [item.executablePath].compactMap { $0 }
             if let executable = item.executablePath, Self.wrappers.contains(executable) {
                 targets.append(contentsOf: Self.wrapperPaths(item.programArguments.dropFirst(), executable: executable))
             }
@@ -255,21 +258,6 @@ struct StartupItemsService: Sendable {
         return sorted(items)
     }
 
-    /// Re-verifies right before Finder Trash execution that a previously scanned
-    /// startup item is still present, unchanged (`fileIdentity`), and `canTrash == true`.
-    func isStillEligibleForTrash(_ item: StartupItem, installedApps: [AppRecord]) -> Bool {
-        guard item.canTrash,
-            let expectedIdentity = item.fileIdentity,
-            !expectedIdentity.isSymlink,
-            !expectedIdentity.isDirectory,
-            let currentIdentity = FileIdentity.capture(atPath: item.path),
-            currentIdentity == expectedIdentity
-        else { return false }
-        let fresh = scan(installedApps: installedApps)
-        guard let matched = fresh.first(where: { $0.id == item.id }) else { return false }
-        return matched.canTrash && matched.fileIdentity == expectedIdentity
-    }
-
     private func launchItem(
         at path: String, category: StartupItemCategory, plist: [String: Any], apps: [AppRecord], paths: LibraryScanPaths
     ) -> StartupItem {
@@ -341,7 +329,10 @@ struct StartupItemsService: Sendable {
             owner = apps.first { ProtectedLocations.isSameOrInside(executable, $0.path) }
         }
         let isApple = Self.isAppleItem(label: label, executable: executable)
-            || Self.isAppleItem(label: filename, executable: nil) || owner?.isApple == true
+            || Self.isAppleItem(label: filename, executable: nil)
+            || associatedIDs.contains { Self.isAppleItem(label: $0, executable: nil) }
+            || associatedApps.contains(where: \.isApple)
+            || owner?.isApple == true
         let disabled = (plist["Disabled"] as? Bool) == true
         let status: (StartupItemHealth, String, String?)
         if let missing, !(isApple && nonempty(plist["BundleProgram"]) != nil) {
@@ -421,8 +412,9 @@ struct StartupItemsService: Sendable {
             }
             guard let command = operands.first else { return [] }
             operands.removeFirst()
+            var targets: [String] = []
             if isAbsolutePath(command) {
-                return [command]
+                targets.append(command)
             }
             let cmdName = (command as NSString).lastPathComponent.lowercased()
             let interpreters: Set<String> = [
@@ -432,13 +424,13 @@ struct StartupItemsService: Sendable {
                 while let flag = operands.first, flag.hasPrefix("-"), flag != "-" {
                     operands.removeFirst()
                     if flag == "--" { break }
-                    if !flag.hasPrefix("--") && (flag.contains("c") || flag.contains("e")) { return [] }
+                    if !flag.hasPrefix("--") && (flag.contains("c") || flag.contains("e")) { return targets }
                 }
                 if let script = operands.first, isAbsolutePath(script) {
-                    return [script]
+                    targets.append(script)
                 }
             }
-            return []
+            return targets
         }
         let operands = arguments.prefix { $0 != "--args" }
         return operands.filter { isAbsolutePath($0) && ($0 as NSString).pathExtension.lowercased() == "app" }

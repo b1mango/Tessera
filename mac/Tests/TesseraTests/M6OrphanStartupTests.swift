@@ -500,7 +500,8 @@ struct M6OrphanStartupTests {
         let entries = try trashService.log.entries()
         #expect(entries.contains { $0.path == trashTarget.path && $0.phase == "intent" })
         #expect(entries.contains { $0.path == trashTarget.path && $0.phase == "result" && $0.result == "success" })
-        #expect(entries.contains { $0.path == swapped.path && $0.result == "rejected" })
+        // Pre-execution revalidation blocks the swapped path before Finder/TrashService is even invoked.
+        #expect(!entries.contains { $0.path == swapped.path && $0.result == "success" })
     }
 
     @MainActor
@@ -710,12 +711,35 @@ struct M6OrphanStartupTests {
             "Label": "env-arg",
             "ProgramArguments": ["/usr/bin/env", "bash", script.path, fixture.url("Programs/output.js").path],
         ])
+        // /usr/bin/env /bin/bash <missing script> MUST be broken (absolute interpreter + missing script).
+        try fixture.plist("Home/Library/LaunchAgents/env-abs-broken.plist", [
+            "Label": "env-abs-broken",
+            "ProgramArguments": ["/usr/bin/env", "/bin/bash", fixture.url("Programs/missing-script.sh").path],
+        ])
+        // AssociatedBundleIdentifiers containing an unlisted com.apple.* ID must protect both plist and helper.
+        let appleAssocHelper = try fixture.file("System/Library/PrivilegedHelperTools/org.unlisted.applehelper")
+        try fixture.plist("System/Library/LaunchDaemons/org.unlisted.appledaemon.plist", [
+            "Label": "org.unlisted.appledaemon",
+            "AssociatedBundleIdentifiers": ["com.apple.unlisted.service"],
+            "Program": appleAssocHelper.path,
+        ])
+        // Explicit `Program` present -> `ProgramArguments[0]` is argv[0], NOT a second helper reference.
+        let decoyHelper = try fixture.file("System/Library/PrivilegedHelperTools/org.argv0.decoy")
+        try fixture.plist("System/Library/LaunchDaemons/org.argv0.daemon.plist", [
+            "Label": "org.argv0.daemon",
+            "Program": script.path,
+            "ProgramArguments": [decoyHelper.path, "--flag"],
+        ])
 
         let rows = Dictionary(uniqueKeysWithValues: fixture.startup().scan(installedApps: [tessera]).map { ($0.label, $0) })
         #expect(rows["org.different.helper"]?.health == .active && rows["org.different.helper"]?.canTrash == true)
         #expect(rows["org.indirect.tesserahelper"]?.canTrash == false)
         #expect(rows["io.github.service.bundle"]?.health == .active && rows["io.github.service.bundle"]?.canTrash == false)
         #expect(rows["env-arg"]?.health == .active)
+        #expect(rows["env-abs-broken"]?.health == .broken)
+        #expect(rows["org.unlisted.appledaemon"]?.isApple == true && rows["org.unlisted.appledaemon"]?.canTrash == false)
+        #expect(rows["org.unlisted.applehelper"]?.isApple == true && rows["org.unlisted.applehelper"]?.canTrash == false)
+        #expect(rows["org.argv0.decoy"]?.health == .broken && rows["org.argv0.decoy"]?.canTrash == false)
     }
 
     @MainActor
@@ -824,5 +848,79 @@ struct M6OrphanStartupTests {
         #expect(model.trashCandidates.isEmpty)
         let logEntries = try trashService.log.entries()
         #expect(logEntries.contains { $0.path == secondCache.path && $0.phase == "result" && $0.result == "success" })
+
+        // Verify FDA revocation halts fallback/elevated Finder dispatch for subsequent items,
+        // and FDA false -> true mid-running does NOT stall the sheet in `.running`.
+        let itemA = try fixture.file("Home/Library/Caches/com.oldvendor.batchA/a").deletingLastPathComponent()
+        let itemB = try fixture.file("Home/Library/Caches/com.oldvendor.batchB/b").deletingLastPathComponent()
+        var batchRecycled: [String] = []
+        var elevatedCalled = false
+        var multiModelRef: AppsMaintenanceModel?
+        let multiTrash = TrashService(
+            log: OperationLog(directory: fixture.url("LogsMulti")),
+            home: fixture.home,
+            selfBundle: fixture.url("Self/Tessera.app"),
+            recycle: { url in
+                batchRecycled.append(url.path)
+                // First per-item call triggers permission error AND revokes FDA;
+                // second item and elevated retry MUST NOT be dispatched!
+                multiModelRef?.updateFullDiskAccess(false)
+                throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError)
+            },
+            recycleBatch: { _ in
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+            },
+            recycleElevated: { _ in
+                elevatedCalled = true
+            }
+        )
+        let multiModel = AppsMaintenanceModel(
+            trashService: multiTrash,
+            orphanService: fixture.orphan(),
+            startupService: fixture.startup(),
+            fullDiskAccess: true
+        )
+        multiModelRef = multiModel
+        multiModel.installedAppsProvider = { ([], true, 1) }
+        multiModel.scanOrphans()
+        for _ in 0..<200 where multiModel.isScanningOrphans {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let cA = try #require(multiModel.orphanReport.items.first { $0.path == itemA.path })
+        let cB = try #require(multiModel.orphanReport.items.first { $0.path == itemB.path })
+        multiModel.beginOrphanTrashReview(for: [cA, cB])
+        await multiModel.performTrash()
+        #expect(batchRecycled.count == 1)
+        #expect(!elevatedCalled)
+        #expect(multiModel.trashPhase == nil)
+
+        // Granting FDA (false -> true) mid-running must exit `.running` cleanly.
+        let itemC = try fixture.file("Home/Library/Caches/com.oldvendor.grantC/c").deletingLastPathComponent()
+        var grantModelRef: AppsMaintenanceModel?
+        let grantTrash = TrashService(
+            log: OperationLog(directory: fixture.url("LogsGrant")),
+            home: fixture.home,
+            selfBundle: fixture.url("Self/Tessera.app"),
+            recycle: { url in
+                grantModelRef?.updateFullDiskAccess(true)
+                try FileManager.default.removeItem(at: url)
+            }
+        )
+        let grantModel = AppsMaintenanceModel(
+            trashService: grantTrash,
+            orphanService: fixture.orphan(),
+            startupService: fixture.startup(),
+            fullDiskAccess: false
+        )
+        grantModelRef = grantModel
+        grantModel.installedAppsProvider = { ([], true, 1) }
+        grantModel.scanOrphans()
+        for _ in 0..<200 where grantModel.isScanningOrphans {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let cC = try #require(grantModel.orphanReport.items.first { $0.path == itemC.path })
+        grantModel.beginOrphanTrashReview(for: [cC])
+        await grantModel.performTrash()
+        #expect(grantModel.trashPhase == nil)
     }
 }

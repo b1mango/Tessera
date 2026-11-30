@@ -954,15 +954,20 @@ struct TrashService {
             forceStopRunning: forceStopRunning)
     }
 
-    /// Moves arbitrary files or folders (from Space) to the Trash via Finder
-    /// (`NSWorkspace.recycle`, escalating to Finder Trash on permission errors)
-    /// so Finder keeps «Put Back» metadata.
+    /// Moves arbitrary files or folders (from Space or M6 maintenance) to the Trash
+    /// via Finder (`NSWorkspace.recycle`, escalating to Finder Trash on permission errors)
+    /// so Finder keeps «Put Back» metadata. Optional `shouldContinue` is checked before
+    /// every dispatch point (batch, per-item fallback, and elevated Finder retry) so an
+    /// FDA epoch change halts undispatched items cleanly while preserving audit logs.
     func trashItems(
-        _ targets: [TrashTarget], requireIdentity: Bool = false, forceStopRunning: Bool = false
+        _ targets: [TrashTarget],
+        requireIdentity: Bool = false,
+        forceStopRunning: Bool = false,
+        shouldContinue: (@MainActor () -> Bool)? = nil
     ) async -> TrashBatchReport {
         await execute(
             targets, action: "trash.item", permanent: false, requireIdentity: requireIdentity,
-            forceStopRunning: forceStopRunning)
+            forceStopRunning: forceStopRunning, shouldContinue: shouldContinue)
     }
 
     /// Permanently removes items after explicit double confirmation. Always
@@ -973,11 +978,16 @@ struct TrashService {
     ) async -> TrashBatchReport {
         await execute(
             targets, action: "delete.permanent", permanent: true, requireIdentity: true,
-            forceStopRunning: forceStopRunning)
+            forceStopRunning: forceStopRunning, shouldContinue: nil)
     }
 
     private func execute(
-        _ targets: [TrashTarget], action: String, permanent: Bool, requireIdentity: Bool, forceStopRunning: Bool
+        _ targets: [TrashTarget],
+        action: String,
+        permanent: Bool,
+        requireIdentity: Bool,
+        forceStopRunning: Bool,
+        shouldContinue: (@MainActor () -> Bool)? = nil
     ) async -> TrashBatchReport {
         struct Pending {
             let index: Int
@@ -1145,67 +1155,89 @@ struct TrashService {
             }
 
             if !batchReady.isEmpty {
-                do {
-                    try await batch(batchReady.map(\.target.url))
+                if let shouldContinue, !shouldContinue() {
+                    let message = L10n.string("trash.error.permissionChanged")
                     for item in batchReady {
+                        outcomes[item.index].error = message
                         do {
                             try writeLog(
                                 operationID: item.operationID, phase: "result", target: item.target,
-                                result: "success", error: nil)
+                                result: "rejected", error: message)
                         } catch { recordAuditError(error) }
                     }
-                } catch {
-                    if Self.isUserCancelled(error) {
-                        let message = Self.describeError(error)
+                } else {
+                    do {
+                        try await batch(batchReady.map(\.target.url))
                         for item in batchReady {
-                            outcomes[item.index].error = message
                             do {
                                 try writeLog(
                                     operationID: item.operationID, phase: "result", target: item.target,
-                                    result: "failed", error: message)
+                                    result: "success", error: nil)
                             } catch { recordAuditError(error) }
                         }
-                    } else {
-                        for item in batchReady {
-                            let path = item.target.url.path
-                            let currentID = FileIdentity.capture(atPath: path)
-                            if currentID == nil {
-                                // Already moved by Finder before the batch threw.
-                                do {
-                                    try writeLog(
-                                        operationID: item.operationID, phase: "result", target: item.target,
-                                        result: "success", error: nil)
-                                } catch { recordAuditError(error) }
-                                continue
-                            }
-                            if currentID != item.verifiedIdentity {
-                                let message = TrashRejection.identityChanged.message
+                    } catch {
+                        if Self.isUserCancelled(error) {
+                            let message = Self.describeError(error)
+                            for item in batchReady {
                                 outcomes[item.index].error = message
                                 do {
                                     try writeLog(
                                         operationID: item.operationID, phase: "result", target: item.target,
-                                        result: "rejected", error: message)
+                                        result: "failed", error: message)
                                 } catch { recordAuditError(error) }
-                                continue
                             }
-                            do {
-                                try await recycle(item.target.url)
-                                do {
-                                    try writeLog(
-                                        operationID: item.operationID, phase: "result", target: item.target,
-                                        result: "success", error: nil)
-                                } catch { recordAuditError(error) }
-                            } catch {
-                                if recycleElevated != nil && Self.isPermissionError(error) {
-                                    needsElevation.append(item)
-                                } else {
-                                    let message = Self.describeError(error)
+                        } else {
+                            for item in batchReady {
+                                let path = item.target.url.path
+                                let currentID = FileIdentity.capture(atPath: path)
+                                if currentID == nil {
+                                    // Already moved by Finder before the batch threw.
+                                    do {
+                                        try writeLog(
+                                            operationID: item.operationID, phase: "result", target: item.target,
+                                            result: "success", error: nil)
+                                    } catch { recordAuditError(error) }
+                                    continue
+                                }
+                                if let shouldContinue, !shouldContinue() {
+                                    let message = L10n.string("trash.error.permissionChanged")
                                     outcomes[item.index].error = message
                                     do {
                                         try writeLog(
                                             operationID: item.operationID, phase: "result", target: item.target,
-                                            result: "failed", error: message)
+                                            result: "rejected", error: message)
                                     } catch { recordAuditError(error) }
+                                    continue
+                                }
+                                if currentID != item.verifiedIdentity {
+                                    let message = TrashRejection.identityChanged.message
+                                    outcomes[item.index].error = message
+                                    do {
+                                        try writeLog(
+                                            operationID: item.operationID, phase: "result", target: item.target,
+                                            result: "rejected", error: message)
+                                    } catch { recordAuditError(error) }
+                                    continue
+                                }
+                                do {
+                                    try await recycle(item.target.url)
+                                    do {
+                                        try writeLog(
+                                            operationID: item.operationID, phase: "result", target: item.target,
+                                            result: "success", error: nil)
+                                    } catch { recordAuditError(error) }
+                                } catch {
+                                    if recycleElevated != nil && Self.isPermissionError(error) {
+                                        needsElevation.append(item)
+                                    } else {
+                                        let message = Self.describeError(error)
+                                        outcomes[item.index].error = message
+                                        do {
+                                            try writeLog(
+                                                operationID: item.operationID, phase: "result", target: item.target,
+                                                result: "failed", error: message)
+                                        } catch { recordAuditError(error) }
+                                    }
                                 }
                             }
                         }
@@ -1214,6 +1246,16 @@ struct TrashService {
             }
         } else {
             for item in ready {
+                if let shouldContinue, !shouldContinue() {
+                    let message = L10n.string("trash.error.permissionChanged")
+                    outcomes[item.index].error = message
+                    do {
+                        try writeLog(
+                            operationID: item.operationID, phase: "result", target: item.target,
+                            result: "rejected", error: message)
+                    } catch { recordAuditError(error) }
+                    continue
+                }
                 if let rejection = rejection(for: item.target.url, resolveLinks: true) {
                     outcomes[item.index].error = rejection.message
                     do {
@@ -1263,55 +1305,67 @@ struct TrashService {
         // Phase 2b: Escalate permission-blocked Trash items through Finder in a
         // single batch so Touch ID / administrator authentication prompts once.
         if !permanent, let elevated = recycleElevated, !needsElevation.isEmpty {
-            var elevatedReady: [Pending] = []
-            for item in needsElevation {
-                if let rejection = rejection(for: item.target.url, resolveLinks: true) {
-                    outcomes[item.index].error = rejection.message
-                    do {
-                        try writeLog(
-                            operationID: item.operationID, phase: "result", target: item.target,
-                            result: "rejected", error: rejection.message)
-                    } catch { recordAuditError(error) }
-                } else if FileIdentity.capture(atPath: item.target.url.path) != item.verifiedIdentity {
-                    let message = TrashRejection.identityChanged.message
+            if let shouldContinue, !shouldContinue() {
+                let message = L10n.string("trash.error.permissionChanged")
+                for item in needsElevation {
                     outcomes[item.index].error = message
                     do {
                         try writeLog(
                             operationID: item.operationID, phase: "result", target: item.target,
                             result: "rejected", error: message)
                     } catch { recordAuditError(error) }
-                } else {
-                    elevatedReady.append(item)
                 }
-            }
-
-            if !elevatedReady.isEmpty {
-                do {
-                    try await elevated(elevatedReady.map(\.target.url))
-                    for item in elevatedReady {
+            } else {
+                var elevatedReady: [Pending] = []
+                for item in needsElevation {
+                    if let rejection = rejection(for: item.target.url, resolveLinks: true) {
+                        outcomes[item.index].error = rejection.message
                         do {
                             try writeLog(
                                 operationID: item.operationID, phase: "result", target: item.target,
-                                result: "success", error: nil)
+                                result: "rejected", error: rejection.message)
                         } catch { recordAuditError(error) }
+                    } else if FileIdentity.capture(atPath: item.target.url.path) != item.verifiedIdentity {
+                        let message = TrashRejection.identityChanged.message
+                        outcomes[item.index].error = message
+                        do {
+                            try writeLog(
+                                operationID: item.operationID, phase: "result", target: item.target,
+                                result: "rejected", error: message)
+                        } catch { recordAuditError(error) }
+                    } else {
+                        elevatedReady.append(item)
                     }
-                } catch {
-                    let message = Self.describeError(error)
-                    for item in elevatedReady {
-                        let stillThere = FileIdentity.capture(atPath: item.target.url.path) != nil
-                        if !stillThere {
+                }
+
+                if !elevatedReady.isEmpty {
+                    do {
+                        try await elevated(elevatedReady.map(\.target.url))
+                        for item in elevatedReady {
                             do {
                                 try writeLog(
                                     operationID: item.operationID, phase: "result", target: item.target,
                                     result: "success", error: nil)
                             } catch { recordAuditError(error) }
-                        } else {
-                            outcomes[item.index].error = message
-                            do {
-                                try writeLog(
-                                    operationID: item.operationID, phase: "result", target: item.target,
-                                    result: "failed", error: message)
-                            } catch { recordAuditError(error) }
+                        }
+                    } catch {
+                        let message = Self.describeError(error)
+                        for item in elevatedReady {
+                            let stillThere = FileIdentity.capture(atPath: item.target.url.path) != nil
+                            if !stillThere {
+                                do {
+                                    try writeLog(
+                                        operationID: item.operationID, phase: "result", target: item.target,
+                                        result: "success", error: nil)
+                                } catch { recordAuditError(error) }
+                            } else {
+                                outcomes[item.index].error = message
+                                do {
+                                    try writeLog(
+                                        operationID: item.operationID, phase: "result", target: item.target,
+                                        result: "failed", error: message)
+                                } catch { recordAuditError(error) }
+                            }
                         }
                     }
                 }

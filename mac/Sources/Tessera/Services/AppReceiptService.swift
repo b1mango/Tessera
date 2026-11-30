@@ -28,7 +28,9 @@ struct HomebrewCaskInfo: Sendable {
     init(
         caskrooms: [URL] = Self.defaultCaskrooms,
         applicationsRoot: URL = URL(fileURLWithPath: "/Applications"),
-        canReadPath: (@Sendable (String, String) -> Bool)? = nil
+        canReadPath: (@Sendable (String, String) -> Bool)? = nil,
+        canInspectTarget: (@Sendable (String) -> Bool)? = nil,
+        resolveTargetPaths: Bool = true
     ) {
         let fm = FileManager.default
         let defaultAppsDir = applicationsRoot.standardizedFileURL.path
@@ -135,10 +137,16 @@ struct HomebrewCaskInfo: Sendable {
                         isMultiApp: isMultiApp,
                         isVerifiedInstallPath: true
                     )
-                    add(name: staged.lastPathComponent, paths: [staged], entry: entry)
+                    add(
+                        name: staged.lastPathComponent,
+                        paths: resolveTargetPaths ? [staged] : [],
+                        entry: entry,
+                        canInspectTarget: canInspectTarget
+                    )
                 }
                 for item in metadataApps {
                     artifactNames.insert(item.name)
+                    guard resolveTargetPaths else { continue }
                     if let verifiedPath = item.verifiedPath {
                         let entry = Entry(
                             token: token,
@@ -146,7 +154,12 @@ struct HomebrewCaskInfo: Sendable {
                             isMultiApp: isMultiApp,
                             isVerifiedInstallPath: true
                         )
-                        add(name: item.name, paths: [verifiedPath], entry: entry)
+                        add(
+                            name: item.name,
+                            paths: [verifiedPath],
+                            entry: entry,
+                            canInspectTarget: canInspectTarget
+                        )
                     } else {
                         // Record for display/source classification under defaultAppsDir ONLY
                         // as `isVerifiedInstallPath: false` so `brew uninstall --cask` is NOT offered.
@@ -159,7 +172,12 @@ struct HomebrewCaskInfo: Sendable {
                             isMultiApp: isMultiApp,
                             isVerifiedInstallPath: false
                         )
-                        add(name: item.name, paths: [fallback], entry: entry)
+                        add(
+                            name: item.name,
+                            paths: [fallback],
+                            entry: entry,
+                            canInspectTarget: canInspectTarget
+                        )
                     }
                 }
             }
@@ -194,16 +212,23 @@ struct HomebrewCaskInfo: Sendable {
         return (source, nil)
     }
 
-    private mutating func add(name: String, paths: [URL], entry: Entry) {
+    private mutating func add(
+        name: String,
+        paths: [URL],
+        entry: Entry,
+        canInspectTarget: (@Sendable (String) -> Bool)? = nil
+    ) {
         guard name.lowercased().hasSuffix(".app") else { return }
         artifactNames.insert(name)
         for path in paths {
             let std = path.standardizedFileURL.path
             entriesByPath[std, default: []].insert(entry)
-            let resolved = path.resolvingSymlinksInPath().standardizedFileURL.path
-            entriesByPath[resolved, default: []].insert(entry)
-            let canonical = CoreTree.canonicalPath(std)
-            entriesByPath[canonical, default: []].insert(entry)
+            if canInspectTarget?(std) ?? true {
+                let resolved = path.resolvingSymlinksInPath().standardizedFileURL.path
+                entriesByPath[resolved, default: []].insert(entry)
+                let canonical = CoreTree.canonicalPath(std)
+                entriesByPath[canonical, default: []].insert(entry)
+            }
         }
     }
 

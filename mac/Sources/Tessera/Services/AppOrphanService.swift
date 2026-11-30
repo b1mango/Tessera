@@ -567,7 +567,8 @@ struct AppOrphanService: Sendable {
                 caskrooms: readableCaskrooms,
                 canReadPath: { itemPath, rootPath in
                     paths.canInspect(itemPath) && paths.isUnredirected(itemPath, under: rootPath)
-                }
+                },
+                resolveTargetPaths: false
             )
             owners.brewNames.formUnion(caskInfo.appNames.map(Ownership.normalizedName))
         }
@@ -598,46 +599,6 @@ struct AppOrphanService: Sendable {
             }
         }
         return owners
-    }
-
-    /// Re-verifies whether a previously scanned orphan item is still genuinely
-    /// orphaned and eligible for Finder Trash right before execution.
-    func isStillEligibleForTrash(_ item: OrphanItem, installedApps: [AppRecord]) -> Bool {
-        let home = LibraryScanPaths.standardized(home)
-        let systemLibrary = LibraryScanPaths.standardized(systemLibraryRoot)
-        let paths = LibraryScanPaths(home: home, hasFullDiskAccess: hasFullDiskAccess)
-        guard item.canTrash,
-            !paths.isExcludedData(item.path),
-            paths.canInspect(item.path, recursively: true),
-            Self.isTrashableOrphanPath(item.path, kind: item.kind, home: home, systemLibrary: systemLibrary),
-            TrashService.rejection(for: item.url, home: home, selfBundle: selfBundle, auditLogURL: auditLogURL) == nil
-        else { return false }
-        let owners = ownership(installedApps: installedApps, paths: paths)
-        let id = item.identifier.lowercased()
-        if Self.isExcludedIdentifier(id) || owners.matchesIdentifier(id) || owners.matchesNamedIdentifier(id) {
-            return false
-        }
-        let stem = id.hasPrefix("group.") ? String(id.dropFirst("group.".count)) : id
-        let parts = stem.split(separator: ".")
-        let prefixes = parts.count >= 3 ? (3...parts.count).reversed().map { parts.prefix($0).joined(separator: ".") } : []
-        for candidateID in [id] + prefixes {
-            let registered = isBundleIDRegistered?(candidateID) ?? isRegistered(candidateID, paths: paths)
-            if registered { return false }
-        }
-        if item.kind == .zapRule {
-            if owners.matchesName(id) { return false }
-            if let rule = zapCatalog.rules.first(where: { $0.token.caseInsensitiveCompare(id) == .orderedSame }) {
-                let ruleLive = rule.bundleIDs.contains { bid in
-                    let low = bid.lowercased()
-                    return Self.isExcludedIdentifier(low) || owners.matchesIdentifier(low)
-                        || (isBundleIDRegistered?(low) ?? isRegistered(low, paths: paths))
-                } || rule.appNames.contains { name in
-                    owners.matchesName(name) || owners.matchesIdentifier(Self.appNameStem(name))
-                }
-                if ruleLive { return false }
-            }
-        }
-        return true
     }
 
     static func registeredApplicationURLs(for id: String) -> [URL] {
