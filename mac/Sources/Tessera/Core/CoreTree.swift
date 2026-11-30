@@ -119,11 +119,17 @@ final class CoreTree: @unchecked Sendable {
     /// `realpath(3)` when the path exists (`/var` → `/private/var`), otherwise
     /// the standardized path. The core reports canonical root paths.
     static func canonicalPath(_ path: String) -> String {
-        if let resolved = realpath(path, nil) {
-            defer { free(resolved) }
-            return String(cString: resolved)
+        strictCanonicalPath(path) ?? (path as NSString).standardizingPath
+    }
+
+    /// Strict `realpath(3)` resolution that returns `nil` whenever the path cannot
+    /// be resolved (never falling back to an unverified lexical spelling).
+    static func strictCanonicalPath(_ path: String) -> String? {
+        guard !path.isEmpty, !path.utf8.contains(0), let resolved = realpath(path, nil) else {
+            return nil
         }
-        return (path as NSString).standardizingPath
+        defer { free(resolved) }
+        return String(cString: resolved)
     }
 
     /// Finds a node by absolute path (checking custom paths first for synthetic trees).

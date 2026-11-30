@@ -923,8 +923,13 @@ struct TrashService {
     /// Stops every GUI app and helper process belonging to `target`. Always tries
     /// graceful termination (`terminate()` / `SIGTERM`) first; only escalates to
     /// `forceTerminate()` / `SIGKILL` when `forceStop == true` (after explicit
-    /// user confirmation).
-    func stopRunningProcesses(for target: TrashTarget, forceStop: Bool) async -> Bool {
+    /// user confirmation) AND `shouldContinue` still permits the batch.
+    func stopRunningProcesses(
+        for target: TrashTarget,
+        forceStop: Bool,
+        shouldContinue: (@MainActor () -> Bool)? = nil
+    ) async -> Bool {
+        if let shouldContinue, !shouldContinue() { return false }
         let initialApps = Self.runningApplications(for: target)
         let initialPIDs = Self.runningPIDsInsideBundle(of: target)
         guard !initialApps.isEmpty || !initialPIDs.isEmpty else { return true }
@@ -940,10 +945,12 @@ struct TrashService {
         let gracefulDeadline = clock.now.advanced(by: gracefulBudget)
         while clock.now < gracefulDeadline {
             if !Self.isRunning(target) { return true }
+            if let shouldContinue, !shouldContinue() { return false }
             try? await Task.sleep(for: .milliseconds(100))
         }
         if !Self.isRunning(target) { return true }
         guard forceStop else { return false }
+        if let shouldContinue, !shouldContinue() { return false }
 
         // User explicitly confirmed stopping running apps: force-stop stubborn menu-bar/helper processes.
         let remainingApps = Self.runningApplications(for: target)
@@ -957,6 +964,7 @@ struct TrashService {
         let forceDeadline = clock.now.advanced(by: min(quitTimeout, .seconds(2)))
         while clock.now < forceDeadline {
             if !Self.isRunning(target) { return true }
+            if let shouldContinue, !shouldContinue() { return false }
             try? await Task.sleep(for: .milliseconds(100))
         }
         return !Self.isRunning(target)
@@ -1103,12 +1111,28 @@ struct TrashService {
             }
 
             // Ask matching running applications (and bundle helpers) to stop before re-verifying.
-            if Self.isRunning(target), !(await stopRunningProcesses(for: target, forceStop: forceStopRunning)) {
-                let message = L10n.string("trash.error.stillRunning")
+            if Self.isRunning(target),
+                !(await stopRunningProcesses(for: target, forceStop: forceStopRunning, shouldContinue: shouldContinue))
+            {
+                let message =
+                    (shouldContinue != nil && !shouldContinue!())
+                    ? L10n.string("trash.error.permissionChanged")
+                    : L10n.string("trash.error.stillRunning")
                 outcomes[index].error = message
                 do {
                     try writeLog(
-                        operationID: operationID, phase: "result", target: target, result: "failed",
+                        operationID: operationID, phase: "result", target: target,
+                        result: (shouldContinue != nil && !shouldContinue!()) ? "rejected" : "failed",
+                        error: message)
+                } catch { recordAuditError(error) }
+                continue
+            }
+            if let shouldContinue, !shouldContinue() {
+                let message = L10n.string("trash.error.permissionChanged")
+                outcomes[index].error = message
+                do {
+                    try writeLog(
+                        operationID: operationID, phase: "result", target: target, result: "rejected",
                         error: message)
                 } catch { recordAuditError(error) }
                 continue

@@ -242,6 +242,9 @@ final class SpaceModel {
     /// Monotonic generation bumped on every effective FDA permission transition so
     /// in-flight destructive batches never continue across a revocation/re-grant cycle.
     @ObservationIgnored private var fdaEpoch: UInt64 = 0
+    /// Whether the currently loaded/scanning location (including any symlink-resolved
+    /// canonical root returned by Rust) lies inside or intersects a protected location.
+    @ObservationIgnored private var currentRootRequiresFDA = false
     @ObservationIgnored private var activated = false
 
     init(defaults: UserDefaults = .standard, trashService: TrashService = TrashService()) {
@@ -296,6 +299,30 @@ final class SpaceModel {
 
     var isAwaitingAccess: Bool { phase == .awaitingAccess }
 
+    /// True if `location` OR its resolved canonical scan root (e.g. a symlink such as
+    /// `~/code -> ~/Documents` resolved by Rust's scanner) requires Full Disk Access.
+    private static func locationOrCanonicalRequiresFDA(
+        _ location: SpaceLocation,
+        canonicalRoot: String?,
+        home: String
+    ) -> Bool {
+        if requiresFullDiskAccess(location, userInitiated: false) { return true }
+        let scanPaths = LibraryScanPaths(home: home, hasFullDiskAccess: false)
+        if let requested = location.path {
+            if ProtectedLocations.intersects(requested, home: home) { return true }
+            if !scanPaths.canInspect(requested, recursively: true) { return true }
+            if let resolved = CoreTree.strictCanonicalPath(requested),
+                ProtectedLocations.intersects(resolved, home: home)
+            {
+                return true
+            }
+        }
+        if let canonicalRoot, ProtectedLocations.intersects(canonicalRoot, home: home) {
+            return true
+        }
+        return false
+    }
+
     /// Receives each Full Disk Access probe. Once access appears while the
     /// guide is showing, the held-back location starts loading at once.
     /// Conversely, if access is revoked while protected data is displayed,
@@ -315,7 +342,10 @@ final class SpaceModel {
             }
         } else if granted == false {
             if viewMode == .folders {
-                let locationProtected = Self.requiresFullDiskAccess(location, userInitiated: false)
+                let locationProtected =
+                    currentRootRequiresFDA
+                    || Self.locationOrCanonicalRequiresFDA(
+                        location, canonicalRoot: tree?.rootPath, home: trashService.home)
                 let hadVisibleProtectedState =
                     hasTree || selectedDetail != nil || focusDetail != nil || !suggestions.isEmpty || check != nil
                 if locationProtected && (hadVisibleProtectedState || phase != .awaitingAccess) {
@@ -346,6 +376,7 @@ final class SpaceModel {
         cacheDate = nil
         lastRefresh = nil
         pendingRevealPath = nil
+        currentRootRequiresFDA = false
     }
 
     private func scrubProtectedMarksIfNeeded() {
@@ -539,8 +570,16 @@ final class SpaceModel {
         progress = nil
         isFromCache = false
         cacheDate = nil
+        currentRootRequiresFDA = Self.locationOrCanonicalRequiresFDA(
+            location,
+            canonicalRoot: location.path.flatMap(CoreTree.strictCanonicalPath),
+            home: trashService.home
+        )
 
-        if fullDiskAccess != true, Self.requiresFullDiskAccess(location, userInitiated: userInitiated) {
+        if fullDiskAccess != true,
+            Self.requiresFullDiskAccess(location, userInitiated: userInitiated)
+                || (!userInitiated && currentRootRequiresFDA)
+        {
             phase = .awaitingAccess
             return
         }
@@ -744,6 +783,11 @@ final class SpaceModel {
 
     /// Replaces the snapshot and re-resolves focus and selection by path.
     func install(_ tree: CoreTree) {
+        if viewMode == .folders,
+            Self.locationOrCanonicalRequiresFDA(location, canonicalRoot: tree.rootPath, home: trashService.home)
+        {
+            currentRootRequiresFDA = true
+        }
         self.tree = tree
         treeVersion += 1
         // Drop previous snapshot's search hits immediately so stale node IDs cannot be clicked.

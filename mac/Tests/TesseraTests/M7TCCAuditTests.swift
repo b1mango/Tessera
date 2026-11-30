@@ -1247,6 +1247,27 @@ struct M7TCCAuditTests {
             Issue.record("Expected test files in scanned tree")
         }
 
+        // Verify a symlink alias pointing into a protected location (e.g. `Alias -> Home/Documents`)
+        // is detected as protected and scrubbed cleanly on FDA revocation.
+        let aliasToDocs = fixture.url("AliasToDocs")
+        try FileManager.default.createSymbolicLink(at: aliasToDocs, withDestinationURL: docsDir)
+        let aliasSpace = SpaceModel(
+            defaults: UserDefaults(suiteName: "tessera.m7.alias.\(UUID().uuidString)")!,
+            trashService: TrashService(
+                log: OperationLog(directory: fixture.url("LogsAliasSpace")),
+                home: fixture.url("Home").path,
+                selfBundle: fixture.url("Self/Tessera.app")
+            )
+        )
+        aliasSpace.updateFullDiskAccess(true)
+        aliasSpace.load(.folder(aliasToDocs.path), userInitiated: true)
+        for _ in 0..<200 where aliasSpace.phase != .ready {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(aliasSpace.phase == .ready && aliasSpace.tree != nil)
+        aliasSpace.updateFullDiskAccess(false)
+        #expect(aliasSpace.phase == .awaitingAccess && aliasSpace.tree == nil)
+
         // Verify an earlier whole-service `SystemPolicyAllFiles` reset completing after a
         // `false -> true` FDA flicker cancels any newly-opened confirmation sheet.
         final class FlickerGate: @unchecked Sendable {

@@ -403,13 +403,19 @@ struct TCCAuditService: Sendable {
                 sawUnverified = true
                 continue
             }
-            if Self.isConfirmedSystemTrash(stdPath, home: home, mountedRoots: mountedRoots) { continue }
-            let canonical = CoreTree.canonicalPath(stdPath)
+            if Self.isConfirmedSystemTrash(stdPath, home: home, mountedRoots: mountedRoots, scanPaths: paths) { continue }
+            guard let canonical = CoreTree.strictCanonicalPath(stdPath) else {
+                if case .absent = FileIdentity.probe(atPath: stdPath) { continue }
+                sawUnverified = true
+                continue
+            }
             guard paths.canInspect(canonical) else {
                 sawUnverified = true
                 continue
             }
-            if Self.isConfirmedSystemTrash(canonical, home: home, mountedRoots: mountedRoots) { continue }
+            if Self.isConfirmedSystemTrash(canonical, home: home, mountedRoots: mountedRoots, scanPaths: paths) {
+                continue
+            }
             switch Self.pathStatus(stdPath, paths: paths, mountedRoots: mountedRoots) {
             case .installed: return .installed
             case .unverified: sawUnverified = true
@@ -445,80 +451,116 @@ struct TCCAuditService: Sendable {
         return roots
     }
 
-    /// Returns true ONLY when `candidatePath` is inside a real, symlink-free
-    /// directory verified at `trashRoot` without any symlink escaping `trashRoot`.
-    private static func isInsideVerifiedRealDirectory(_ candidatePath: String, root trashRoot: String) -> Bool {
-        let rootFD = SystemStatusService.openNoFollow(path: trashRoot, expectDirectory: true)
-        guard rootFD >= 0 else { return false }
-        var rootStat = stat()
-        let okRoot = fstat(rootFD, &rootStat) == 0 && (rootStat.st_mode & S_IFMT) == S_IFDIR
-        close(rootFD)
-        guard okRoot else { return false }
-
+    /// Returns true ONLY when `candidatePath` lexically lies under `trashRoot`,
+    /// `trashRoot` is a verified symlink-free directory opened with `openNoFollow`,
+    /// every relative component below the pinned `rootFD` has no symlinks (using
+    /// relative `openat`/`fstatat` on `rootFD`), and `trashRoot` still resolves
+    /// to the exact same `(dev, ino)` right before granting exemption.
+    private static func isInsideVerifiedRealDirectory(
+        _ stdCandidate: String,
+        root trashRoot: String,
+        scanPaths: LibraryScanPaths?
+    ) -> Bool {
         let stdRoot = LibraryScanPaths.standardized(trashRoot)
-        let stdCandidate = LibraryScanPaths.standardized(candidatePath)
-        guard stdCandidate != stdRoot else { return false }
+        let prefix = stdRoot == "/" ? "/" : stdRoot + "/"
+        // Pure lexical pre-filter BEFORE any filesystem probe: never touch unrelated roots/volumes.
+        let relative: String
+        if stdCandidate.hasPrefix(prefix) {
+            relative = String(stdCandidate.dropFirst(prefix.count))
+        } else if let canonRoot = CoreTree.strictCanonicalPath(stdRoot) {
+            let canonPrefix = canonRoot == "/" ? "/" : canonRoot + "/"
+            guard stdCandidate.hasPrefix(canonPrefix) else { return false }
+            relative = String(stdCandidate.dropFirst(canonPrefix.count))
+        } else {
+            return false
+        }
+        let components = relative.split(separator: "/", omittingEmptySubsequences: false)
+        guard !components.isEmpty,
+            components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
+        else { return false }
 
-        // Ensure candidate lies under the verified trash root (checking both lexical
-        // containment and real ancestor identity so case-sensitive volumes never alias).
-        let canonicalRoot = CoreTree.canonicalPath(stdRoot)
-        let canonicalCandidate = CoreTree.canonicalPath(stdCandidate)
-        guard canonicalCandidate.hasPrefix(canonicalRoot == "/" ? "/" : canonicalRoot + "/") else {
+        // Respect FDA/protected-location policy on the actual Trash root we are about to open.
+        if let scanPaths, !scanPaths.canInspect(stdRoot) {
             return false
         }
 
-        // Walk each intermediate component strictly below `stdRoot` with `lstat`
-        // to reject any symlink redirecting out of (or within) Trash, and verify the
-        // candidate's parent directory is physically on the same filesystem inside `trashRoot`.
-        let rootPrefix = stdRoot == "/" ? "/" : stdRoot + "/"
-        guard stdCandidate.hasPrefix(rootPrefix) else {
-            // Also accept when `candidatePath` uses the canonical spelling of `stdRoot` (e.g. `/private/var/...`).
-            let canonPrefix = canonicalRoot == "/" ? "/" : canonicalRoot + "/"
-            guard stdCandidate.hasPrefix(canonPrefix) else { return false }
-            let suffix = String(stdCandidate.dropFirst(canonPrefix.count))
-            return hasNoEscapingSymlink(below: canonicalRoot, relative: suffix, expectedCanonicalRoot: canonicalRoot)
-        }
-        let suffix = String(stdCandidate.dropFirst(rootPrefix.count))
-        return hasNoEscapingSymlink(below: stdRoot, relative: suffix, expectedCanonicalRoot: canonicalRoot)
-    }
+        let rootFD = SystemStatusService.openNoFollow(path: stdRoot, expectDirectory: true)
+        guard rootFD >= 0 else { return false }
+        defer { close(rootFD) }
 
-    private static func hasNoEscapingSymlink(below root: String, relative: String, expectedCanonicalRoot: String) -> Bool {
-        let components = relative.split(separator: "/")
-        guard !components.isEmpty else { return false }
-        var cursor = root
-        for component in components {
-            cursor = ZapRuleCatalog.joinPath(cursor, String(component))
+        var initialRootStat = stat()
+        guard fstat(rootFD, &initialRootStat) == 0,
+            (initialRootStat.st_mode & S_IFMT) == S_IFDIR
+        else { return false }
+
+        // Walk relative components strictly through the pinned `rootFD` with `O_NOFOLLOW`.
+        var currentFD = rootFD
+        var ownedFD: Int32 = -1
+        defer { if ownedFD >= 0 { close(ownedFD) } }
+
+        for (index, rawComponent) in components.enumerated() {
+            let component = String(rawComponent)
+            let isLast = (index == components.count - 1)
             var st = stat()
-            if lstat(cursor, &st) == 0 {
-                if (st.st_mode & S_IFMT) == S_IFLNK { return false }
-            } else if errno != ENOENT {
+            if fstatat(currentFD, component, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+                // Only a clean `ENOENT` means no symlink redirect exists along the remaining tail.
+                if errno == ENOENT { break }
                 return false
             }
+            let type = st.st_mode & S_IFMT
+            if type == S_IFLNK { return false }
+            if !isLast {
+                guard type == S_IFDIR else { return false }
+                let nextFD = openat(currentFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard nextFD >= 0 else { return false }
+                if ownedFD >= 0 { close(ownedFD) }
+                ownedFD = nextFD
+                currentFD = nextFD
+            }
         }
-        let canon = CoreTree.canonicalPath(cursor)
-        let prefix = expectedCanonicalRoot == "/" ? "/" : expectedCanonicalRoot + "/"
-        return canon.hasPrefix(prefix)
+
+        // Re-verify that `stdRoot` STILL resolves to the exact same `(dev, ino)` before granting exemption.
+        let verifyFD = SystemStatusService.openNoFollow(path: stdRoot, expectDirectory: true)
+        guard verifyFD >= 0 else { return false }
+        defer { close(verifyFD) }
+        var finalRootStat = stat()
+        guard fstat(verifyFD, &finalRootStat) == 0,
+            (finalRootStat.st_mode & S_IFMT) == S_IFDIR,
+            finalRootStat.st_dev == initialRootStat.st_dev,
+            finalRootStat.st_ino == initialRootStat.st_ino
+        else { return false }
+
+        return true
     }
 
     /// True ONLY when `path` resides strictly inside a verified real macOS system Trash
     /// (`~/.Trash` or `<verified-mounted-root>/.Trashes`) with no symlink redirection.
-    /// Arbitrary directories named `.Trash` (such as `/Applications/.Trash`) and symlinked
-    /// or unverifiable Trash directories are NEVER exempted.
+    /// Pre-filters candidates by path components BEFORE probing any volume so unrelated
+    /// external/network volumes are never touched.
     static func isConfirmedSystemTrash(
         _ path: String,
         home: String = FileManager.default.homeDirectoryForCurrentUser.path,
-        mountedRoots: Set<String>? = currentMountedVolumeRoots()
+        mountedRoots: Set<String>? = currentMountedVolumeRoots(),
+        scanPaths: LibraryScanPaths? = nil
     ) -> Bool {
         let stdPath = LibraryScanPaths.standardized(path)
+        let components = stdPath.split(separator: "/")
+        let hasTrashSegment = components.contains { $0 == ".Trash" || $0 == ".Trashes" }
+        guard hasTrashSegment else { return false }
+
         let stdHome = LibraryScanPaths.standardized(home)
         let userTrash = ZapRuleCatalog.joinPath(stdHome, ".Trash")
-        if isInsideVerifiedRealDirectory(stdPath, root: userTrash) {
+        if stdPath.hasPrefix(userTrash + "/")
+            && isInsideVerifiedRealDirectory(stdPath, root: userTrash, scanPaths: scanPaths)
+        {
             return true
         }
         guard let mountedRoots else { return false }
         for root in mountedRoots {
             let volTrashes = ZapRuleCatalog.joinPath(root, ".Trashes")
-            if isInsideVerifiedRealDirectory(stdPath, root: volTrashes) {
+            let prefix = volTrashes + "/"
+            guard stdPath.hasPrefix(prefix) else { continue }
+            if isInsideVerifiedRealDirectory(stdPath, root: volTrashes, scanPaths: scanPaths) {
                 return true
             }
         }
@@ -1020,49 +1062,88 @@ struct TCCAuditService: Sendable {
         let modified = columns.contains("last_modified") ? "last_modified" : "NULL"
         let indirect = columns.contains("indirect_object_identifier") ? "indirect_object_identifier" : "NULL"
         // Select only fixed, known columns without SQL `ORDER BY` (sort strictly in memory
-        // so SQLite never allocates temporary B-trees or spills to disk).
+        // using exact SQLite `BINARY` raw-byte and nullable-value ordering so SQLite never
+        // allocates temporary B-trees or spills to disk).
         let query = "SELECT service, client, client_type, \(auth), \(modified), \(indirect) FROM access"
-        var rawRows: [(row: Row, rawAuth: Int, rawModified: Int?, rawIndirect: String?)] = []
+        struct SortableRow {
+            let row: Row
+            let serviceBytes: [UInt8]
+            let clientBytes: [UInt8]
+            let rawClientType: Int64?
+            let rawIndirectBytes: [UInt8]?
+            let rawModified: Int64?
+            let rawAuth: Int64?
+        }
+        var rawRows: [SortableRow] = []
         try eachRow(db, query) { statement in
-            guard let service = text(statement, 0), !service.isEmpty,
-                let client = text(statement, 1), !client.isEmpty
+            guard let serviceBytes = rawTextBytes(statement, 0), !serviceBytes.isEmpty,
+                let service = String(bytes: serviceBytes, encoding: .utf8),
+                let clientBytes = rawTextBytes(statement, 1), !clientBytes.isEmpty,
+                let client = String(bytes: clientBytes, encoding: .utf8)
             else { return }
-            let authorization = integer(statement, 3)
+            let rawClientType = integer64(statement, 2)
+            let rawAuth = integer64(statement, 3)
+            let rawModified = integer64(statement, 4)
+            let rawIndirectBytes = rawTextBytes(statement, 5)
+            let rawIndirect = rawIndirectBytes.flatMap { String(bytes: $0, encoding: .utf8) }
+            let authorization = rawAuth.flatMap { Int(exactly: $0) }
             let state: TCCAuthState = switch (modern, authorization) {
             case (true, 2), (false, 1): .allowed
             case (true, 3): .limited
             case (_, 0): .denied
             default: .unknown
             }
-            let modifiedInt = integer(statement, 4)
-            let date = modifiedInt.map { Date(timeIntervalSince1970: Double($0)) }
-            let rawIndirect = text(statement, 5)
+            let date = rawModified.map { Date(timeIntervalSince1970: Double($0)) }
+            let clientTypeInt = rawClientType.flatMap { Int(exactly: $0) } ?? -1
             let row = Row(
-                service: service, client: client, clientType: integer(statement, 2) ?? -1, authState: state,
+                service: service, client: client, clientType: clientTypeInt, authState: state,
                 lastModified: date, indirectObject: rawIndirect == "UNUSED" ? nil : rawIndirect)
-            rawRows.append((row, authorization ?? Int.min, modifiedInt, rawIndirect))
+            rawRows.append(
+                SortableRow(
+                    row: row,
+                    serviceBytes: serviceBytes,
+                    clientBytes: clientBytes,
+                    rawClientType: rawClientType,
+                    rawIndirectBytes: rawIndirectBytes,
+                    rawModified: rawModified,
+                    rawAuth: rawAuth
+                ))
         }
+        func compareOptionalBytes(_ lhs: [UInt8]?, _ rhs: [UInt8]?) -> Int {
+            switch (lhs, rhs) {
+            case (nil, nil): return 0
+            case (nil, .some): return -1
+            case (.some, nil): return 1
+            case (let l?, let r?):
+                if l == r { return 0 }
+                return l.lexicographicallyPrecedes(r) ? -1 : 1
+            }
+        }
+        func compareOptionalInt64(_ lhs: Int64?, _ rhs: Int64?) -> Int {
+            switch (lhs, rhs) {
+            case (nil, nil): return 0
+            case (nil, .some): return -1
+            case (.some, nil): return 1
+            case (let l?, let r?):
+                if l == r { return 0 }
+                return l < r ? -1 : 1
+            }
+        }
+        // Matches SQLite `ORDER BY 1, 2, 3, 6, 5, 4` with BINARY collation and NULLS FIRST.
         rawRows.sort { lhs, rhs in
-            if lhs.row.service != rhs.row.service { return lhs.row.service < rhs.row.service }
-            if lhs.row.client != rhs.row.client { return lhs.row.client < rhs.row.client }
-            if lhs.row.clientType != rhs.row.clientType { return lhs.row.clientType < rhs.row.clientType }
-            if lhs.rawIndirect != rhs.rawIndirect {
-                switch (lhs.rawIndirect, rhs.rawIndirect) {
-                case (nil, .some): return true
-                case (.some, nil): return false
-                case (let l?, let r?): return l < r
-                case (nil, nil): break
-                }
+            if lhs.serviceBytes != rhs.serviceBytes {
+                return lhs.serviceBytes.lexicographicallyPrecedes(rhs.serviceBytes)
             }
-            if lhs.rawModified != rhs.rawModified {
-                switch (lhs.rawModified, rhs.rawModified) {
-                case (nil, .some): return true
-                case (.some, nil): return false
-                case (let l?, let r?): return l < r
-                case (nil, nil): break
-                }
+            if lhs.clientBytes != rhs.clientBytes {
+                return lhs.clientBytes.lexicographicallyPrecedes(rhs.clientBytes)
             }
-            return lhs.rawAuth < rhs.rawAuth
+            let cType = compareOptionalInt64(lhs.rawClientType, rhs.rawClientType)
+            if cType != 0 { return cType < 0 }
+            let cInd = compareOptionalBytes(lhs.rawIndirectBytes, rhs.rawIndirectBytes)
+            if cInd != 0 { return cInd < 0 }
+            let cMod = compareOptionalInt64(lhs.rawModified, rhs.rawModified)
+            if cMod != 0 { return cMod < 0 }
+            return compareOptionalInt64(lhs.rawAuth, rhs.rawAuth) < 0
         }
         return rawRows.map(\.row)
     }
@@ -1081,18 +1162,27 @@ struct TCCAuditService: Sendable {
         }
     }
 
-    private static func text(_ statement: OpaquePointer, _ column: Int32) -> String? {
+    private static func rawTextBytes(_ statement: OpaquePointer, _ column: Int32) -> [UInt8]? {
         guard sqlite3_column_type(statement, column) == SQLITE_TEXT,
             let bytes = sqlite3_column_text(statement, column)
         else { return nil }
-        // Preserve embedded NUL so a malformed client cannot become a valid command operand.
+        // Preserve raw UTF-8 bytes (including embedded NUL) for exact SQLite BINARY ordering.
         let count = Int(sqlite3_column_bytes(statement, column))
-        return String(bytes: UnsafeBufferPointer(start: bytes, count: count), encoding: .utf8)
+        return Array(UnsafeBufferPointer(start: bytes, count: count))
+    }
+
+    private static func text(_ statement: OpaquePointer, _ column: Int32) -> String? {
+        guard let raw = rawTextBytes(statement, column) else { return nil }
+        return String(bytes: raw, encoding: .utf8)
+    }
+
+    private static func integer64(_ statement: OpaquePointer, _ column: Int32) -> Int64? {
+        guard sqlite3_column_type(statement, column) == SQLITE_INTEGER else { return nil }
+        return sqlite3_column_int64(statement, column)
     }
 
     private static func integer(_ statement: OpaquePointer, _ column: Int32) -> Int? {
-        guard sqlite3_column_type(statement, column) == SQLITE_INTEGER else { return nil }
-        return Int(exactly: sqlite3_column_int64(statement, column))
+        integer64(statement, column).flatMap { Int(exactly: $0) }
     }
 }
 
