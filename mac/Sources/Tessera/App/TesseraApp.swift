@@ -88,15 +88,27 @@ struct RootView: View {
             SidebarView(model: model)
                 .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 280)
         } detail: {
-            detail
-                .navigationTitle(model.section.title)
-                .navigationSubtitle(subtitle)
-                .inspector(isPresented: Binding(get: { model.showsInspector }, set: { model.showsInspector = $0 })) {
-                    inspector
-                        .inspectorColumnWidth(min: 260, ideal: 300, max: 420)
-                }
-                .toolbar { toolbar }
+            VStack(spacing: 0) {
+                Divider()
+                detail
+            }
+            .navigationTitle(model.section.title)
+            .navigationSubtitle(subtitle)
         }
+        .inspector(isPresented: Binding(get: { model.showsInspector }, set: { model.showsInspector = $0 })) {
+            VStack(spacing: 0) {
+                Divider()
+                inspector
+            }
+            .inspectorColumnWidth(min: 260, ideal: 300, max: 420)
+        }
+        .toolbar { toolbar }
+        .background(
+            WindowChromeConfigurator(
+                showsInspector: model.showsInspector,
+                section: model.section
+            )
+        )
         .onAppear { model.start() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.system.refresh()
@@ -313,5 +325,58 @@ final class SearchFieldCoordinator: NSObject, NSSearchFieldDelegate {
     func controlTextDidChange(_ notification: Notification) {
         guard let field = notification.object as? NSSearchField else { return }
         text.wrappedValue = field.stringValue
+    }
+}
+
+/// Disables AppKit's automatic titlebar hairline on `NSWindow` and every
+/// `NSSplitViewItem` so macOS 26/27 doesn't draw a 2pt overhang past the
+/// sidebar/detail split divider. A flush SwiftUI `Divider()` takes its place.
+private struct WindowChromeConfigurator: NSViewRepresentable {
+    let showsInspector: Bool
+    let section: AppSection
+
+    func makeNSView(context: Context) -> WindowChromeObserverView {
+        WindowChromeObserverView()
+    }
+
+    func updateNSView(_ nsView: WindowChromeObserverView, context: Context) {
+        nsView.scheduleConfigure()
+    }
+}
+
+private final class WindowChromeObserverView: NSView {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        scheduleConfigure()
+    }
+
+    func scheduleConfigure() {
+        apply()
+        DispatchQueue.main.async { [weak self] in
+            self?.apply()
+        }
+    }
+
+    private func apply() {
+        guard let window else { return }
+        if window.titlebarSeparatorStyle != .none {
+            window.titlebarSeparatorStyle = .none
+        }
+        if let root = window.contentView {
+            Self.disableSplitTitlebarSeparators(in: root)
+        }
+    }
+
+    private static func disableSplitTitlebarSeparators(in view: NSView) {
+        if let splitView = view as? NSSplitView,
+            let controller = splitView.delegate as? NSSplitViewController
+        {
+            for item in controller.splitViewItems where item.titlebarSeparatorStyle != .none {
+                item.titlebarSeparatorStyle = .none
+            }
+        }
+        for subview in view.subviews {
+            disableSplitTitlebarSeparators(in: subview)
+        }
     }
 }
