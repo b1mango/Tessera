@@ -510,6 +510,8 @@
 "tcc.error.databaseFile" = "权限数据库不可用或不是普通文件。";
 "tcc.error.databaseSchema" = "不支持此权限数据库格式。";
 "tcc.error.databaseRead" = "无法读取权限数据库（SQLite 错误 %d）。";
+"tcc.error.databaseBusy" = "权限数据库正在被系统更新，未能获取一致快照，请稍后重试。";
+"tcc.error.externalCopyExists" = "检测到批次外的同名应用副本或无法核实的位置，已跳过重置权限。";
 "tcc.reset.action" = "重置权限：%@";
 "tcc.error.resetService" = "无法重置此权限服务。";
 "tcc.error.resetBundleID" = "应用的 Bundle ID 无效。";
@@ -548,6 +550,7 @@
 "permissions.clientType.binary" = "独立可执行文件";
 "permissions.badge.highRisk" = "高危";
 "permissions.badge.orphan" = "孤儿授权";
+"permissions.badge.unverified" = "无法核实";
 "permissions.badge.orphanCount" = "%@ 孤儿";
 "permissions.badge.dormant" = "高危久未用";
 "permissions.action.openPane" = "系统设置";

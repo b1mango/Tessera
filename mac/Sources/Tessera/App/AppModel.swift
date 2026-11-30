@@ -56,6 +56,14 @@ final class SystemStatusModel {
             self.onFullDiskAccessChange?(result.1)
         }
     }
+
+    /// Synchronously revokes cached Full Disk Access across all sections (e.g.
+    /// right after `tccutil reset SystemPolicyAllFiles`) and schedules a live probe.
+    func invalidateFullDiskAccess() {
+        hasFullDiskAccess = false
+        onFullDiskAccessChange?(false)
+        refresh()
+    }
 }
 
 /// The single source of interface state; each section owns a sub-model.
@@ -122,6 +130,9 @@ final class AppModel {
         }
         maintenance.installedAppsProvider = provider
         permissions.installedAppsProvider = provider
+        permissions.onFullDiskAccessInvalidated = { [weak system] in
+            system?.invalidateFullDiskAccess()
+        }
         apps.onRecordsUpdated = {
             let ready = apps.lastScan != nil && !apps.isLoading
             maintenance.onInstalledAppsUpdated(ready: ready, generation: apps.inventoryGeneration)

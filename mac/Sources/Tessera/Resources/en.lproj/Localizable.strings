@@ -510,6 +510,8 @@
 "tcc.error.databaseFile" = "The permission database is unavailable or is not a regular file.";
 "tcc.error.databaseSchema" = "This permission database format is not supported.";
 "tcc.error.databaseRead" = "Could not read the permission database (SQLite error %d).";
+"tcc.error.databaseBusy" = "The permission database is being updated by the system; please retry shortly.";
+"tcc.error.externalCopyExists" = "Skipped resetting permissions because another registered copy exists outside this batch or could not be verified.";
 "tcc.reset.action" = "Reset permission: %@";
 "tcc.error.resetService" = "This permission service cannot be reset.";
 "tcc.error.resetBundleID" = "The app bundle identifier is invalid.";
@@ -548,6 +550,7 @@
 "permissions.clientType.binary" = "Standalone Binary";
 "permissions.badge.highRisk" = "High Risk";
 "permissions.badge.orphan" = "Orphan";
+"permissions.badge.unverified" = "Unverified";
 "permissions.badge.orphanCount" = "%@ orphan";
 "permissions.badge.dormant" = "High-Risk Unused";
 "permissions.action.openPane" = "System Settings";

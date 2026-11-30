@@ -246,6 +246,8 @@ struct PermissionsView: View {
                     }
                     if entry.isOrphan {
                         permissionBadge(L10n.string("permissions.badge.orphan"), color: .orange)
+                    } else if entry.isUnverified {
+                        permissionBadge(L10n.string("permissions.badge.unverified"), color: .secondary)
                     }
                     if entry.isApple {
                         permissionBadge("Apple", color: .secondary)

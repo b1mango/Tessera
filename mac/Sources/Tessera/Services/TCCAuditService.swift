@@ -93,6 +93,10 @@ struct TCCServiceDescriptor: Sendable, Hashable, Identifiable {
     }
 }
 
+enum TCCClientStatus: String, Sendable, CaseIterable {
+    case installed, orphan, unverified
+}
+
 struct TCCEntry: Sendable, Identifiable, Hashable {
     let id: String
     let scope: TCCDatabaseScope
@@ -106,14 +110,17 @@ struct TCCEntry: Sendable, Identifiable, Hashable {
     let appName: String?
     let appPath: String?
     let appLastUsedDate: Date?
-    let isOrphan: Bool
+    let clientStatus: TCCClientStatus
     let isHighRiskDormant: Bool
     let isApple: Bool
     let isTessera: Bool
 
+    var isOrphan: Bool { clientStatus == .orphan }
+    var isUnverified: Bool { clientStatus == .unverified }
+
     var canResetClient: Bool {
         clientType == 0 && TCCAuditService.validBundleID(client)
-            && !isOrphan && !isApple && !isTessera && descriptor.resetName != nil
+            && clientStatus == .installed && !isApple && !isTessera && descriptor.resetName != nil
     }
 }
 
@@ -171,7 +178,7 @@ struct TCCAuditService: Sendable {
         guard !Task.isCancelled else { return empty }
         let running = Set((runningBundleIDsProvider?() ?? Self.runningBundleIDs(paths: paths)).map { $0.lowercased() })
         let cutoff = scannedAt.addingTimeInterval(-dormantThresholdDays * 86_400)
-        var registrations: [String: Bool] = [:]
+        var registrations: [String: TCCClientStatus] = [:]
         var occurrences: [String: Int] = [:]
         for (scope, row) in rows {
             guard !Task.isCancelled else { return empty }
@@ -185,26 +192,45 @@ struct TCCAuditService: Sendable {
             let isApple = Self.isAppleClient(row.client, appIsApple: app?.installed?.isApple == true)
                 || Self.isAppleClient(app?.bundleID ?? "", appIsApple: false)
             let isTessera = Self.isTesseraClient(row.client) || Self.isTesseraClient(app?.bundleID ?? "")
-            let isOrphan: Bool
+            let isRunning =
+                running.contains(key)
+                || (app.map { running.contains($0.bundleID.lowercased()) } ?? false)
+            let clientStatus: TCCClientStatus
             switch row.clientType {
             case 0:
-                if isApple || isTessera || app != nil || running.contains(key) {
-                    isOrphan = false
-                } else if let registered = registrations[key] {
-                    isOrphan = !registered
+                if isApple || isTessera || app != nil || isRunning {
+                    clientStatus = .installed
+                } else if let cached = registrations[key] {
+                    clientStatus = cached
                 } else {
-                    let registered = isRegistered(row.client, paths: registrationPaths)
-                    registrations[key] = registered
-                    isOrphan = !registered
+                    let status = registrationStatus(row.client, paths: registrationPaths)
+                    registrations[key] = status
+                    clientStatus = status
                 }
             case 1:
-                isOrphan = Self.isMissingPath(row.client, paths: paths)
+                if isApple || isTessera {
+                    // Never classify Apple/system or Tessera binaries as orphans (even if relocated).
+                    clientStatus = Self.pathStatus(row.client, paths: paths) == .installed ? .installed : .unverified
+                } else {
+                    clientStatus = Self.pathStatus(row.client, paths: paths)
+                }
             default:
-                // A new client type cannot be checked reliably or reset by bundle ID.
-                isOrphan = false
+                // Unknown client types cannot be reliably verified or reset by bundle ID.
+                clientStatus = .unverified
             }
-            let dormant = descriptor.isHighRisk && row.authState == .allowed && !isOrphan && !isApple && !isTessera
-                && (app?.installed.map { $0.lastUsedDate.map { $0 < cutoff } ?? true } ?? false)
+            // Only flag as high-risk dormant when we have an explicit Spotlight lastUsedDate
+            // older than the cutoff AND the app is NOT currently running.
+            let dormant: Bool = {
+                guard descriptor.isHighRisk,
+                    row.authState == .allowed,
+                    clientStatus == .installed,
+                    !isApple,
+                    !isTessera,
+                    !isRunning,
+                    let lastUsed = app?.installed?.lastUsedDate
+                else { return false }
+                return lastUsed < cutoff
+            }()
             // Scope and indirect target distinguish independent Apple Events grants.
             // Length-prefix fields keep delimiters in clients/targets from colliding.
             let identity = [scope.rawValue, row.service, row.client, String(row.clientType), row.indirectObject ?? ""]
@@ -216,7 +242,7 @@ struct TCCAuditService: Sendable {
                 client: row.client, clientType: row.clientType, authState: row.authState,
                 lastModified: row.lastModified, indirectObject: row.indirectObject, appName: app?.name,
                 appPath: app?.path, appLastUsedDate: app?.installed?.lastUsedDate,
-                isOrphan: isOrphan, isHighRiskDormant: dormant, isApple: isApple, isTessera: isTessera))
+                clientStatus: clientStatus, isHighRiskDormant: dormant, isApple: isApple, isTessera: isTessera))
         }
         guard !Task.isCancelled else { return empty }
         let titles = Dictionary(
@@ -240,8 +266,11 @@ struct TCCAuditService: Sendable {
     }
 
     static func validBundleID(_ value: String) -> Bool {
-        value.contains(".") && !value.contains("..") && !value.hasPrefix("-")
-            && value.wholeMatch(of: #/[A-Za-z0-9._-]+/#) != nil
+        guard !value.isEmpty, !value.hasPrefix("-"),
+            value.wholeMatch(of: #/[A-Za-z0-9._-]+/#) != nil
+        else { return false }
+        let segments = value.split(separator: ".", omittingEmptySubsequences: false)
+        return segments.count >= 2 && segments.allSatisfy { !$0.isEmpty }
     }
 
     static func isAppleClient(_ client: String, appIsApple: Bool) -> Bool {
@@ -347,26 +376,55 @@ struct TCCAuditService: Sendable {
         return ids
     }
 
-    private func isRegistered(_ bundleID: String, paths: LibraryScanPaths) -> Bool {
-        guard Self.validBundleID(bundleID) else { return false }
-        if let isBundleIDRegistered { return isBundleIDRegistered(bundleID) }
-        return registeredApplicationURLsProvider(bundleID).contains { url in
-            guard !Task.isCancelled, url.isFileURL, !Self.isInTrash(url.standardizedFileURL.path) else { return false }
-            guard paths.canInspect(url.path) else { return true }
-            guard !Self.isInTrash(CoreTree.canonicalPath(url.path)) else { return false }
-            return !Self.isMissingPath(url.path, paths: paths)
+    private func registrationStatus(_ bundleID: String, paths: LibraryScanPaths) -> TCCClientStatus {
+        guard Self.validBundleID(bundleID) else { return .unverified }
+        if let isBundleIDRegistered { return isBundleIDRegistered(bundleID) ? .installed : .orphan }
+        var sawUnverified = false
+        for url in registeredApplicationURLsProvider(bundleID) {
+            if Task.isCancelled { return .unverified }
+            guard url.isFileURL else { continue }
+            let stdPath = LibraryScanPaths.standardized(url.path)
+            if Self.isInTrash(stdPath) { continue }
+            if Self.isOnUnmountedVolume(stdPath) {
+                sawUnverified = true
+                continue
+            }
+            guard paths.canInspect(stdPath) else {
+                sawUnverified = true
+                continue
+            }
+            if Self.isInTrash(CoreTree.canonicalPath(stdPath)) { continue }
+            switch Self.pathStatus(stdPath, paths: paths) {
+            case .installed: return .installed
+            case .unverified: sawUnverified = true
+            case .orphan: continue
+            }
         }
+        return sawUnverified ? .unverified : .orphan
     }
 
     private static func isInTrash(_ path: String) -> Bool {
         path.split(separator: "/").contains { [".trash", ".trashes"].contains($0.lowercased()) }
     }
 
-    private static func isMissingPath(_ path: String, paths: LibraryScanPaths) -> Bool {
-        guard paths.canInspect(path) else { return false }
+    static func isOnUnmountedVolume(_ path: String) -> Bool {
+        let std = LibraryScanPaths.standardized(path)
+        let parts = std.split(separator: "/")
+        guard parts.count >= 2, parts[0].lowercased() == "volumes" else { return false }
+        let mountRoot = "/Volumes/" + String(parts[1])
         var info = stat()
-        guard stat(path, &info) != 0 else { return false }
-        return errno == ENOENT || errno == ENOTDIR
+        return stat(mountRoot, &info) != 0
+    }
+
+    private static func pathStatus(_ path: String, paths: LibraryScanPaths) -> TCCClientStatus {
+        guard path.hasPrefix("/") else { return .unverified }
+        let std = LibraryScanPaths.standardized(path)
+        if isOnUnmountedVolume(std) { return .unverified }
+        guard paths.canInspect(std) else { return .unverified }
+        var info = stat()
+        if stat(std, &info) == 0 { return .installed }
+        let err = errno
+        return (err == ENOENT || err == ENOTDIR) ? .orphan : .unverified
     }
 
     private struct Row {
@@ -379,42 +437,168 @@ struct TCCAuditService: Sendable {
     }
 
     private enum DatabaseError: LocalizedError {
-        case invalidFile, unsupportedSchema, sqlite(Int32)
+        case invalidFile, unsupportedSchema, concurrentModification, sqlite(Int32)
 
         var errorDescription: String? {
             switch self {
             case .invalidFile: L10n.string("tcc.error.databaseFile")
             case .unsupportedSchema: L10n.string("tcc.error.databaseSchema")
+            case .concurrentModification: L10n.string("tcc.error.databaseBusy")
             case .sqlite(let code): L10n.format("tcc.error.databaseRead", Int(code))
             }
         }
     }
 
-    private static func readDatabase(at path: String) throws -> [Row] {
-        do {
-            return try readDatabase(at: path, immutable: false)
-        } catch DatabaseError.sqlite(let code) {
-            // A read-only WAL database can need a writable -shm file. An immutable
-            // connection can read a checkpointed snapshot without that file.
-            guard !Task.isCancelled, [SQLITE_CANTOPEN, SQLITE_READONLY, SQLITE_IOERR].contains(code & 0xff) else {
-                throw DatabaseError.sqlite(code)
-            }
-            return try readDatabase(at: path, immutable: true)
+    private struct FileFingerprint: Equatable {
+        var dev: dev_t
+        var ino: ino_t
+        var size: off_t
+        var mtimeSec: Int
+        var mtimeNsec: Int
+
+        init(_ st: stat) {
+            dev = st.st_dev
+            ino = st.st_ino
+            size = st.st_size
+            mtimeSec = st.st_mtimespec.tv_sec
+            mtimeNsec = st.st_mtimespec.tv_nsec
         }
     }
 
-    private static func readDatabase(at path: String, immutable: Bool) throws -> [Row] {
+    /// Copies a regular non-symlink file strictly via `open(O_RDONLY | O_NOFOLLOW)`
+    /// into a private staging path, returning its before/after `fstat` fingerprints.
+    private static func copyRegularFileReadOnly(
+        from sourcePath: String,
+        to destinationURL: URL
+    ) throws -> (before: FileFingerprint, after: FileFingerprint) {
+        let fd = open(sourcePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw DatabaseError.invalidFile }
+        defer { close(fd) }
+        var beforeStat = stat()
+        guard fstat(fd, &beforeStat) == 0, beforeStat.st_mode & S_IFMT == S_IFREG else {
+            throw DatabaseError.invalidFile
+        }
+        let dstFD = open(destinationURL.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard dstFD >= 0 else { throw DatabaseError.sqlite(SQLITE_CANTOPEN) }
+        defer { close(dstFD) }
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            try Task.checkCancellation()
+            let n = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw DatabaseError.sqlite(SQLITE_IOERR)
+            }
+            if n == 0 { break }
+            var written = 0
+            while written < n {
+                let w = buffer.withUnsafeBytes { raw in
+                    Darwin.write(dstFD, raw.baseAddress!.advanced(by: written), n - written)
+                }
+                if w < 0 {
+                    if errno == EINTR { continue }
+                    throw DatabaseError.sqlite(SQLITE_IOERR)
+                }
+                written += w
+            }
+        }
+        var afterStat = stat()
+        guard fstat(fd, &afterStat) == 0 else { throw DatabaseError.sqlite(SQLITE_IOERR) }
+        return (FileFingerprint(beforeStat), FileFingerprint(afterStat))
+    }
+
+    /// Reads a TCC database strictly WITHOUT ever opening or writing inside its
+    /// source directory: copies `TCC.db` (plus `TCC.db-wal` when present) via
+    /// `open(O_RDONLY | O_NOFOLLOW)` into a private `0700` temp snapshot, verifies
+    /// before/after `fstat` stability so concurrent `tccd` writes are never read
+    /// inconsistently, and queries only the private snapshot.
+    private static func readDatabase(at path: String) throws -> [Row] {
         try Task.checkCancellation()
         guard path.hasPrefix("/"), !path.utf8.contains(0),
             let info = LibraryScanPaths.metadata(path), info.st_mode & S_IFMT == S_IFREG
         else { throw DatabaseError.invalidFile }
 
+        let rawTempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tessera-tcc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rawTempDir, withIntermediateDirectories: true)
+        _ = chmod(rawTempDir.path, 0o700)
+        // Canonicalize tempDir (resolving `/var` -> `/private/var`) so SQLite's
+        // `SQLITE_OPEN_NOFOLLOW` never rejects the staging path on macOS.
+        let tempDir = URL(fileURLWithPath: CoreTree.canonicalPath(rawTempDir.path), isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let walSource = path + "-wal"
+        let journalSource = path + "-journal"
+        let snapshotDB = tempDir.appendingPathComponent("TCC.db")
+        let snapshotWAL = tempDir.appendingPathComponent("TCC.db-wal")
+
+        var hasWAL = false
+        var stable = false
+        for _ in 0..<3 {
+            try Task.checkCancellation()
+            try? FileManager.default.removeItem(at: snapshotDB)
+            try? FileManager.default.removeItem(at: snapshotWAL)
+            hasWAL = false
+
+            // Reject symlinked rollback journals and treat active non-empty journals as busy.
+            var rawJournal = stat()
+            if lstat(journalSource, &rawJournal) == 0 {
+                if (rawJournal.st_mode & S_IFMT) == S_IFLNK { throw DatabaseError.invalidFile }
+                if rawJournal.st_size > 0 { continue }
+            }
+
+            let dbFP = try copyRegularFileReadOnly(from: path, to: snapshotDB)
+            var walBefore: FileFingerprint?
+            var walAfter: FileFingerprint?
+            if let walInfo = LibraryScanPaths.metadata(walSource), walInfo.st_mode & S_IFMT == S_IFREG {
+                let walFP = try copyRegularFileReadOnly(from: walSource, to: snapshotWAL)
+                walBefore = walFP.before
+                walAfter = walFP.after
+                hasWAL = walFP.after.size > 0
+            } else {
+                // Reject if a symlinked -wal exists at source so we never follow it.
+                var rawWal = stat()
+                if lstat(walSource, &rawWal) == 0 && (rawWal.st_mode & S_IFMT) == S_IFLNK {
+                    throw DatabaseError.invalidFile
+                }
+            }
+            // Re-check source DB, WAL, and journal AFTER copying to verify snapshot consistency.
+            var postDB = stat()
+            guard lstat(path, &postDB) == 0 else { throw DatabaseError.invalidFile }
+            let dbStable = dbFP.before == dbFP.after && FileFingerprint(postDB) == dbFP.before
+            let walStable: Bool = {
+                if let walBefore, let walAfter {
+                    var postWAL = stat()
+                    guard lstat(walSource, &postWAL) == 0 else { return false }
+                    return walBefore == walAfter && FileFingerprint(postWAL) == walBefore
+                } else {
+                    var postWAL = stat()
+                    return lstat(walSource, &postWAL) != 0
+                }
+            }()
+            var postJournal = stat()
+            let journalQuiet = lstat(journalSource, &postJournal) != 0 || postJournal.st_size == 0
+            if dbStable && walStable && journalQuiet {
+                stable = true
+                break
+            }
+        }
+        guard stable else { throw DatabaseError.concurrentModification }
+
+        // Static non-WAL snapshot: open strictly with `immutable=1`.
+        // Copied WAL snapshot: open inside our private temp dir so SQLite recovers
+        // committed WAL frames locally without ever touching the real TCC directory.
+        return try readSnapshotDatabase(at: snapshotDB.path, immutable: !hasWAL)
+    }
+
+    private static func readSnapshotDatabase(at path: String, immutable: Bool) throws -> [Row] {
+        try Task.checkCancellation()
         var db: OpaquePointer?
         var flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW
         let filename: String
         if immutable {
             flags |= SQLITE_OPEN_URI
-            filename = URL(fileURLWithPath: path).absoluteString + "?mode=ro&immutable=1"
+            filename = URL(fileURLWithPath: path, isDirectory: false).absoluteString + "?mode=ro&immutable=1"
         } else {
             filename = path
         }

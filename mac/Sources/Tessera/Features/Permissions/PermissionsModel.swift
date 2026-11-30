@@ -78,6 +78,9 @@ final class PermissionsModel {
     @ObservationIgnored let auditService: TCCAuditService
     @ObservationIgnored let resetService: TCCResetService
     @ObservationIgnored var installedAppsProvider: (@MainActor () -> (records: [AppRecord], ready: Bool, generation: UInt64))?
+    /// Invoked immediately after a whole-service `SystemPolicyAllFiles` reset succeeds
+    /// so `SystemStatusModel` re-probes FDA right away without waiting for window activation.
+    @ObservationIgnored var onFullDiskAccessInvalidated: (@MainActor () -> Void)?
 
     @ObservationIgnored private var fdaEpoch: UInt64 = 0
     @ObservationIgnored private var activeResetID: UInt64 = 0
@@ -302,6 +305,7 @@ final class PermissionsModel {
         let resetID = activeResetID
         isExecutingReset = true
 
+        let resetTargetService: String?
         let result: CommandActionResult
         switch sheet {
         case .confirmResetApp(let entry):
@@ -310,6 +314,7 @@ final class PermissionsModel {
                 activeSheet = nil
                 return
             }
+            resetTargetService = nil
             result = await resetService.resetAppPermission(service: service, bundleID: entry.client)
         case .confirmResetWholeService(let descriptor, _, _):
             guard let service = descriptor.resetName else {
@@ -317,6 +322,7 @@ final class PermissionsModel {
                 activeSheet = nil
                 return
             }
+            resetTargetService = service
             result = await resetService.resetWholeService(service)
         case .result:
             isExecutingReset = false
@@ -332,6 +338,25 @@ final class PermissionsModel {
             return
         }
         isExecutingReset = false
+
+        // Whole-service `SystemPolicyAllFiles` reset revokes Tessera's own Full Disk Access:
+        // immediately invalidate FDA, cancel scans, scrub all protected TCC data, and trigger
+        // a fresh live FDA probe instead of rescanning with stale `fullDiskAccess == true`.
+        if resetTargetService == "SystemPolicyAllFiles" && result.succeeded {
+            fdaEpoch &+= 1
+            scanTask?.cancel()
+            scanTask = nil
+            pendingScanWhenReady = false
+            isScanning = false
+            hasScanned = false
+            fullDiskAccess = false
+            report = TCCAuditReport(requiresFullDiskAccess: true)
+            selectedEntryID = nil
+            activeSheet = .result(result)
+            onFullDiskAccessInvalidated?()
+            return
+        }
+
         activeSheet = .result(result)
         if result.succeeded && fullDiskAccess == true {
             scan()

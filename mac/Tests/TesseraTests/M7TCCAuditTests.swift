@@ -245,9 +245,13 @@ struct M7TCCAuditTests {
         let badApple = await resetService.resetAppPermission(service: "Camera", bundleID: "com.apple.Safari")
         let badTessera = await resetService.resetAppPermission(service: "SystemPolicyAllFiles", bundleID: "com.b1mango.tessera")
         let badID = await resetService.resetAppPermission(service: "Camera", bundleID: "-evil..id")
+        let badDot = await resetService.resetAppPermission(service: "Camera", bundleID: ".")
+        let badLeadingDot = await resetService.resetAppPermission(service: "Camera", bundleID: ".vendor")
+        let badTrailingDot = await resetService.resetAppPermission(service: "Camera", bundleID: "vendor.")
         let badSvc = await resetService.resetAppPermission(service: "NotAService", bundleID: "com.vendor.cam")
         let badWholeAll = await resetService.resetWholeService("All")
         #expect(!badApple.succeeded && !badTessera.succeeded && !badID.succeeded && !badSvc.succeeded && !badWholeAll.succeeded)
+        #expect(!badDot.succeeded && !badLeadingDot.succeeded && !badTrailingDot.succeeded)
 
         #expect(recorded.all.count == 3)
         #expect(recorded.all[0].1 == ["reset", "Camera", "com.vendor.cam"])
@@ -405,5 +409,208 @@ struct M7TCCAuditTests {
         #expect(tccIndex < firstTrashIndex)
         #expect(sequence[tccIndex].1 == ["reset", "All", "com.vendor.unique"])
         #expect(apps.lastTCCResetResults.count == 1 && apps.lastTCCResetResults[0].succeeded)
+    }
+
+    @MainActor
+    @Test func hardeningZeroSidecarsUnverifiedDormantExternalCopyFDASelfResetAndMidRunRevoke() async throws {
+        let fixture = try M7Fixture()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let oldDate = now.addingTimeInterval(-45 * 86_400)
+
+        // P1 #4: Registration probes never touch TCC.db.
+        #expect(SystemStatusService.fullDiskAccessRegistrationProbes.allSatisfy { !$0.contains("TCC.db") })
+
+        // P1 #1: Scanning a WAL-mode DB in a writable directory creates ZERO sidecar files in source dir.
+        let srcDir = fixture.url("CleanSourceDir")
+        let dbURL = try fixture.createSQLiteDB(
+            "CleanSourceDir/TCC.db",
+            sql: """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE access (service TEXT, client TEXT, client_type INTEGER, auth_value INTEGER, last_modified INTEGER, indirect_object_identifier TEXT);
+            INSERT INTO access VALUES ('kTCCServiceScreenCapture', 'com.vendor.nilused', 0, 2, 1750000000, 'UNUSED');
+            INSERT INTO access VALUES ('kTCCServiceScreenCapture', 'com.vendor.runningold', 0, 2, 1750000000, 'UNUSED');
+            INSERT INTO access VALUES ('kTCCServiceSystemPolicyDesktopFolder', '/Volumes/TesseraOfflineVol999/tool', 1, 2, 1750000000, 'UNUSED');
+            INSERT INTO access VALUES ('kTCCServiceSystemPolicyDesktopFolder', '/usr/libexec/missing-apple-tool', 1, 2, 1750000000, 'UNUSED');
+            """
+        )
+        // Remove any sidecars created by fixture creation before scanning, then assert scan leaves ZERO sidecars!
+        try? FileManager.default.removeItem(atPath: dbURL.path + "-shm")
+        try? FileManager.default.removeItem(atPath: dbURL.path + "-wal")
+        let nilUsedApp = try fixture.app("Applications/NilUsed.app", id: "com.vendor.nilused", name: "NilUsed", lastUsedDate: nil)
+        let runningOldApp = try fixture.app("Applications/RunningOld.app", id: "com.vendor.runningold", name: "RunningOld", lastUsedDate: oldDate)
+
+        let audit = TCCAuditService(
+            userDatabasePath: dbURL.path,
+            systemDatabasePath: fixture.url("NoSys/TCC.db").path,
+            hasFullDiskAccess: true,
+            systemAppRoots: [],
+            runningBundleIDsProvider: { ["com.vendor.runningold"] },
+            isBundleIDRegistered: { _ in false },
+            now: { now }
+        )
+        let report = audit.scan(installedApps: [nilUsedApp, runningOldApp])
+        #expect(!FileManager.default.fileExists(atPath: dbURL.path + "-shm"))
+        #expect(!FileManager.default.fileExists(atPath: dbURL.path + "-wal"))
+        #expect(report.entries.count == 4)
+
+        // P1 #1b: Active uncheckpointed WAL database in a clean writable dir recovers WAL rows
+        // inside a private temp snapshot while creating ZERO `-shm` file in the source directory.
+        let liveWALDir = fixture.url("LiveWALSource")
+        try FileManager.default.createDirectory(at: liveWALDir, withIntermediateDirectories: true)
+        let liveSrcDB = liveWALDir.appendingPathComponent("TCC.db")
+        var liveWriter: OpaquePointer?
+        #expect(sqlite3_open(liveSrcDB.path, &liveWriter) == SQLITE_OK)
+        #expect(sqlite3_exec(liveWriter, """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE access (service TEXT, client TEXT, client_type INTEGER, auth_value INTEGER, last_modified INTEGER, indirect_object_identifier TEXT);
+            INSERT INTO access VALUES ('kTCCServiceCamera', 'com.vendor.walonly', 0, 2, 1750000000, 'UNUSED');
+            """, nil, nil, nil) == SQLITE_OK)
+        // Copy only TCC.db + TCC.db-wal (no -shm) to a clean writable directory to prove our scan never creates -shm at source.
+        let cleanWALDir = fixture.url("CleanWALOnly")
+        try FileManager.default.createDirectory(at: cleanWALDir, withIntermediateDirectories: true)
+        let cleanWALDB = cleanWALDir.appendingPathComponent("TCC.db")
+        try FileManager.default.copyItem(at: liveSrcDB, to: cleanWALDB)
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: liveSrcDB.path + "-wal"), to: URL(fileURLWithPath: cleanWALDB.path + "-wal"))
+        sqlite3_close(liveWriter)
+        let walAudit = TCCAuditService(
+            userDatabasePath: cleanWALDB.path,
+            systemDatabasePath: fixture.url("NoSys/TCC.db").path,
+            hasFullDiskAccess: true,
+            systemAppRoots: [],
+            runningBundleIDsProvider: { [] },
+            isBundleIDRegistered: { _ in false },
+            now: { now }
+        )
+        let walReport = walAudit.scan(installedApps: [])
+        #expect(!FileManager.default.fileExists(atPath: cleanWALDB.path + "-shm"))
+        #expect(walReport.entries.contains { $0.client == "com.vendor.walonly" && $0.authState == .allowed })
+
+        // P1 #5: nil lastUsedDate and running apps are NOT flagged dormant;
+        // offline external volume & missing Apple binary are `.unverified`, NOT `.orphan`.
+        let nilUsedEntry = try #require(report.entries.first { $0.client == "com.vendor.nilused" })
+        let runningEntry = try #require(report.entries.first { $0.client == "com.vendor.runningold" })
+        let offlineEntry = try #require(report.entries.first { $0.client == "/Volumes/TesseraOfflineVol999/tool" })
+        let appleMissing = try #require(report.entries.first { $0.client == "/usr/libexec/missing-apple-tool" })
+        #expect(!nilUsedEntry.isHighRiskDormant)
+        #expect(!runningEntry.isHighRiskDormant)
+        #expect(offlineEntry.clientStatus == .unverified && !offlineEntry.isOrphan)
+        #expect(appleMissing.clientStatus == .unverified && !appleMissing.isOrphan && appleMissing.isApple)
+
+        // P1 #2: External LaunchServices copy outside `AppsModel.records` skips Phase 0 TCC reset.
+        let inApps = try fixture.app("Applications/ExtApp.app", id: "com.vendor.ext", name: "ExtApp")
+        let externalCopy = try fixture.app("OutsideRoot/ExtApp.app", id: "com.vendor.ext", name: "ExtApp")
+        let extEvents = LockedCommands()
+        let extLog = OperationLog(directory: fixture.url("LogsExt"))
+        let extTrash = TrashService(
+            log: extLog,
+            home: fixture.url("Home").path,
+            selfBundle: fixture.url("Self/Tessera.app"),
+            recycle: { try FileManager.default.removeItem(at: $0) }
+        )
+        let extTCC = TCCResetService(
+            log: extLog,
+            runner: { _, args in
+                extEvents.record("tccutil", args)
+                return AppReceiptService.CommandOutput(status: 0, output: Data(), error: "")
+            }
+        )
+        let extApps = AppsModel(
+            defaults: UserDefaults(suiteName: "tessera.m7.ext.\(UUID().uuidString)")!,
+            trashService: extTrash,
+            leftoverService: AppLeftoverService(
+                home: fixture.url("Home").path,
+                systemLibraryRoot: fixture.url("SysLib").path,
+                zapCatalog: .init(rules: []),
+                hasFullDiskAccess: true
+            ),
+            tccResetService: extTCC,
+            registeredApplicationURLsProvider: { id in
+                id == "com.vendor.ext" ? [inApps.url, externalCopy.url] : []
+            },
+            fullDiskAccess: true
+        )
+        extApps.install([inApps])
+        extApps.setChecked(inApps, true)
+        extApps.beginTrashReview()
+        for _ in 0..<200 where extApps.isScanningPlans {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(extApps.resettableTCCAppCandidates.isEmpty)
+        extApps.resetTCCBeforeUninstall = true
+        await extApps.performTrash()
+        #expect(extEvents.all.isEmpty)
+
+        // P1 #3: Whole-service SystemPolicyAllFiles reset immediately invalidates FDA & clears data.
+        var invalidatedCalled = false
+        let fdaModel = PermissionsModel(
+            auditService: audit,
+            resetService: TCCResetService(
+                log: OperationLog(directory: fixture.url("LogsFDA")),
+                runner: { _, _ in AppReceiptService.CommandOutput(status: 0, output: Data(), error: "") }
+            ),
+            fullDiskAccess: true
+        )
+        fdaModel.installedAppsProvider = { ([nilUsedApp, runningOldApp], true, 1) }
+        fdaModel.onFullDiskAccessInvalidated = { invalidatedCalled = true }
+        fdaModel.scan()
+        for _ in 0..<200 where fdaModel.isScanning {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(fdaModel.totalCount == 4)
+        fdaModel.selectedEntryID = fdaModel.report.entries.first?.id
+        fdaModel.requestResetWholeService(TCCServiceDescriptor.forService("kTCCServiceSystemPolicyAllFiles"))
+        await fdaModel.performActiveReset()
+        #expect(invalidatedCalled)
+        #expect(fdaModel.fullDiskAccess == false)
+        #expect(fdaModel.report.requiresFullDiskAccess && fdaModel.report.entries.isEmpty)
+        #expect(fdaModel.selectedEntryID == nil)
+
+        // P2 #2: Real mid-execution FDA revocation while tccutil runner is suspended.
+        final class RunnerGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var didEnter = false
+            private let releaseSem = DispatchSemaphore(value: 0)
+            var entered: Bool { lock.withLock { didEnter } }
+            func enterAndWait() {
+                lock.withLock { didEnter = true }
+                _ = releaseSem.wait(timeout: .now() + 5)
+            }
+            func release() { releaseSem.signal() }
+        }
+        let gate = RunnerGate()
+        let pauseModel = PermissionsModel(
+            auditService: audit,
+            resetService: TCCResetService(
+                log: OperationLog(directory: fixture.url("LogsPause")),
+                runner: { _, _ in
+                    gate.enterAndWait()
+                    return AppReceiptService.CommandOutput(status: 0, output: Data(), error: "")
+                }
+            ),
+            fullDiskAccess: true
+        )
+        pauseModel.installedAppsProvider = { ([nilUsedApp, runningOldApp], true, 1) }
+        pauseModel.scan()
+        for _ in 0..<200 where pauseModel.isScanning {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let targetEntry = try #require(pauseModel.report.entries.first { $0.canResetClient })
+        pauseModel.selectedEntryID = targetEntry.id
+        pauseModel.requestResetApp(targetEntry)
+        let resetTask = Task { await pauseModel.performActiveReset() }
+        for _ in 0..<200 where !gate.entered {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(gate.entered)
+        #expect(pauseModel.isExecutingReset)
+        // Revoke FDA mid-execution before runner finishes.
+        pauseModel.updateFullDiskAccess(false)
+        gate.release()
+        await resetTask.value
+        #expect(pauseModel.report.requiresFullDiskAccess && pauseModel.report.entries.isEmpty)
+        #expect(pauseModel.selectedEntryID == nil)
+        #expect(pauseModel.activeSheet == nil)
+        #expect(!pauseModel.isExecutingReset)
+        _ = srcDir
     }
 }

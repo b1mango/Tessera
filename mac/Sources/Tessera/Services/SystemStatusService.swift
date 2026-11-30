@@ -39,16 +39,30 @@ enum SystemStatusService {
         )
     }
 
-    /// Whether this process has Full Disk Access: the user TCC database is
-    /// readable only with it. Read-only probe; nothing is written.
+    /// Whether this process has Full Disk Access: probes standard FDA-only user
+    /// locations (`Safari`, `Mail`, `Messages`) and falls back to the system TCC
+    /// directory itself (`O_DIRECTORY`) without ever opening `TCC.db`. Read-only;
+    /// nothing is written and no per-folder consent dialog is triggered.
     static func hasFullDiskAccess() -> Bool {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let probes = [
-            "\(home)/Library/Application Support/com.apple.TCC/TCC.db",
-            "/Library/Application Support/com.apple.TCC/TCC.db",
+        let fileProbes = [
+            "\(home)/Library/Safari/Bookmarks.plist",
         ]
-        for path in probes {
-            let descriptor = open(path, O_RDONLY)
+        for path in fileProbes {
+            let descriptor = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+            if descriptor >= 0 {
+                close(descriptor)
+                return true
+            }
+        }
+        let dirProbes = [
+            "\(home)/Library/Safari",
+            "\(home)/Library/Mail",
+            "\(home)/Library/Messages",
+            "/Library/Application Support/com.apple.TCC",
+        ]
+        for path in dirProbes {
+            let descriptor = open(path, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC)
             if descriptor >= 0 {
                 close(descriptor)
                 return true
@@ -61,16 +75,16 @@ enum SystemStatusService {
     static let fullDiskAccessSettingsURL = URL(
         string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
 
-    /// Files that only Full Disk Access can open. Opening them read-only (and
-    /// closing at once) makes `tccd` record a denial for this app, which is the
-    /// closest public mechanism to getting it listed in System Settings. These
-    /// paths never raise a per-folder consent prompt; they fail silently.
+    /// Files and directories that only Full Disk Access can open (never `TCC.db`
+    /// itself). Opening them read-only and closing immediately makes `tccd` record
+    /// a denial for this app without raising per-folder consent prompts.
     static var fullDiskAccessRegistrationProbes: [String] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         return [
-            "/Library/Application Support/com.apple.TCC/TCC.db",
             "\(home)/Library/Safari/Bookmarks.plist",
+            "\(home)/Library/Safari",
             "\(home)/Library/Mail",
+            "\(home)/Library/Messages",
         ]
     }
 

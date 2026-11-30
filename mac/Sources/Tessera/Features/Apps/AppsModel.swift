@@ -95,6 +95,7 @@ final class AppsModel {
     @ObservationIgnored let leftoverService: AppLeftoverService
     @ObservationIgnored let uninstallService: AppUninstallService
     @ObservationIgnored let tccResetService: TCCResetService
+    @ObservationIgnored let registeredApplicationURLsProvider: @Sendable (String) -> [URL]
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var footprintTask: Task<Void, Never>?
     @ObservationIgnored private var planTask: Task<Void, Never>?
@@ -116,6 +117,7 @@ final class AppsModel {
         leftoverService: AppLeftoverService = AppLeftoverService(),
         uninstallService: AppUninstallService? = nil,
         tccResetService: TCCResetService? = nil,
+        registeredApplicationURLsProvider: @escaping @Sendable (String) -> [URL] = AppOrphanService.registeredApplicationURLs,
         fullDiskAccess: Bool? = nil
     ) {
         self.defaults = defaults
@@ -125,6 +127,7 @@ final class AppsModel {
         let resolvedUninstall = uninstallService ?? AppUninstallService(trashService: trashService)
         self.uninstallService = resolvedUninstall
         self.tccResetService = tccResetService ?? TCCResetService(log: trashService.log, runner: resolvedUninstall.runner)
+        self.registeredApplicationURLsProvider = registeredApplicationURLsProvider
         self.fullDiskAccess = fullDiskAccess
         self.columns = AppColumnSettings.load(from: defaults)
         self.includeSystemApps = defaults.bool(forKey: Self.includeSystemKey)
@@ -627,12 +630,57 @@ final class AppsModel {
         Array(Set(uninstallPlans.flatMap(\.pkgReceiptIDs))).sorted()
     }
 
+    private struct AppDevIno: Hashable {
+        var dev: dev_t
+        var ino: ino_t
+    }
+
+    /// True if LaunchServices knows of ANY live (or unverifiable) copy of `bundleID`
+    /// outside the non-symlink `(dev, ino)` identities being removed in this batch.
+    private func hasExternalOrUnverifiableCopy(
+        of bundleID: String,
+        batchRealIdentities: Set<AppDevIno>
+    ) -> Bool {
+        let home = LibraryScanPaths.standardized(trashService.home)
+        let scanPaths = LibraryScanPaths(home: home, hasFullDiskAccess: fullDiskAccess == true)
+        for url in registeredApplicationURLsProvider(bundleID) {
+            guard url.isFileURL else { continue }
+            let stdPath = LibraryScanPaths.standardized(url.path)
+            if stdPath.split(separator: "/").contains(where: { [".trash", ".trashes"].contains($0.lowercased()) }) {
+                continue
+            }
+            if TCCAuditService.isOnUnmountedVolume(stdPath) { return true }
+            guard scanPaths.canInspect(stdPath) else { return true }
+            let canonical = CoreTree.canonicalPath(stdPath)
+            if canonical.split(separator: "/").contains(where: { [".trash", ".trashes"].contains($0.lowercased()) }) {
+                continue
+            }
+            switch FileIdentity.probe(atPath: canonical) {
+            case .absent:
+                continue
+            case .inaccessible:
+                return true
+            case .present(let id):
+                if !id.isSymlink && !batchRealIdentities.contains(AppDevIno(dev: id.device, ino: id.inode)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /// Real, non-symlink, non-Apple, non-Tessera apps in the review batch whose
-    /// bundle ID is NOT also used by another remaining installed app copy.
+    /// bundle ID is NOT also used by another remaining installed or registered app copy.
     var resettableTCCAppCandidates: [AppRecord] {
         let candidatePaths = Set(trashCandidates.map(\.path))
         let remainingBundleIDs = Set(
             records.filter { !candidatePaths.contains($0.path) }.map { $0.bundleID.lowercased() }
+        )
+        let batchRealIdentities = Set(
+            trashCandidates.compactMap { app -> AppDevIno? in
+                guard let id = trashCandidateIdentities[app.path], !id.isSymlink else { return nil }
+                return AppDevIno(dev: id.device, ino: id.inode)
+            }
         )
         var seenBundleIDs = Set<String>()
         return trashCandidates.filter { app in
@@ -642,6 +690,7 @@ final class AppsModel {
                 !TCCAuditService.isAppleClient(app.bundleID, appIsApple: app.isApple),
                 !TCCAuditService.isTesseraClient(app.bundleID),
                 !remainingBundleIDs.contains(lower),
+                !hasExternalOrUnverifiableCopy(of: app.bundleID, batchRealIdentities: batchRealIdentities),
                 seenBundleIDs.insert(lower).inserted
             else { return false }
             return true
@@ -727,6 +776,7 @@ final class AppsModel {
     /// state cannot mutate the active batch.
     private struct ExecutionSnapshot {
         let resetTCCApps: [(app: AppRecord, identity: FileIdentity)]
+        let batchRealIdentities: Set<AppDevIno>
         let brewApps: [(app: AppRecord, token: String, prefix: String, identity: FileIdentity?)]
         let trashAppTargets: [TrashTarget]
         let symlinkAppPaths: Set<String>
@@ -748,6 +798,12 @@ final class AppsModel {
         let symlinkPaths = Set(
             trashCandidates.filter { trashCandidateIdentities[$0.path]?.isSymlink == true }.map(\.path)
         )
+        let batchIdentities = Set(
+            trashCandidates.compactMap { app -> AppDevIno? in
+                guard let id = trashCandidateIdentities[app.path], !id.isSymlink else { return nil }
+                return AppDevIno(dev: id.device, ino: id.inode)
+            }
+        )
         // Capture immutable execution snapshot before any asynchronous mutation.
         let tccResetEntries: [(app: AppRecord, identity: FileIdentity)] =
             resetTCCBeforeUninstall
@@ -768,6 +824,7 @@ final class AppsModel {
         )
         let snapshot = ExecutionSnapshot(
             resetTCCApps: tccResetEntries,
+            batchRealIdentities: batchIdentities,
             brewApps: trashCandidates.compactMap { app in
                 guard brewPaths.contains(app.path), let token = app.caskToken, let prefix = app.caskPrefix else {
                     return nil
@@ -802,7 +859,7 @@ final class AppsModel {
         // PHASE 0: Pre-uninstall TCC permission reset (`tccutil reset All <bundleID>`).
         // MUST execute BEFORE `.app` removal so LaunchServices still resolves the bundle ID
         // (macOS rejects `tccutil reset` with `-10814` once the bundle is in Trash).
-        // Re-verify the frozen app identity before resetting so a replaced bundle is never touched.
+        // Re-verify BOTH frozen app identity AND absence of external registered copies right before reset.
         for entry in snapshot.resetTCCApps {
             guard let currentID = FileIdentity.capture(atPath: entry.app.path), currentID == entry.identity else {
                 tccResetResults.append(
@@ -811,6 +868,17 @@ final class AppsModel {
                         command: "/usr/bin/tccutil reset All \(entry.app.bundleID)",
                         succeeded: false,
                         error: TrashRejection.identityChanged.message
+                    )
+                )
+                continue
+            }
+            if hasExternalOrUnverifiableCopy(of: entry.app.bundleID, batchRealIdentities: snapshot.batchRealIdentities) {
+                tccResetResults.append(
+                    CommandActionResult(
+                        title: L10n.format("tcc.reset.action", "All \(entry.app.bundleID)"),
+                        command: "/usr/bin/tccutil reset All \(entry.app.bundleID)",
+                        succeeded: false,
+                        error: L10n.string("tcc.error.externalCopyExists")
                     )
                 )
                 continue
