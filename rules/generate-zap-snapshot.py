@@ -57,17 +57,19 @@ FORBIDDEN_PREFIXES = (
 def safe_path(path):
     if not path.startswith(("/", "~/")) or "\\" in path:
         return False
-    parts = path.split("/")
-    if any(part == ".." for part in parts):
+    body = path[2:] if path.startswith("~/") else path[1:]
+    segs = [s for s in body.split("/") if s != ""]
+    if not segs or any(s in (".", "..") for s in segs):
         return False
-    lowered = path.lower().rstrip("/")
+    # Never allow a wildcard in the first real path component after ~/ or / regardless of suffix depth.
+    if "*" in segs[0] or "?" in segs[0]:
+        return False
+    normalized = ("~/" if path.startswith("~/") else "/") + "/".join(segs)
+    lowered = normalized.lower().rstrip("/")
     for forbidden in FORBIDDEN_PREFIXES:
         f = forbidden.lower()
         if lowered == f or lowered.startswith(f + "/"):
             return False
-    # Never allow a wildcard in the first component after ~/ or / regardless of suffix depth.
-    if len(parts) >= 2 and ("*" in parts[1] or "?" in parts[1]):
-        return False
     return True
 
 

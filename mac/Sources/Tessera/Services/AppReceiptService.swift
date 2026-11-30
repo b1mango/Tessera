@@ -42,13 +42,14 @@ struct HomebrewCaskInfo: Sendable {
                 else { continue }
 
                 var stagedApps: [URL] = []
-                var metadataApps: [(name: String, verifiedPath: URL?)] = []
-                var distinctAppNames = Set<String>()
+                var metadataApps: [(name: String, relativeTarget: String, verifiedPath: URL?)] = []
+                var distinctStagedKeys = Set<String>()
+                var distinctMetadataKeys = Set<String>()
 
                 for case let item as URL in entries {
                     if item.pathExtension.lowercased() == "app" {
                         stagedApps.append(item)
-                        distinctAppNames.insert(item.lastPathComponent.lowercased())
+                        distinctStagedKeys.insert(item.standardizedFileURL.path.lowercased())
                         entries.skipDescendants()
                     } else if item.path.contains("/.metadata/"), item.pathExtension == "json",
                         let data = try? Data(contentsOf: item),
@@ -58,21 +59,33 @@ struct HomebrewCaskInfo: Sendable {
                         let configuredAppdir = Self.configuredAppdir(from: metadata)
                         for artifact in artifacts {
                             guard let parsed = Self.parseJSONAppArtifact(artifact) else { continue }
-                            let name = ((parsed.target ?? parsed.source) as NSString).lastPathComponent
-                            guard name.lowercased().hasSuffix(".app") else { continue }
-                            distinctAppNames.insert(name.lowercased())
+                            let rawTarget = parsed.target ?? (parsed.source as NSString).lastPathComponent
+                            let name = (rawTarget as NSString).lastPathComponent
+                            guard name.lowercased().hasSuffix(".app"),
+                                !rawTarget.split(separator: "/").contains(".."),
+                                !rawTarget.split(separator: "/").contains(".")
+                            else { continue }
                             let verifiedURL: URL?
-                            if let target = parsed.target, target.hasPrefix("/") {
-                                verifiedURL = URL(fileURLWithPath: target).standardizedFileURL
+                            let targetKey: String
+                            if rawTarget.hasPrefix("/") {
+                                let url = URL(fileURLWithPath: rawTarget).standardizedFileURL
+                                verifiedURL = url
+                                targetKey = url.path.lowercased()
                             } else if let appdir = configuredAppdir {
-                                verifiedURL = URL(fileURLWithPath: appdir)
-                                    .appendingPathComponent(name).standardizedFileURL
+                                // Preserve relative subdirectories (e.g. `Vendor/Tool.app`
+                                // under `/Applications` -> `/Applications/Vendor/Tool.app`).
+                                let url = URL(fileURLWithPath: appdir)
+                                    .appendingPathComponent(rawTarget).standardizedFileURL
+                                verifiedURL = url
+                                targetKey = url.path.lowercased()
                             } else {
                                 // Without explicit/default `config.appdir` or absolute target,
                                 // we cannot distinguish `/Applications` from a custom `--appdir`.
                                 verifiedURL = nil
+                                targetKey = rawTarget.lowercased()
                             }
-                            metadataApps.append((name, verifiedURL))
+                            distinctMetadataKeys.insert(targetKey)
+                            metadataApps.append((name, rawTarget, verifiedURL))
                         }
                     } else if item.path.contains("/.metadata/"), item.pathExtension == "rb",
                         let text = try? String(contentsOf: item, encoding: .utf8)
@@ -85,15 +98,19 @@ struct HomebrewCaskInfo: Sendable {
                             let sourceRange = Range(match.range(at: 1), in: text)
                             let raw = String(text[targetRange ?? sourceRange!])
                             let name = (raw as NSString).lastPathComponent
-                            guard name.lowercased().hasSuffix(".app") else { continue }
-                            distinctAppNames.insert(name.lowercased())
+                            guard name.lowercased().hasSuffix(".app"),
+                                !raw.split(separator: "/").contains(".."),
+                                !raw.split(separator: "/").contains(".")
+                            else { continue }
                             let verifiedURL = raw.hasPrefix("/") ? URL(fileURLWithPath: raw).standardizedFileURL : nil
-                            metadataApps.append((name, verifiedURL))
+                            let targetKey = (verifiedURL?.path ?? raw).lowercased()
+                            distinctMetadataKeys.insert(targetKey)
+                            metadataApps.append((name, raw, verifiedURL))
                         }
                     }
                 }
 
-                let isMultiApp = distinctAppNames.count > 1
+                let isMultiApp = distinctMetadataKeys.count > 1 || distinctStagedKeys.count > 1
                 for staged in stagedApps {
                     let entry = Entry(
                         token: token,
@@ -117,7 +134,8 @@ struct HomebrewCaskInfo: Sendable {
                         // Record for display/source classification under defaultAppsDir ONLY
                         // as `isVerifiedInstallPath: false` so `brew uninstall --cask` is NOT offered.
                         let fallback = URL(fileURLWithPath: defaultAppsDir)
-                            .appendingPathComponent(item.name).standardizedFileURL
+                            .appendingPathComponent(item.relativeTarget.hasPrefix("/") ? item.name : item.relativeTarget)
+                            .standardizedFileURL
                         let entry = Entry(
                             token: token,
                             brewPrefix: brewPrefix,

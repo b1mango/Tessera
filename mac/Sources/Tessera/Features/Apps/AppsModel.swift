@@ -89,6 +89,9 @@ final class AppsModel {
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var footprintTask: Task<Void, Never>?
     @ObservationIgnored private var planTask: Task<Void, Never>?
+    /// Monotonic generation bumped on every FDA state transition so in-flight
+    /// background scans/plans from an earlier permission epoch are discarded.
+    @ObservationIgnored private var fdaEpoch: UInt64 = 0
     @ObservationIgnored private var icons: [String: NSImage] = [:]
     @ObservationIgnored private var trashCandidateIdentities: [String: FileIdentity] = [:]
     @ObservationIgnored private var leftoverIdentities: [String: FileIdentity] = [:]
@@ -129,17 +132,26 @@ final class AppsModel {
     }
 
     /// Receives Full Disk Access probe updates from `SystemStatusModel`.
-    /// - When FDA becomes granted: re-runs background footprint enrichment so
-    ///   Containers/Group Containers appear.
-    /// - When FDA is revoked: immediately cancels active scans & plan tasks,
-    ///   drops stale cached footprints, and rebuilds any open review plan under
-    ///   `hasFullDiskAccess = false` so revoked protected paths are never submitted.
+    /// Only acts on real permission transitions (avoiding resetting review
+    /// selections on repeated `false -> false` reactivation probes).
+    /// - When FDA becomes granted: re-runs background footprint enrichment.
+    /// - When FDA is revoked (`true -> false`): bumps `fdaEpoch`, cancels active
+    ///   inventory/footprint/plan tasks, clears stale footprints, and rebuilds
+    ///   any open review plan under `hasFullDiskAccess = false`.
     func updateFullDiskAccess(_ granted: Bool?) {
-        let wasGranted = fullDiskAccess == true
-        if fullDiskAccess != granted { fullDiskAccess = granted }
-        if !wasGranted, granted == true, !records.isEmpty, !isLoading {
-            enrichFootprints(for: records)
-        } else if granted == false {
+        let previous = fullDiskAccess
+        guard previous != granted else { return }
+        fullDiskAccess = granted
+        fdaEpoch &+= 1
+        if previous != true, granted == true {
+            if !records.isEmpty && !isLoading {
+                enrichFootprints(for: records)
+            }
+        } else if previous == true, granted == false {
+            let wasLoading = isLoading
+            loadTask?.cancel()
+            loadTask = nil
+            isLoading = false
             footprintTask?.cancel()
             footprintTask = nil
             isEnrichingFootprint = false
@@ -153,7 +165,9 @@ final class AppsModel {
                 }
                 install(cleared)
             }
-            if !records.isEmpty && !isLoading {
+            if wasLoading {
+                reload()
+            } else if !records.isEmpty {
                 enrichFootprints(for: records)
             }
             if trashPhase == .review || trashPhase == .confirmingStopRunning {
@@ -171,6 +185,7 @@ final class AppsModel {
         isLoading = true
         isEnrichingFootprint = false
         loadProgress = (0, 0)
+        let epoch = fdaEpoch
         let options = AppInventoryService.Options(
             includeSystem: includeSystemApps,
             roots: inventoryRoots,
@@ -184,7 +199,7 @@ final class AppsModel {
             let records = await Task.detached(priority: .userInitiated) {
                 await service.scan(options: options, progress: progress)
             }.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self.fdaEpoch == epoch else { return }
             self.install(records)
             self.lastScan = Date()
             self.isLoading = false
@@ -203,37 +218,41 @@ final class AppsModel {
             return
         }
         isEnrichingFootprint = true
+        let epoch = fdaEpoch
         let scanner = effectiveLeftoverService
         let allApps = snapshot
         footprintTask = Task {
-            let updates = await Task.detached(priority: .utility) { () -> [String: AppFootprintSummary] in
-                await withTaskGroup(of: (String, AppFootprintSummary)?.self) { group in
-                    var iterator = targets.makeIterator()
-                    var results: [String: AppFootprintSummary] = [:]
-                    results.reserveCapacity(targets.count)
-                    for _ in 0..<4 {
-                        guard let app = iterator.next() else { break }
-                        group.addTask {
-                            guard !Task.isCancelled else { return nil }
-                            return (app.path, scanner.scanFootprint(for: app, allApps: allApps))
-                        }
+            // Use structured child concurrency (NOT Task.detached) so cancelling
+            // `footprintTask` propagates immediately to every worker task!
+            let updates = await withTaskGroup(of: (String, AppFootprintSummary)?.self) { group in
+                var iterator = targets.makeIterator()
+                var results: [String: AppFootprintSummary] = [:]
+                results.reserveCapacity(targets.count)
+                for _ in 0..<4 {
+                    guard let app = iterator.next() else { break }
+                    group.addTask(priority: .utility) {
+                        guard !Task.isCancelled else { return nil }
+                        return (app.path, scanner.scanFootprint(for: app, allApps: allApps))
                     }
-                    for await pair in group {
-                        if Task.isCancelled { break }
-                        if let (path, summary) = pair {
-                            results[path] = summary
-                        }
-                        if let next = iterator.next() {
-                            group.addTask {
-                                guard !Task.isCancelled else { return nil }
-                                return (next.path, scanner.scanFootprint(for: next, allApps: allApps))
-                            }
-                        }
-                    }
-                    return results
                 }
-            }.value
-            guard !Task.isCancelled else { return }
+                for await pair in group {
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        break
+                    }
+                    if let (path, summary) = pair {
+                        results[path] = summary
+                    }
+                    if let next = iterator.next() {
+                        group.addTask(priority: .utility) {
+                            guard !Task.isCancelled else { return nil }
+                            return (next.path, scanner.scanFootprint(for: next, allApps: allApps))
+                        }
+                    }
+                }
+                return results
+            }
+            guard !Task.isCancelled, self.fdaEpoch == epoch else { return }
             self.applyFootprints(updates)
             self.isEnrichingFootprint = false
             self.onFootprintsUpdated?()
@@ -394,28 +413,43 @@ final class AppsModel {
         let symlinkPaths = Set(
             candidates.filter { trashCandidateIdentities[$0.path]?.isSymlink == true }.map(\.path)
         )
+        let epoch = fdaEpoch
         let scanner = effectiveLeftoverService
         let allApps = records
         planTask = Task {
-            let plans = await Task.detached(priority: .userInitiated) {
-                candidates.map { app -> AppUninstallPlan in
-                    // Removing a `.app` symlink ONLY deletes the symlink itself —
-                    // never sweep the target application's data or receipts!
-                    if symlinkPaths.contains(app.path) {
-                        return AppUninstallPlan(
-                            app: app,
-                            leftovers: [],
-                            pkgReceiptIDs: [],
-                            caskToken: nil,
-                            caskPrefix: nil,
-                            bundledUninstallerPath: nil,
-                            matchedZapRule: false
-                        )
+            // Structured child task propagates cancellation on FDA revocation.
+            let plans = await withTaskGroup(of: (Int, AppUninstallPlan)?.self) { group in
+                for (index, app) in candidates.enumerated() {
+                    group.addTask(priority: .userInitiated) {
+                        guard !Task.isCancelled else { return nil }
+                        if symlinkPaths.contains(app.path) {
+                            return (
+                                index,
+                                AppUninstallPlan(
+                                    app: app,
+                                    leftovers: [],
+                                    pkgReceiptIDs: [],
+                                    caskToken: nil,
+                                    caskPrefix: nil,
+                                    bundledUninstallerPath: nil,
+                                    matchedZapRule: false
+                                )
+                            )
+                        }
+                        return (index, scanner.buildUninstallPlan(for: app, allApps: allApps, includeReceiptFiles: true))
                     }
-                    return scanner.buildUninstallPlan(for: app, allApps: allApps, includeReceiptFiles: true)
                 }
-            }.value
-            guard !Task.isCancelled, self.trashPhase == .review else { return }
+                var collected: [(Int, AppUninstallPlan)] = []
+                for await pair in group {
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        break
+                    }
+                    if let pair { collected.append(pair) }
+                }
+                return collected.sorted { $0.0 < $1.0 }.map(\.1)
+            }
+            guard !Task.isCancelled, self.fdaEpoch == epoch, self.trashPhase == .review else { return }
             self.applyUninstallPlans(plans)
         }
     }

@@ -662,6 +662,23 @@ struct M5UninstallTests {
         let suiteA = tree.url.appendingPathComponent("Applications/SuiteA.app")
         #expect(casks.entry(for: suiteA)?.isMultiApp == true)
         #expect(casks.entry(for: suiteA)?.isBrewUninstallable == false)
+
+        // P0 #3: Relative target with subdirectory (`Vendor/Tool.app`) preserves `Vendor/` and NEVER matches `/Applications/Tool.app`.
+        let nestedCask = try tree.file("opt/homebrew/Caskroom/nested/.metadata/1/a/Casks/nested.json", bytes: 0)
+        try Data(#"{"config":{"explicit":{"appdir":"\#(appsDirPath)"}},"artifacts":[{"app":["Tool.app",{"target":"Vendor/Tool.app"}]}]}"#.utf8)
+            .write(to: nestedCask)
+        // P1 #4: Multi-app cask installing same filename into two folders (`A/Tool.app` and `B/Tool.app`) is detected as multi-app!
+        let sameNameMulti = try tree.file("opt/homebrew/Caskroom/twintool/.metadata/1/a/Casks/twintool.json", bytes: 0)
+        try Data(#"{"config":{"explicit":{"appdir":"\#(appsDirPath)"}},"artifacts":[{"app":["A/Tool.app",{"target":"A/Tool.app"}]},{"app":["B/Tool.app",{"target":"B/Tool.app"}]}]}"#.utf8)
+            .write(to: sameNameMulti)
+        let casks2 = HomebrewCaskInfo(
+            caskrooms: [tree.url.appendingPathComponent("opt/homebrew/Caskroom")],
+            applicationsRoot: tree.url.appendingPathComponent("Applications")
+        )
+        #expect(casks2.entry(for: tree.url.appendingPathComponent("Applications/Tool.app")) == nil)
+        #expect(casks2.entry(for: tree.url.appendingPathComponent("Applications/Vendor/Tool.app"))?.isBrewUninstallable == true)
+        #expect(casks2.entry(for: tree.url.appendingPathComponent("Applications/A/Tool.app"))?.isMultiApp == true)
+        #expect(casks2.entry(for: tree.url.appendingPathComponent("Applications/A/Tool.app"))?.isBrewUninstallable == false)
     }
 
     @MainActor @Test func spaceModeSwitchBackPreservesFDAGateAndUninstallerAuditErrorSurfaces() throws {
@@ -764,19 +781,36 @@ struct M5UninstallTests {
         #expect(batchTrashed == [chromeApp.path])
         #expect(FileManager.default.fileExists(atPath: opBridge.path))
 
-        // #7: Revoking FDA clears stale cached footprints.
+        // #7: Revoking FDA (`true -> false`) clears stale cached footprints,
+        // while a repeated `false -> false` probe does NOT wipe user review checkboxes!
         batchModel.applyFootprints([chromeRec.path: AppFootprintSummary(associatedBytes: 99, associatedCount: 1, highConfidenceBytes: 99, highConfidenceCount: 1, items: [chromeItem])])
         #expect(!batchModel.footprintsByAppPath.isEmpty)
         batchModel.updateFullDiskAccess(false)
         #expect(batchModel.footprintsByAppPath.isEmpty)
 
-        // #8 & #11: Docker container forced to Low even on exact bundleID match; first-segment wildcard rejected.
+        let repeatModel = AppsModel(
+            defaults: UserDefaults(suiteName: "tessera.test.m5.repeatfda.\(UUID().uuidString)")!,
+            trashService: batchTrash, leftoverService: leftover,
+            uninstallService: AppUninstallService(trashService: batchTrash), fullDiskAccess: false)
+        repeatModel.install([chromeRec])
+        repeatModel.beginUninstall(for: chromeRec)
+        repeatModel.applyUninstallPlans([
+            AppUninstallPlan(app: chromeRec, leftovers: [chromeItem], pkgReceiptIDs: [], caskToken: nil, caskPrefix: nil, bundledUninstallerPath: nil, matchedZapRule: true)
+        ])
+        repeatModel.setLeftoverSelected(chromeItem, false)
+        #expect(!repeatModel.isLeftoverSelected(chromeItem))
+        repeatModel.updateFullDiskAccess(false)
+        #expect(!repeatModel.isLeftoverSelected(chromeItem))
+
+        // #8 & #11: Docker container forced to Low even on exact bundleID match; dot-segment & first-segment wildcards rejected.
         try tree.file("Library/Containers/com.docker.docker/Data/vms/disk.raw", bytes: 64)
         let dockerApp = record(tree.url.appendingPathComponent("Applications/Docker.app"), name: "Docker", bundleID: "com.docker.docker")
         let dockerItems = leftover.scanFootprint(for: dockerApp, allApps: [dockerApp]).items
         let dockerContainer = try #require(dockerItems.first { $0.name == "com.docker.docker" })
         #expect(dockerContainer.confidence == .low && !dockerContainer.defaultSelected)
         #expect(ZapRuleCatalog.expandedPaths(for: "~/*/cache", home: tree.canonicalPath).isEmpty)
+        #expect(ZapRuleCatalog.expandedPaths(for: "/*/Library/Caches/foo", home: tree.canonicalPath).isEmpty)
+        #expect(ZapRuleCatalog.expandedPaths(for: "~/./.android/keys", home: tree.canonicalPath).isEmpty)
 
         // #9 & #10: Root `/` prefix without FDA returns safe `/Library/...` payload while excluding `/var/db/receipts` descendants!
         let safeSysFile = try tree.file("SafePayload/agent.plist", bytes: 16)

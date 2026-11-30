@@ -173,25 +173,27 @@ struct ZapRuleCatalog: Sendable {
         hasFullDiskAccess: Bool = true
     ) -> [String] {
         guard raw.hasPrefix("~/") || raw.hasPrefix("/"),
-            !raw.split(separator: "/").contains(".."),
             raw.rangeOfCharacter(from: .controlCharacters) == nil,
             !raw.contains(where: { "\\[]{}".contains($0) }), !raw.contains("**")
+        else { return [] }
+        let body = raw.hasPrefix("~/") ? String(raw.dropFirst(2)) : String(raw.dropFirst(1))
+        let rawSegs = body.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard !rawSegs.isEmpty,
+            !rawSegs.contains("."), !rawSegs.contains(".."),
+            // Mirror generate-zap-snapshot.py: never allow wildcards in the first real segment after ~/ or /.
+            !rawSegs[0].contains("*"), !rawSegs[0].contains("?")
         else { return [] }
 
         let standardizedHome = URL(fileURLWithPath: home).standardizedFileURL.path
         let userLibrary = joinPath(standardizedHome, "Library")
         let systemLibrary = URL(fileURLWithPath: systemLibraryRoot).standardizedFileURL.path
         let path: String
-        if raw.hasPrefix("~/") { path = standardizedHome + String(raw.dropFirst()) }
-        else if raw == "/Library" || raw.hasPrefix("/Library/") { path = systemLibrary + String(raw.dropFirst("/Library".count)) }
-        else { path = raw }
+        if raw.hasPrefix("~/") { path = standardizedHome + "/" + rawSegs.joined(separator: "/") }
+        else if raw == "/Library" || raw.hasPrefix("/Library/") {
+            path = systemLibrary + (rawSegs.count > 1 ? "/" + rawSegs.dropFirst().joined(separator: "/") : "")
+        } else { path = "/" + rawSegs.joined(separator: "/") }
 
         let stdPath = URL(fileURLWithPath: path).standardizedFileURL.path
-        // Never allow wildcards in the first component after ~/ or / regardless of suffix depth.
-        let rawParts = raw.split(separator: "/")
-        if rawParts.count >= 2 && (rawParts[1].contains("*") || rawParts[1].contains("?")) {
-            return []
-        }
         if AppLeftoverService.isUserContentPath(stdPath, home: standardizedHome)
             || AppLeftoverService.isNonAutoCleanUserDataPath(stdPath, home: standardizedHome)
             || AppLeftoverService.isReceiptDatabasePath(stdPath)
