@@ -1,79 +1,61 @@
 # 方寸 · Tessera
 
-[English](README.en.md)
+<p align="center">
+  <img src="mac/Sources/Tessera/Resources/AppIcon.png" alt="方寸 · Tessera" width="112" height="112" />
+</p>
 
-开源、本地优先的 macOS 应用盘点、磁盘空间可视化与安全清理工具（MIT 许可）。
+<p align="center">本地优先的 macOS 应用盘点、120Hz 磁盘空间树图与安全清理工具</p>
 
-> 当前里程碑：**v0.1**（应用多列盘点、磁盘空间矩形树图与安全清理闭环）。完整应用残留卸载（v0.2）与隐私权限 TCC 只读审计（v0.3）按规划迭代。
+<p align="center">
+  <img src="https://img.shields.io/badge/version-0.1.0-2ea043" alt="version 0.1.0" />
+  <img src="https://img.shields.io/badge/platform-macOS%2014%2B-1f6feb" alt="macOS 14+" />
+  <img src="https://img.shields.io/badge/core-Rust%20%C2%B7%20Swift%206%20%C2%B7%20Metal-6e7681" alt="Rust, Swift 6 and Metal" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3fb950" alt="MIT License" /></a>
+</p>
 
-## 功能概览（v0.1）
+<p align="center"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
 
-- **应用盘点（默认主界面）**
-  - 原生多列数据表，展示程序名、大小、版本、发布者、代码签名证书、Team ID、Bundle ID、安装来源（Apple / App Store / Homebrew / 普通安装）、架构、安装/修改/上次使用日期、安装位置等 14 个字段；
-  - 自由选择显示或隐藏任意列、拖拽调宽与排序、实时多词搜索与来源筛选；
-  - 左侧固定勾选框支持批量移入废纸篓（自动先请求运行中应用退出，并保留访达「放回原处」）；
-  - 双击应用或点击按钮直接跳转至空间树图查看实际磁盘占用；空格键 Quick Look 预览。
-- **磁盘空间可视化（空间）**
-  - Rust 核心 + `getattrlistbulk` + `rayon` 多线程并行扫描，支持 APFS firmlink 去重、硬链接去重与 iCloud 占位文件识别（按 0 计）；
-  - Metal 实例化渲染 120Hz 矩形树图，支持 `⌘` + 鼠标滚轮 / 触控板双指捏合围绕指针丝滑缩放并渐进钻入/回退；
-  - 二进制快照缓存 + macOS FSEvents 增量刷新，再次打开秒出首帧；
-  - 全树多词搜索（`⌘F`）、空格键 Quick Look 预览、10 类文件自动分类与「值得一看」清理建议、卷空间核对面板。
-- **安全清理闭环**
-  - 在树图中使用 `⌘⌫` 或右键标记待删文件/目录（自动合并父子路径避免重复计数），检视器底部常驻待删统计栏；
-  - 复核页默认通过 `NSWorkspace.shared.recycle` 交由访达移入废纸篓，完整保留「放回原处」元数据；需要管理员权限的项目由访达合并请求一次授权；
-  - 提供独立二次确认的「永久删除」入口；所有删除路径强制校验 SIP/系统路径、根目录、主目录与自身保护；
-  - 每笔操作均以 JSON Lines 记录至 `~/Library/Logs/Tessera/operations.jsonl`。
+## 功能
 
-## 首次打开与完全磁盘访问权限
+- **应用盘点**：原生 14 列数据表展示程序名、大小、版本、发布者、代码签名证书、Team ID、Bundle ID、安装来源、架构、日期与路径；支持列自由显隐、排序、多词搜索、空格键 Quick Look 与一键跳转空间树图
+- **安全批量卸载**：左侧复选框多选复核后经访达移入废纸篓（保留「放回原处」）；运行中应用弹窗确认后停止，管理员所有权应用自动触发系统认证
+- **空间矩形树图**：Rust `getattrlistbulk` + `rayon` 并行扫描，支持 APFS firmlink 去重、硬链接去重与 iCloud 占位识别；Metal 单次实例化 120Hz 渲染，`⌘` + 滚轮 / 双指捏合围绕指针平滑缩放并渐进钻入
+- **瞬时加载与全树搜索**：二进制快照缓存 + macOS FSEvents 增量刷新；`⌘F` 全树多词搜索、10 类文件分类、「值得一看」清理建议与卷空间核对
+- **受保护清理闭环**：`⌘⌫` 标记待删项，默认访达废纸篓、永久删除二次确认；强制保护系统/SIP/主目录/自身与审计日志，校验文件身份并先写意图日志（`~/Library/Logs/Tessera/operations.jsonl`）
+- **原生体验**：跟随系统 / 深色 / 浅色双主题，简体中文与英文界面
 
-### 未公证公开版的首次打开
+## 安装与权限
 
-开源构建未经过 Apple Developer ID 公证。首次下载解压后，如果 macOS 提示无法验证开发者：
+目前可按下方「开发」步骤本地构建（开源构建未公证，首次打开请在访达中右键应用选择「打开」，或在「系统设置 › 隐私与安全性」中点击「仍要打开」）。
 
-1. 在访达中右键点击 `方寸.app` → 选择「打开」；或
-2. 在「系统设置 › 隐私与安全性」底部点击「仍要打开」。
+扫描主目录或启动盘需一次性授予**完全磁盘访问权限**（只读，不修改系统设置）：切到「空间」点击「去开启系统设置」，打开开关或将应用图标拖入列表，返回窗口即自动开始扫描。
 
-### 完全磁盘访问权限（Full Disk Access）
+## 开发
 
-主目录与启动盘包含桌面、文稿、下载、邮件等受保护目录。方寸在进入「空间」扫描主目录/启动盘前会引导一次性授予**完全磁盘访问权限**，避免 macOS 逐个弹出文件夹授权框：
-
-1. 点击应用内「去开启系统设置」，打开「系统设置 › 隐私与安全性 › 完全磁盘访问权限」；
-2. 若列表中已有「方寸」，打开开关；若尚未列出，将引导卡片上的方寸图标直接拖进列表即可；
-3. 切回方寸窗口后会自动检测权限并开始扫描。方寸对磁盘扫描和权限审计均为**只读**，不会擅自修改文件或系统设置。
-
-> **开发测试提示**：`just app` 默认会重置测试版的 TCC 授权、偏好与扫描缓存，避免临时签名（ad-hoc）重编后系统设置里残留旧哈希的已勾选幽灵条目；每次打包打开桌面 `方寸-测试.app` 都是全新开始。如需在运行 `just cert` 后跨构建保留权限与偏好，可使用 `TESSERA_KEEP_STATE=1 just app`。随时手动重置权限也可执行：
-> ```bash
-> tccutil reset SystemPolicyAllFiles com.b1mango.tessera
-> ```
-
-## 本地构建与测试
-
-环境要求：macOS 14+、Command Line Tools（Swift 6，无需安装完整 Xcode.app）、Rust（edition 2024）、[`just`](https://github.com/casey/just)。
+需要 macOS 14+、Command Line Tools（Swift 6，无需安装完整 Xcode.app）、Rust（edition 2024）与 [`just`](https://github.com/casey/just)。
 
 ```bash
-# 运行全部 Rust 测试、clippy、基准冒烟与 Swift 测试
-just test
-
-# 创建本机开发签名证书（只需执行一次，避免每次重编丢 FDA 权限）
-just cert
-
-# 构建 Release 版本并生成 ~/Desktop/方寸-测试.app
-just app
-
-# 运行扫描基准测试（可选指定目录）
-just bench ~/code
+just test             # 运行 Rust 测试、clippy -D warnings、基准冒烟与 Swift 测试
+just cert             # 创建本机开发签名证书「Tessera Dev」（可选，跨重编保留 FDA 权限）
+just app              # 构建 Release 并生成 ~/Desktop/方寸-测试.app（默认重置测试态）
+just bench ~/code     # 运行扫描基准测试
 ```
 
-## 架构简述
+> `just app` 默认重置测试版的 TCC 授权、偏好与扫描缓存，避免临时签名重编后残留旧哈希幽灵条目；使用 `just cert` 后若需保留状态，可运行 `TESSERA_KEEP_STATE=1 just app`。
 
-- `core/`：Rust workspace（`tessera-core` 静态库 + `tessera-bench`），负责文件树（48 字节定长节点）、并行扫描、分类与规则、Squarified 树图布局（24 字节紧凑 `TsRect`）、二进制缓存、FSEvents 增量回放与全树搜索，经 `cbindgen` 自动生成 C 头文件。
-- `mac/`：SwiftPM 工程（Swift 6 严格并发），通过零拷贝指针把 `TsRect` 直接上传 Metal 实例化绘制，所有破坏性操作统一收口在 `Services/TrashService.swift`。
-- `rules/`：TOML 格式的「值得一看」清理建议规则。
+## 代码结构
 
-## 致谢与许可声明
+| 目录 | 职责 |
+| --- | --- |
+| `core/crates/tessera-core` | Rust 核心：48B 节点树、并行扫描、分类与建议规则、Squarified 布局（24B `TsRect`）、缓存、FSEvents 增量、全树搜索及 `cbindgen` 头文件 |
+| `core/crates/tessera-bench` | 命令行扫描与布局基准工具 |
+| `mac/Sources/CTesseraCore` | Rust 静态库与 C FFI 桥接模块 |
+| `mac/Sources/Tessera` | SwiftUI + AppKit + Metal 原生界面；所有破坏性操作统一收口于 `Services/TrashService.swift` |
+| `rules/` | TOML 格式「值得一看」清理建议规则 |
+| `scripts/` | 本地签名证书与 `.app` 组装脚本 |
 
-本项目采用 **MIT License** 开源，见 [LICENSE](LICENSE)。
+## License
 
-- [tobi/disktree](https://github.com/tobi/disktree)（MIT）：参考磁盘树图的信息结构与可清理斜纹表达；
-- [Bulk Crap Uninstaller](https://github.com/BCUninstaller/Bulk-Crap-Uninstaller)（Apache-2.0）：参考应用卸载与残留置信度设计思路；
-- [Homebrew/homebrew-cask](https://github.com/Homebrew/homebrew-cask)（BSD-2-Clause）：后续 v0.2 将参考并附带其 zap 规则数据与许可声明。
+本项目采用 [MIT License](LICENSE) 开源。
+
+参考项目：[tobi/disktree](https://github.com/tobi/disktree)（MIT）、[Bulk Crap Uninstaller](https://github.com/BCUninstaller/Bulk-Crap-Uninstaller)（Apache-2.0）、[Homebrew/homebrew-cask](https://github.com/Homebrew/homebrew-cask)（BSD-2-Clause）。

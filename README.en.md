@@ -1,79 +1,61 @@
 # Tessera (方寸)
 
-[简体中文](README.md)
+<p align="center">
+  <img src="mac/Sources/Tessera/Resources/AppIcon.png" alt="Tessera" width="112" height="112" />
+</p>
 
-An open-source, local-first macOS application inventory, disk space treemap visualizer, and safe cleanup tool (MIT License).
+<p align="center">Local-first macOS app inventory, 120Hz Metal disk treemap, and guarded cleanup tool</p>
 
-> Current milestone: **v0.1** (multi-column app inventory, 120Hz Metal treemap visualizer, and guarded cleanup workflow). Full app uninstaller with leftover detection (v0.2) and read-only TCC privacy permission audit (v0.3) are planned next.
+<p align="center">
+  <img src="https://img.shields.io/badge/version-0.1.0-2ea043" alt="version 0.1.0" />
+  <img src="https://img.shields.io/badge/platform-macOS%2014%2B-1f6feb" alt="macOS 14+" />
+  <img src="https://img.shields.io/badge/core-Rust%20%C2%B7%20Swift%206%20%C2%B7%20Metal-6e7681" alt="Rust, Swift 6 and Metal" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3fb950" alt="MIT License" /></a>
+</p>
 
-## Features (v0.1)
+<p align="center"><a href="README.md">简体中文</a> · <strong>English</strong></p>
 
-- **Apps Inventory (Default View)**
-  - Native multi-column `NSTableView` displaying 14 fields: name, size, version, publisher, code-signing certificate, Team ID, Bundle ID, install source (Apple / App Store / Homebrew / Manual), architecture, install/modified/last-used dates, minimum OS, and location.
-  - Show/hide any column, drag to resize/reorder, click to sort, real-time multi-keyword search, and source filters.
-  - Fixed leftmost checkbox column for batch Move to Trash (asks running apps to quit gracefully first; uses Finder Trash so "Put Back" works).
-  - Double-click any app to inspect its disk footprint in Space; press Spacebar for Quick Look.
-- **Disk Space Visualization (Space)**
-  - Parallel Rust scanner using `getattrlistbulk` + `rayon`, with APFS firmlink traversal, hardlink deduplication, and iCloud dataless placeholder handling (counted as 0 on disk).
-  - Single-draw-call instanced Metal treemap at up to 120Hz with `⌘` + scroll wheel / pinch zoom anchored to the pointer and progressive drill-in / pop-out.
-  - Binary snapshot cache + macOS FSEvents incremental replay for fast cold opens.
-  - Full-tree multi-token search (`⌘F`), Spacebar Quick Look, 10-category classification with "Worth a Look" rules, and a volume space-check panel.
-- **Safe Cleanup Flow**
-  - Mark items for deletion with `⌘⌫` or context menu (parent marks automatically subsume marked descendants so sizes are never double-counted); persistent pending bar at the bottom of the inspector.
-  - Review sheet defaults to Finder Trash (`NSWorkspace.shared.recycle`), preserving "Put Back" metadata; items needing admin privileges batch into a single Finder prompt.
-  - Optional permanent delete behind an explicit second confirmation step; SIP/system paths, `/`, `~`, protected folders, and Tessera itself are always refused.
-  - Every operation is appended as JSON Lines to `~/Library/Logs/Tessera/operations.jsonl`.
+## Features
 
-## First Launch & Full Disk Access
+- **App Inventory**: Native 14-column table displaying name, size, version, publisher, code-signing certificate, Team ID, Bundle ID, install source, architecture, dates, and location; customizable columns, sorting, multi-keyword search, Spacebar Quick Look, and one-click jump to Space
+- **Guarded Batch Removal**: Checkboxes and review sheet moving apps via Finder Trash (keeping "Put Back"); prompts before stopping running apps and escalates administrator-owned apps through native macOS authentication
+- **Disk Space Treemap**: Parallel Rust scanner (`getattrlistbulk` + `rayon`) with APFS firmlink traversal, hardlink deduplication, and iCloud dataless handling; single-draw-call 120Hz Metal rendering with `⌘` + scroll / pinch zoom and progressive drill-in
+- **Instant Open & Full-Tree Search**: Binary snapshot cache with macOS FSEvents incremental replay; `⌘F` full-tree search, 10-category classification, "Worth a Look" rules, and volume space reconciliation
+- **Safe Cleanup Flow**: Mark items with `⌘⌫`, default to Finder Trash, require double confirmation for permanent deletion; enforces SIP/system/home/self/audit-log guards, POSIX file-identity checks, and write-ahead JSONL logging (`~/Library/Logs/Tessera/operations.jsonl`)
+- **Native macOS Craft**: System / Dark / Light themes and Simplified Chinese + English localization
 
-### Opening an Unsigned Public Build
+## Installation & Permissions
 
-Open-source builds are not Apple notarized. On first launch:
+Build locally using the commands below. Open-source builds are not notarized — on first launch, right-click the app in Finder and choose **Open** (or click **Open Anyway** in **System Settings › Privacy & Security**).
 
-1. Right-click `Tessera.app` in Finder and choose **Open**; or
-2. Click **Open Anyway** at the bottom of **System Settings › Privacy & Security**.
+Scanning Home or Startup Disk requires one-time **Full Disk Access** (strictly read-only): open the **Space** tab, click **Open System Settings**, enable Tessera (or drag its icon into the list), and switch back to start scanning automatically.
 
-### Full Disk Access
+## Development
 
-Home (`~`) and Startup Disk (`/`) contain protected folders such as Desktop, Documents, Downloads, and Mail. Before scanning them, Tessera prompts once for **Full Disk Access** to avoid repeated per-folder macOS dialogs:
-
-1. Click **Open System Settings** in the guide card to open **Privacy & Security › Full Disk Access**.
-2. Toggle Tessera on if listed, or drag the Tessera icon chip from the guide card directly into the list.
-3. Switch back to Tessera — access is re-checked automatically and scanning starts immediately. Scanning is strictly read-only.
-
-> **Developer note**: `just app` resets TCC grants, preferences, and scan caches by default so every rebuilt test bundle starts clean and never leaves a stale ad-hoc CDHash entry toggled ON in System Settings. After creating a persistent `"Tessera Dev"` cert with `just cert`, use `TESSERA_KEEP_STATE=1 just app` if you want to keep permissions across rebuilds. To manually reset FDA at any time:
-> ```bash
-> tccutil reset SystemPolicyAllFiles com.b1mango.tessera
-> ```
-
-## Building & Testing Locally
-
-Requirements: macOS 14+, Command Line Tools (Swift 6 — full `Xcode.app` is not required), Rust (edition 2024), and [`just`](https://github.com/casey/just).
+Requires macOS 14+, Command Line Tools (Swift 6 — full `Xcode.app` is not needed), Rust (edition 2024), and [`just`](https://github.com/casey/just).
 
 ```bash
-# Run Rust tests, clippy -D warnings, smoke benchmark, and Swift tests
-just test
-
-# Create a local dev signing certificate (one-time, preserves Full Disk Access)
-just cert
-
-# Build Release bundle and copy to ~/Desktop/方寸-测试.app
-just app
-
-# Run scanner benchmark
-just bench ~/code
+just test             # Run Rust tests, clippy -D warnings, smoke benchmark, and Swift tests
+just cert             # Create local dev cert "Tessera Dev" (optional; preserves FDA across rebuilds)
+just app              # Build Release bundle to ~/Desktop/方寸-测试.app (resets test state by default)
+just bench ~/code     # Run scanner benchmark
 ```
 
-## Architecture
+> `just app` resets TCC grants, preferences, and scan caches by default so ad-hoc rebuilds never leave stale ghost rows in System Settings. Use `TESSERA_KEEP_STATE=1 just app` to preserve state when using `just cert`.
 
-- `core/`: Rust workspace (`tessera-core` staticlib + `tessera-bench`) implementing the 48-byte unified node tree, parallel scanner, classifier/rules, Squarified layout (packed 24-byte `TsRect`), binary cache, FSEvents replay, and full-tree search with `cbindgen`-generated C headers.
-- `mac/`: SwiftPM app (Swift 6 strict concurrency) rendering `TsRect` zero-copy with Metal instancing; all destructive file operations are isolated in `Services/TrashService.swift`.
-- `rules/`: TOML rules powering "Worth a Look" cleanup suggestions.
+## Structure
 
-## License & Acknowledgments
+| Path | Responsibility |
+| --- | --- |
+| `core/crates/tessera-core` | Rust core: 48B node tree, parallel scanner, classifier & rules, Squarified layout (24B `TsRect`), cache, FSEvents replay, full-tree search, and `cbindgen` C headers |
+| `core/crates/tessera-bench` | CLI scanner and layout benchmark tool |
+| `mac/Sources/CTesseraCore` | Rust staticlib and C FFI bridge target |
+| `mac/Sources/Tessera` | SwiftUI + AppKit + Metal app; all destructive operations isolated in `Services/TrashService.swift` |
+| `rules/` | TOML rules for "Worth a Look" cleanup suggestions |
+| `scripts/` | Local signing certificate and `.app` assembly scripts |
 
-Released under the **MIT License** — see [LICENSE](LICENSE).
+## License
 
-- [tobi/disktree](https://github.com/tobi/disktree) (MIT): inspiration for treemap layout hierarchy and cleanable striping.
-- [Bulk Crap Uninstaller](https://github.com/BCUninstaller/Bulk-Crap-Uninstaller) (Apache-2.0): inspiration for uninstaller leftover confidence concepts.
-- [Homebrew/homebrew-cask](https://github.com/Homebrew/homebrew-cask) (BSD-2-Clause): planned data source for v0.2 zap rules with full license attribution.
+Released under the [MIT License](LICENSE).
+
+Acknowledgments: [tobi/disktree](https://github.com/tobi/disktree) (MIT), [Bulk Crap Uninstaller](https://github.com/BCUninstaller/Bulk-Crap-Uninstaller) (Apache-2.0), [Homebrew/homebrew-cask](https://github.com/Homebrew/homebrew-cask) (BSD-2-Clause).
