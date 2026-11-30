@@ -335,6 +335,7 @@
 "leftover.reason.teamID" = "Matches signing team %@, used by this app only.";
 "leftover.reason.sharedTeam" = "May be shared with %@, which has the same signing team.";
 "leftover.reason.sharedInstall" = "Another installed copy of this app (%@) still uses this data.";
+"leftover.reason.containsUserData" = "May contain local volumes, keys, or project data (%@); unchecked by default.";
 "leftover.reason.name" = "Matches the name of %@.";
 "leftover.reason.fuzzy" = "The name may be related to %@.";
 "leftover.reason.receipt" = "Receipt for package %@.";
@@ -350,6 +351,7 @@
 "uninstall.error.uninstallerPath" = "The uninstaller path is missing or invalid.";
 "uninstall.error.uninstallerOpen" = "macOS could not open the uninstaller.";
 "uninstall.error.appNotRemoved" = "Skipped because the application bundle was not removed.";
+"uninstall.error.containsRetainedItem" = "Skipped because this directory contains a retained child item (unchecked or its owning app was not removed).";
 
 /* M5: App real footprint, uninstall review & Space By-App view */
 "apps.column.associatedSize" = "App Data";

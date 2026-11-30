@@ -112,7 +112,6 @@
         "Android Studio.app"
       ],
       "trash": [
-        "~/.android",
         "~/Library/Application Support/Google/AndroidStudio2026.2",
         "~/Library/Caches/Google/AndroidStudio2026.2",
         "~/Library/Logs/Google/AndroidStudio2026.2",
@@ -464,7 +463,6 @@
         "com.docker.docker"
       ],
       "trash": [
-        "~/.docker",
         "~/Library/Application Scripts/com.docker.helper",
         "~/Library/Application Scripts/group.com.docker",
         "~/Library/Application Support/Docker Desktop",
@@ -477,9 +475,7 @@
         "~/Library/Caches/com.docker.docker",
         "~/Library/Caches/com.plausiblelabs.crashreporter.data/com.docker.docker",
         "~/Library/Caches/docker-secrets-engine",
-        "~/Library/Containers/com.docker.docker",
         "~/Library/Containers/com.docker.helper",
-        "~/Library/Group Containers/group.com.docker",
         "~/Library/HTTPStorages/com.docker.docker",
         "~/Library/HTTPStorages/com.docker.docker.binarycookies",
         "~/Library/Logs/Docker Desktop",

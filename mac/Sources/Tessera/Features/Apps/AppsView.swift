@@ -279,9 +279,9 @@ struct AppInspectorView: View {
                         } label: {
                             Label(L10n.string("apps.action.uninstall"), systemImage: "trash")
                         }
-                        if let uninstaller = record.bundledUninstallerPath {
+                        if record.bundledUninstallerPath != nil {
                             Button(L10n.string("apps.action.openUninstaller")) {
-                                model.apps.launchBundledUninstaller(at: uninstaller, forApp: record)
+                                model.apps.beginUninstall(for: record)
                             }
                         }
                     }

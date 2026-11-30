@@ -256,7 +256,9 @@ struct AppInventoryService: Sendable {
         let bundleID = string("CFBundleIdentifier")
         let caskEntry = casks?.entry(for: url)
         let caskToken = caskEntry?.token
-        let caskPrefix = caskEntry?.brewPrefix
+        // Only expose `caskPrefix` (which enables `brew uninstall --cask`) when
+        // the cask is single-app AND its exact installed path is verified.
+        let caskPrefix = caskEntry?.isBrewUninstallable == true ? caskEntry?.brewPrefix : nil
         let pkgReceiptIDs = receipts?.receiptIDs(for: url, bundleID: bundleID) ?? []
         let sharedPkgReceiptIDs = receipts?.sharedReceiptIDs(for: url, receiptIDs: pkgReceiptIDs) ?? []
 

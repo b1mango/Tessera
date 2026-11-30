@@ -36,6 +36,12 @@ FORBIDDEN_PREFIXES = (
     "~/Library/Messages",
     "~/Library/Calendars",
     "~/Library/Contacts",
+    "~/Library/Android/sdk",
+    "~/Library/DBeaverData",
+    "~/Library/Containers/com.docker.docker",
+    "~/Library/Group Containers/group.com.docker",
+    "~/.android",
+    "~/.docker",
     "/System",
     "/usr",
     "/bin",
@@ -43,6 +49,8 @@ FORBIDDEN_PREFIXES = (
     "/etc",
     "/private/etc",
     "/Library/Apple",
+    "/var/db/receipts",
+    "/private/var/db/receipts",
 )
 
 
@@ -57,10 +65,8 @@ def safe_path(path):
         f = forbidden.lower()
         if lowered == f or lowered.startswith(f + "/"):
             return False
-    # Never allow a wildcard directly in ~ or /
-    if path.startswith("~/") and len(parts) == 2 and ("*" in parts[1] or "?" in parts[1]):
-        return False
-    if path.startswith("/") and len(parts) == 2 and ("*" in parts[1] or "?" in parts[1]):
+    # Never allow a wildcard in the first component after ~/ or / regardless of suffix depth.
+    if len(parts) >= 2 and ("*" in parts[1] or "?" in parts[1]):
         return False
     return True
 

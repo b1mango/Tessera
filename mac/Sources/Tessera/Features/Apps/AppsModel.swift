@@ -129,13 +129,37 @@ final class AppsModel {
     }
 
     /// Receives Full Disk Access probe updates from `SystemStatusModel`.
-    /// When FDA newly becomes granted, re-runs background footprint enrichment
-    /// so previously skipped Containers/Group Containers become visible.
+    /// - When FDA becomes granted: re-runs background footprint enrichment so
+    ///   Containers/Group Containers appear.
+    /// - When FDA is revoked: immediately cancels active scans & plan tasks,
+    ///   drops stale cached footprints, and rebuilds any open review plan under
+    ///   `hasFullDiskAccess = false` so revoked protected paths are never submitted.
     func updateFullDiskAccess(_ granted: Bool?) {
         let wasGranted = fullDiskAccess == true
         if fullDiskAccess != granted { fullDiskAccess = granted }
         if !wasGranted, granted == true, !records.isEmpty, !isLoading {
             enrichFootprints(for: records)
+        } else if granted == false {
+            footprintTask?.cancel()
+            footprintTask = nil
+            isEnrichingFootprint = false
+            if !footprintsByAppPath.isEmpty {
+                footprintsByAppPath = [:]
+                let cleared = records.map { rec -> AppRecord in
+                    var copy = rec
+                    copy.associatedBytes = 0
+                    copy.associatedCount = 0
+                    return copy
+                }
+                install(cleared)
+            }
+            if !records.isEmpty && !isLoading {
+                enrichFootprints(for: records)
+            }
+            if trashPhase == .review || trashPhase == .confirmingStopRunning {
+                trashPhase = .review
+                rebuildPlansForCurrentCandidates()
+            }
         }
     }
 
@@ -350,15 +374,45 @@ final class AppsModel {
         lastCaskResults = []
         lastPkgForgetResults = []
         runningCandidatePaths = TrashService.runningPaths(of: candidates.map { TrashTarget($0) })
-        isScanningPlans = true
         trashPhase = .review
+        rebuildPlansForCurrentCandidates()
+    }
 
+    private func rebuildPlansForCurrentCandidates() {
+        planTask?.cancel()
+        leftoverIdentities = [:]
+        leftoverOwners = [:]
+        bundledUninstallerIdentities = [:]
+        uninstallPlans = []
+        planLeftovers = []
+        selectedLeftoverPaths = []
+        brewCaskSelectedAppPaths = []
+        bundledUninstallerResult = nil
+        isScanningPlans = true
+
+        let candidates = trashCandidates
+        let symlinkPaths = Set(
+            candidates.filter { trashCandidateIdentities[$0.path]?.isSymlink == true }.map(\.path)
+        )
         let scanner = effectiveLeftoverService
         let allApps = records
         planTask = Task {
             let plans = await Task.detached(priority: .userInitiated) {
-                candidates.map { app in
-                    scanner.buildUninstallPlan(for: app, allApps: allApps, includeReceiptFiles: true)
+                candidates.map { app -> AppUninstallPlan in
+                    // Removing a `.app` symlink ONLY deletes the symlink itself —
+                    // never sweep the target application's data or receipts!
+                    if symlinkPaths.contains(app.path) {
+                        return AppUninstallPlan(
+                            app: app,
+                            leftovers: [],
+                            pkgReceiptIDs: [],
+                            caskToken: nil,
+                            caskPrefix: nil,
+                            bundledUninstallerPath: nil,
+                            matchedZapRule: false
+                        )
+                    }
+                    return scanner.buildUninstallPlan(for: app, allApps: allApps, includeReceiptFiles: true)
                 }
             }.value
             guard !Task.isCancelled, self.trashPhase == .review else { return }
@@ -368,6 +422,7 @@ final class AppsModel {
 
     /// Populates plans and freezes POSIX file identities for every discovered
     /// leftover item and bundled uninstaller (default-selecting ONLY `.high`).
+    /// Propagates descendant ownership up to ancestor directories across plans.
     func applyUninstallPlans(_ plans: [AppUninstallPlan]) {
         uninstallPlans = plans
         var byPath: [String: AppLeftoverItem] = [:]
@@ -375,27 +430,44 @@ final class AppsModel {
         var uninstallerIDs: [String: (appURL: URL, identity: FileIdentity)] = [:]
 
         for plan in plans {
+            // Never attach leftovers/uninstallers/receipts to symlink app entries.
+            guard trashCandidateIdentities[plan.app.path]?.isSymlink != true else { continue }
             if let uninstallerPath = plan.bundledUninstallerPath,
-                let id = FileIdentity.capture(atPath: uninstallerPath)
+                let id = FileIdentity.capture(atPath: uninstallerPath),
+                !id.isSymlink
             {
                 uninstallerIDs[uninstallerPath] = (plan.app.url, id)
             }
             for item in plan.leftovers {
                 owners[item.path, default: []].insert(plan.app.path)
                 if let existing = byPath[item.path] {
-                    // Shared/lower confidence safety: never promote a shared low item.
-                    let existingShared =
-                        existing.reasonKey == "leftover.reason.sharedTeam"
-                        || existing.reasonKey == "leftover.reason.sharedInstall"
-                    let incomingShared =
-                        item.reasonKey == "leftover.reason.sharedTeam"
-                        || item.reasonKey == "leftover.reason.sharedInstall"
+                    // Shared/lower confidence safety: never promote a shared/user-data low item.
+                    let protectedReasons: Set<String> = [
+                        "leftover.reason.sharedTeam",
+                        "leftover.reason.sharedInstall",
+                        "leftover.reason.containsUserData",
+                    ]
+                    let existingShared = protectedReasons.contains(existing.reasonKey)
+                    let incomingShared = protectedReasons.contains(item.reasonKey)
                     if existingShared { continue }
                     if incomingShared || item.confidence < existing.confidence {
                         byPath[item.path] = item
                     }
                 } else {
                     byPath[item.path] = item
+                }
+            }
+        }
+        // Merge parent/child ownership across all plans: if directory P contains
+        // leftover C from another app, P's owners MUST include C's owners too so
+        // removing P requires ALL owning apps to succeed.
+        let allPaths = Array(byPath.keys)
+        for parentPath in allPaths {
+            for childPath in allPaths where childPath != parentPath {
+                if ProtectedLocations.isSameOrInside(childPath, parentPath),
+                    let childOwners = owners[childPath]
+                {
+                    owners[parentPath, default: []].formUnion(childOwners)
                 }
             }
         }
@@ -444,7 +516,12 @@ final class AppsModel {
     }
 
     func setBrewCaskSelected(for app: AppRecord, _ selected: Bool) {
-        guard trashPhase == .review, app.caskToken != nil, trashCandidateIdentities[app.path] != nil else { return }
+        guard trashPhase == .review,
+            app.caskToken != nil,
+            app.caskPrefix != nil,
+            let id = trashCandidateIdentities[app.path],
+            !id.isSymlink
+        else { return }
         if selected {
             brewCaskSelectedAppPaths.insert(app.path)
         } else {
@@ -458,14 +535,22 @@ final class AppsModel {
 
     var detectedBundledUninstallers: [(app: AppRecord, path: String)] {
         uninstallPlans.compactMap { plan in
-            guard let path = plan.bundledUninstallerPath else { return nil }
+            guard let path = plan.bundledUninstallerPath,
+                bundledUninstallerIdentities[path] != nil,
+                let appID = trashCandidateIdentities[plan.app.path],
+                !appID.isSymlink
+            else { return nil }
             return (plan.app, path)
         }
     }
 
     var detectedHomebrewCasks: [(app: AppRecord, token: String)] {
         uninstallPlans.compactMap { plan in
-            guard let token = plan.caskToken else { return nil }
+            guard let token = plan.caskToken,
+                plan.caskPrefix != nil,
+                let appID = trashCandidateIdentities[plan.app.path],
+                !appID.isSymlink
+            else { return nil }
             return (plan.app, token)
         }
     }
@@ -504,16 +589,24 @@ final class AppsModel {
         trashCandidates.filter { runningCandidatePaths.contains($0.path) }.map(\.name)
     }
 
+    /// Launches a bundled uninstaller ONLY using the identities frozen when the
+    /// review opened (never re-sampling on click).
     func launchBundledUninstaller(at path: String, forApp record: AppRecord? = nil) {
         guard trashPhase != .running else { return }
-        let frozen = bundledUninstallerIdentities[path]
-        let appURL = frozen?.appURL ?? record?.url
-        let appIdentity = appURL.flatMap { trashCandidateIdentities[$0.path] ?? FileIdentity.capture(atPath: $0.path) }
-        let uninstallerIdentity = frozen?.identity ?? FileIdentity.capture(atPath: path)
+        guard let frozen = bundledUninstallerIdentities[path] else {
+            bundledUninstallerResult = CommandActionResult(
+                title: L10n.string("uninstall.action.bundled"),
+                command: "open \(path)",
+                succeeded: false,
+                error: TrashRejection.unverifiedIdentity.message
+            )
+            return
+        }
+        let appIdentity = trashCandidateIdentities[frozen.appURL.path]
         bundledUninstallerResult = uninstallService.launchBundledUninstaller(
             at: path,
-            expectedIdentity: uninstallerIdentity,
-            forApp: appURL,
+            expectedIdentity: frozen.identity,
+            forApp: frozen.appURL,
             expectedAppIdentity: appIdentity
         )
     }
@@ -544,9 +637,10 @@ final class AppsModel {
     /// Immutable execution snapshot captured BEFORE any `await` so in-flight UI
     /// state cannot mutate the active batch.
     private struct ExecutionSnapshot {
-        let brewApps: [(app: AppRecord, token: String, prefix: String?, identity: FileIdentity?)]
+        let brewApps: [(app: AppRecord, token: String, prefix: String, identity: FileIdentity?)]
         let trashAppTargets: [TrashTarget]
-        let selectedLeftovers: [(item: AppLeftoverItem, identity: FileIdentity?, owners: Set<String>)]
+        let symlinkAppPaths: Set<String>
+        let allPlanLeftovers: [(item: AppLeftoverItem, identity: FileIdentity?, owners: Set<String>, selected: Bool)]
         let forgetPkgReceipts: Bool
         let receiptsByAppPath: [String: [String]]
     }
@@ -561,24 +655,40 @@ final class AppsModel {
         }
         trashPhase = .running
 
+        let symlinkPaths = Set(
+            trashCandidates.filter { trashCandidateIdentities[$0.path]?.isSymlink == true }.map(\.path)
+        )
         // Capture immutable execution snapshot before any asynchronous mutation.
         let brewPaths = Set(
             trashCandidates
-                .filter { brewCaskSelectedAppPaths.contains($0.path) && $0.caskToken != nil }
+                .filter {
+                    brewCaskSelectedAppPaths.contains($0.path)
+                        && $0.caskToken != nil
+                        && $0.caskPrefix != nil
+                        && !symlinkPaths.contains($0.path)
+                }
                 .map(\.path)
         )
         let snapshot = ExecutionSnapshot(
             brewApps: trashCandidates.compactMap { app in
-                guard brewPaths.contains(app.path), let token = app.caskToken else { return nil }
-                return (app, token, app.caskPrefix, trashCandidateIdentities[app.path])
+                guard brewPaths.contains(app.path), let token = app.caskToken, let prefix = app.caskPrefix else {
+                    return nil
+                }
+                return (app, token, prefix, trashCandidateIdentities[app.path])
             },
             trashAppTargets: trashCandidates
                 .filter { !brewPaths.contains($0.path) }
                 .map { record in
                     TrashTarget(record, expectedIdentity: trashCandidateIdentities[record.path])
                 },
-            selectedLeftovers: selectedLeftovers.map { item in
-                (item, leftoverIdentities[item.path], leftoverOwners[item.path] ?? [])
+            symlinkAppPaths: symlinkPaths,
+            allPlanLeftovers: planLeftovers.map { item in
+                (
+                    item,
+                    leftoverIdentities[item.path],
+                    leftoverOwners[item.path] ?? [],
+                    selectedLeftoverPaths.contains(item.path)
+                )
             },
             forgetPkgReceipts: forgetPkgReceipts,
             receiptsByAppPath: Dictionary(
@@ -591,8 +701,25 @@ final class AppsModel {
         var auditLogError: String?
 
         // PHASE 1A: Homebrew Cask `.app` uninstalls (`brew uninstall --cask`, no `--zap`).
+        // Verify frozen identity BEFORE stopping running processes, then re-verify inside uninstallHomebrewCask.
         for entry in snapshot.brewApps {
-            let target = TrashTarget(entry.app, expectedIdentity: entry.identity)
+            guard let expectedID = entry.identity, !expectedID.isSymlink else {
+                let fail = await uninstallService.uninstallHomebrewCask(
+                    token: entry.token, brewPrefix: entry.prefix,
+                    expectedAppURL: entry.app.url, expectedIdentity: nil)
+                if let results = fail.caskResults { caskResults.append(contentsOf: results) }
+                if auditLogError == nil { auditLogError = fail.auditLogError }
+                continue
+            }
+            guard let currentID = FileIdentity.capture(atPath: entry.app.path), currentID == expectedID else {
+                let fail = await uninstallService.uninstallHomebrewCask(
+                    token: entry.token, brewPrefix: entry.prefix,
+                    expectedAppURL: entry.app.url, expectedIdentity: expectedID)
+                if let results = fail.caskResults { caskResults.append(contentsOf: results) }
+                if auditLogError == nil { auditLogError = fail.auditLogError }
+                continue
+            }
+            let target = TrashTarget(entry.app, expectedIdentity: expectedID)
             if TrashService.isRunning(target) {
                 let stopped = await trashService.stopRunningProcesses(for: target, forceStop: forceStopRunning)
                 if !stopped {
@@ -611,7 +738,7 @@ final class AppsModel {
                 token: entry.token,
                 brewPrefix: entry.prefix,
                 expectedAppURL: entry.app.url,
-                expectedIdentity: entry.identity
+                expectedIdentity: expectedID
             )
             if let results = caskReport.caskResults {
                 caskResults.append(contentsOf: results)
@@ -632,28 +759,29 @@ final class AppsModel {
 
         let trashedAppPaths = Set(appReport.succeeded.map(\.path))
         let removedAppPaths = trashedAppPaths.union(brewRemovedPaths)
+        // Symlink `.app` removals NEVER authorize Phase 2 leftover cleanup or Phase 3 receipt forget!
+        let removedRealAppPaths = removedAppPaths.subtracting(snapshot.symlinkAppPaths)
 
-        // PHASE 2: Remove selected leftovers ONLY when every owning candidate app
-        // was actually removed in Phase 1. If an app failed to uninstall, keep all
-        // of its data intact and report why the leftover was skipped.
+        // PHASE 2: Remove selected leftovers ONLY when:
+        // (a) every owning real app was confirmed removed in Phase 1, AND
+        // (b) no descendant leftover inside a directory target is being retained
+        //     (either unchecked by user or owned by an app that failed Phase 1).
+        let retainedPaths: Set<String> = Set(
+            snapshot.allPlanLeftovers.compactMap { entry in
+                let ownersRemoved = !entry.owners.isEmpty && entry.owners.isSubset(of: removedRealAppPaths)
+                return (!entry.selected || !ownersRemoved) ? entry.item.path : nil
+            }
+        )
+
         var eligibleLeftoverTargets: [TrashTarget] = []
         var skippedLeftoverResults: [TrashItemResult] = []
         var seenPaths = Set(snapshot.trashAppTargets.map { $0.url.standardizedFileURL.path })
 
-        for entry in snapshot.selectedLeftovers {
+        for entry in snapshot.allPlanLeftovers where entry.selected {
             let standardized = entry.item.url.standardizedFileURL.path
             guard seenPaths.insert(standardized).inserted else { continue }
-            let ownersRemoved = !entry.owners.isEmpty && entry.owners.isSubset(of: removedAppPaths)
-            if ownersRemoved {
-                eligibleLeftoverTargets.append(
-                    TrashTarget(
-                        url: entry.item.url,
-                        name: entry.item.name,
-                        bytes: entry.item.sizeBytes,
-                        expectedIdentity: entry.identity
-                    )
-                )
-            } else {
+            let ownersRemoved = !entry.owners.isEmpty && entry.owners.isSubset(of: removedRealAppPaths)
+            if !ownersRemoved {
                 skippedLeftoverResults.append(
                     TrashItemResult(
                         path: entry.item.path,
@@ -662,7 +790,32 @@ final class AppsModel {
                         error: L10n.string("uninstall.error.appNotRemoved")
                     )
                 )
+                continue
             }
+            let containsRetainedChild =
+                (entry.identity?.isDirectory == true)
+                && retainedPaths.contains { childPath in
+                    childPath != entry.item.path && ProtectedLocations.isSameOrInside(childPath, entry.item.path)
+                }
+            if containsRetainedChild {
+                skippedLeftoverResults.append(
+                    TrashItemResult(
+                        path: entry.item.path,
+                        name: entry.item.name,
+                        bytes: entry.item.sizeBytes,
+                        error: L10n.string("uninstall.error.containsRetainedItem")
+                    )
+                )
+                continue
+            }
+            eligibleLeftoverTargets.append(
+                TrashTarget(
+                    url: entry.item.url,
+                    name: entry.item.name,
+                    bytes: entry.item.sizeBytes,
+                    expectedIdentity: entry.identity
+                )
+            )
         }
 
         let leftoverReport =
@@ -677,12 +830,12 @@ final class AppsModel {
             auditLogError: auditLogError
         )
 
-        // PHASE 3: Forget exclusive `.pkg` receipts ONLY for apps removed in Phase 1.
+        // PHASE 3: Forget exclusive `.pkg` receipts ONLY for real apps removed in Phase 1.
         var pkgForgetResults: [CommandActionResult] = []
         if snapshot.forgetPkgReceipts {
             let receiptsToForget = Array(
                 Set(
-                    removedAppPaths.flatMap { snapshot.receiptsByAppPath[$0] ?? [] }
+                    removedRealAppPaths.flatMap { snapshot.receiptsByAppPath[$0] ?? [] }
                 )
             ).sorted()
             if !receiptsToForget.isEmpty {

@@ -335,6 +335,7 @@
 "leftover.reason.teamID" = "匹配当前仅此应用使用的签名团队 %@。";
 "leftover.reason.sharedTeam" = "可能与同一签名团队的应用 %@ 共享。";
 "leftover.reason.sharedInstall" = "此应用的另一份安装（%@）仍在使用这些数据。";
+"leftover.reason.containsUserData" = "该目录可能包含本地卷、密钥或工程数据（%@），默认不选。";
 "leftover.reason.name" = "匹配应用 %@ 的名称。";
 "leftover.reason.fuzzy" = "名称可能与 %@ 有关。";
 "leftover.reason.receipt" = "安装包 %@ 的收据。";
@@ -350,6 +351,7 @@
 "uninstall.error.uninstallerPath" = "卸载程序路径不存在或无效。";
 "uninstall.error.uninstallerOpen" = "macOS 无法打开卸载程序。";
 "uninstall.error.appNotRemoved" = "应用本体未能移除，已跳过其关联数据的清理。";
+"uninstall.error.containsRetainedItem" = "该目录内包含仍需保留的子项（未勾选或所属应用未移除），已跳过整目录删除。";
 
 /* M5: 应用真实占用、卸载复核与按应用聚合树图 */
 "apps.column.associatedSize" = "关联数据";

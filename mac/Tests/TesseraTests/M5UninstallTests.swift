@@ -292,6 +292,9 @@ struct M5UninstallTests {
 
     @MainActor @Test func commandValidationWriteAheadAndPermissionFallback() async throws {
         let tree = try TemporaryTree()
+        let appURL = try tree.file("Example.app/Contents/Info.plist", bytes: 16)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let appID = try #require(FileIdentity.capture(atPath: appURL.path))
         let log = OperationLog(directory: tree.url.appendingPathComponent("audit"))
         let service = AppUninstallService(trashService: TrashService(log: log), runner: { executable, arguments in
             let preceding = try #require(log.entries().last)
@@ -311,16 +314,29 @@ struct M5UninstallTests {
             default: Issue.record("Unexpected executable \(executable)")
             }
             return .init(status: 0, output: Data(), error: "")
-        }, brewExecutable: { _ in "/opt/homebrew/bin/brew" })
+        }, brewExecutable: { prefix in prefix == "/opt/homebrew" ? "/opt/homebrew/bin/brew" : nil })
         for token in ["--all", "a;true", "example\n", "example/other"] {
-            let report = await service.uninstallHomebrewCask(token: token)
+            let report = await service.uninstallHomebrewCask(
+                token: token, brewPrefix: "/opt/homebrew", expectedAppURL: appURL, expectedIdentity: appID)
             #expect(report.caskResults?.first?.succeeded == false)
         }
+        // #5: Missing identity or unrecognized prefix is rejected fail-closed.
+        #expect(
+            await service.uninstallHomebrewCask(
+                token: "example@beta+", brewPrefix: "/opt/homebrew", expectedAppURL: appURL, expectedIdentity: nil
+            ).caskResults?.first?.succeeded == false
+        )
+        #expect(
+            await service.uninstallHomebrewCask(
+                token: "example@beta+", brewPrefix: "/tmp/fakebrew", expectedAppURL: appURL, expectedIdentity: appID
+            ).caskResults?.first?.succeeded == false
+        )
         let invalid = await service.forgetPackages(["../pkg", "--all", "bad id", "com.vendor.example\n"])
         #expect(invalid.pkgForgetResults?.count == 4)
         #expect(invalid.pkgForgetResults?.allSatisfy { !$0.succeeded } == true)
         #expect(try log.entries().allSatisfy { $0.result == "rejected" })
-        let cask = await service.uninstallHomebrewCask(token: "example@beta+")
+        let cask = await service.uninstallHomebrewCask(
+            token: "example@beta+", brewPrefix: "/opt/homebrew", expectedAppURL: appURL, expectedIdentity: appID)
         let pkg = await service.forgetPackages(["com.vendor.example", "com.vendor.example"])
         #expect(cask.caskResults?.first?.succeeded == true && cask.auditLogError == nil)
         #expect(pkg.pkgForgetResults?.count == 1 && pkg.pkgForgetResults?.first?.succeeded == true && pkg.auditLogError == nil)
@@ -333,13 +349,17 @@ struct M5UninstallTests {
 
     @MainActor @Test func commandsFailClosedWhenAuditIntentCannotBeWritten() async throws {
         let tree = try TemporaryTree()
+        let appURL = try tree.file("Example.app/Contents/Info.plist", bytes: 16)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let appID = try #require(FileIdentity.capture(atPath: appURL.path))
         let blocked = try tree.file("audit", bytes: 4)
         let service = AppUninstallService(trashService: TrashService(log: OperationLog(directory: blocked)),
             runner: { _, _ in
                 Issue.record("Mutation ran without durable audit intent")
                 return .init(status: 0, output: Data(), error: "")
-            }, brewExecutable: { _ in "/opt/homebrew/bin/brew" })
-        let cask = await service.uninstallHomebrewCask(token: "example")
+            }, brewExecutable: { prefix in prefix == "/opt/homebrew" ? "/opt/homebrew/bin/brew" : nil })
+        let cask = await service.uninstallHomebrewCask(
+            token: "example", brewPrefix: "/opt/homebrew", expectedAppURL: appURL, expectedIdentity: appID)
         let pkg = await service.forgetPackages(["com.vendor.example"])
         #expect(cask.caskResults?.first?.succeeded == false && cask.auditLogError != nil)
         #expect(pkg.pkgForgetResults?.first?.succeeded == false && pkg.auditLogError != nil)
@@ -620,16 +640,28 @@ struct M5UninstallTests {
         #expect(!noFDAPlan.leftovers.contains { $0.kind == .containers })
         #expect(noFDAPlan.leftovers.contains { $0.kind == .applicationSupport })
 
-        // #5: Cask info does NOT match an unrelated manual copy in ~/Applications by filename alone.
+        // #5: Cask info verifies configured appdir vs unverified fallback & multi-app casks.
         let json = try tree.file("opt/homebrew/Caskroom/dup/.metadata/1/a/Casks/dup.json", bytes: 0)
-        try Data(#"{"artifacts":[{"app":["Dup.app"]}]}"#.utf8).write(to: json)
+        let appsDirPath = tree.url.appendingPathComponent("Applications").standardizedFileURL.path
+        try Data(#"{"config":{"explicit":{"appdir":"\#(appsDirPath)"}},"artifacts":[{"app":["Dup.app"]}]}"#.utf8).write(to: json)
+        let unconfigured = try tree.file("opt/homebrew/Caskroom/custom/.metadata/1/a/Casks/custom.json", bytes: 0)
+        try Data(#"{"artifacts":[{"app":["Custom.app"]}]}"#.utf8).write(to: unconfigured)
+        let multi = try tree.file("opt/homebrew/Caskroom/suite/.metadata/1/a/Casks/suite.json", bytes: 0)
+        try Data(#"{"config":{"default":{"appdir":"\#(appsDirPath)"}},"artifacts":[{"app":["SuiteA.app"]},{"app":["SuiteB.app"]}]}"#.utf8).write(to: multi)
         let casks = HomebrewCaskInfo(
             caskrooms: [tree.url.appendingPathComponent("opt/homebrew/Caskroom")],
             applicationsRoot: tree.url.appendingPathComponent("Applications")
         )
         #expect(casks.entry(for: appA)?.token == "dup")
-        #expect(casks.entry(for: appA)?.brewPrefix == tree.url.appendingPathComponent("opt/homebrew").standardizedFileURL.path)
+        #expect(casks.entry(for: appA)?.isBrewUninstallable == true)
         #expect(casks.entry(for: appB) == nil)
+        // Missing config.appdir -> NOT brew-uninstallable (could live in a custom --appdir!).
+        let customApp = tree.url.appendingPathComponent("Applications/Custom.app")
+        #expect(casks.entry(for: customApp)?.isBrewUninstallable == false)
+        // Multi-app cask -> NOT single-app brew-uninstallable!
+        let suiteA = tree.url.appendingPathComponent("Applications/SuiteA.app")
+        #expect(casks.entry(for: suiteA)?.isMultiApp == true)
+        #expect(casks.entry(for: suiteA)?.isBrewUninstallable == false)
     }
 
     @MainActor @Test func spaceModeSwitchBackPreservesFDAGateAndUninstallerAuditErrorSurfaces() throws {
@@ -647,9 +679,126 @@ struct M5UninstallTests {
         let tree = try TemporaryTree()
         let blocked = try tree.file("audit-file", bytes: 4)
         let uninstall = AppUninstallService(trashService: TrashService(log: OperationLog(directory: blocked)))
-        let res = uninstall.launchBundledUninstaller(at: "/nonexistent/Fake.app")
+        let res = uninstall.launchBundledUninstaller(
+            at: "/nonexistent/Fake.app",
+            expectedIdentity: nil,
+            forApp: URL(fileURLWithPath: "/Applications/Fake.app"),
+            expectedAppIdentity: nil
+        )
         #expect(!res.succeeded)
         #expect(res.auditLogError != nil)
+    }
+
+    @MainActor @Test func symlinkAppParentChildRetentionFDARevocationAndReceiptsHardening() async throws {
+        let tree = try TemporaryTree()
+        let log = OperationLog(directory: tree.url.appendingPathComponent("audit"))
+
+        // #1: Removing a `.app` symlink must NEVER trigger leftover cleanup or pkgutil --forget.
+        let realTarget = try tree.file("External/Target.app/Contents/Info.plist", bytes: 16)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let symlinkApp = tree.url.appendingPathComponent("Applications/Target.app")
+        try FileManager.default.createDirectory(at: symlinkApp.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symlinkApp, withDestinationURL: realTarget)
+        let targetCache = try tree.file("Library/Caches/com.vendor.target/cache", bytes: 64).deletingLastPathComponent()
+
+        var trashed: [String] = []
+        let trash = TrashService(log: log, home: tree.canonicalPath, recycle: { url in trashed.append(url.path) })
+        let uninstall = AppUninstallService(trashService: trash, runner: { _, _ in
+            Issue.record("No command should run for symlink .app removal")
+            return .init(status: 0, output: Data(), error: "")
+        })
+        let leftover = AppLeftoverService(
+            home: tree.canonicalPath,
+            systemLibraryRoot: tree.canonicalPath + "/SystemLibrary",
+            receiptsRoot: tree.canonicalPath + "/receipts",
+            zapCatalog: .init(rules: []),
+            auditLogURL: log.fileURL,
+            hasFullDiskAccess: true
+        )
+        let defaults = UserDefaults(suiteName: "tessera.test.m5.p0.\(UUID().uuidString)")!
+        let symModel = AppsModel(
+            defaults: defaults, trashService: trash, leftoverService: leftover,
+            uninstallService: uninstall, fullDiskAccess: true)
+        let symRec = record(symlinkApp, name: "Target", bundleID: "com.vendor.target", receipts: ["com.vendor.target"])
+        symModel.install([symRec])
+        symModel.beginUninstall(for: symRec)
+        await symModel.performTrash()
+        #expect(trashed == [symlinkApp.path])
+        #expect(FileManager.default.fileExists(atPath: targetCache.path))
+
+        // #2: Batch parent/child retention — Chrome succeeds, 1Password fails -> Chrome parent dir skipped!
+        let chromeApp = try tree.file("Applications/Chrome.app/Contents/Info.plist", bytes: 16)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let opApp = try tree.file("Applications/1Password.app/Contents/Info.plist", bytes: 16)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let chromeProfile = try tree.file("Library/Application Support/Google/Chrome/Default/prefs", bytes: 32)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let opBridge = try tree.file("Library/Application Support/Google/Chrome/NativeMessagingHosts/1p.json", bytes: 16)
+
+        var batchTrashed: [String] = []
+        let batchTrash = TrashService(log: log, home: tree.canonicalPath, recycle: { url in batchTrashed.append(url.path) })
+        let batchModel = AppsModel(
+            defaults: UserDefaults(suiteName: "tessera.test.m5.batch.\(UUID().uuidString)")!,
+            trashService: batchTrash, leftoverService: leftover,
+            uninstallService: AppUninstallService(trashService: batchTrash), fullDiskAccess: true)
+        let chromeRec = record(chromeApp, name: "Chrome", bundleID: "com.google.Chrome")
+        let opRec = record(opApp, name: "1Password", bundleID: "com.1password.1password")
+        batchModel.install([chromeRec, opRec])
+        batchModel.setChecked(chromeRec, true)
+        batchModel.setChecked(opRec, true)
+        batchModel.beginTrashReview()
+        let chromeItem = AppLeftoverItem(
+            path: chromeProfile.resolvingSymlinksInPath().path, name: "Chrome", sizeBytes: 32,
+            confidence: .high, kind: .zapRule, reasonKey: "leftover.reason.zap", reasonDetail: "google-chrome", requiresAdmin: false)
+        let opItem = AppLeftoverItem(
+            path: opBridge.resolvingSymlinksInPath().path, name: "1p.json", sizeBytes: 16,
+            confidence: .high, kind: .zapRule, reasonKey: "leftover.reason.zap", reasonDetail: "1password", requiresAdmin: false)
+        batchModel.applyUninstallPlans([
+            AppUninstallPlan(app: chromeRec, leftovers: [chromeItem], pkgReceiptIDs: [], caskToken: nil, caskPrefix: nil, bundledUninstallerPath: nil, matchedZapRule: true),
+            AppUninstallPlan(app: opRec, leftovers: [opItem], pkgReceiptIDs: [], caskToken: nil, caskPrefix: nil, bundledUninstallerPath: nil, matchedZapRule: true),
+        ])
+        // Simulate 1Password failing Phase 1 (replaced on disk after freeze).
+        try FileManager.default.moveItem(at: opApp, to: opApp.appendingPathExtension("old"))
+        try FileManager.default.createDirectory(at: opApp, withIntermediateDirectories: true)
+        await batchModel.performTrash()
+        #expect(batchTrashed == [chromeApp.path])
+        #expect(FileManager.default.fileExists(atPath: opBridge.path))
+
+        // #7: Revoking FDA clears stale cached footprints.
+        batchModel.applyFootprints([chromeRec.path: AppFootprintSummary(associatedBytes: 99, associatedCount: 1, highConfidenceBytes: 99, highConfidenceCount: 1, items: [chromeItem])])
+        #expect(!batchModel.footprintsByAppPath.isEmpty)
+        batchModel.updateFullDiskAccess(false)
+        #expect(batchModel.footprintsByAppPath.isEmpty)
+
+        // #8 & #11: Docker container forced to Low even on exact bundleID match; first-segment wildcard rejected.
+        try tree.file("Library/Containers/com.docker.docker/Data/vms/disk.raw", bytes: 64)
+        let dockerApp = record(tree.url.appendingPathComponent("Applications/Docker.app"), name: "Docker", bundleID: "com.docker.docker")
+        let dockerItems = leftover.scanFootprint(for: dockerApp, allApps: [dockerApp]).items
+        let dockerContainer = try #require(dockerItems.first { $0.name == "com.docker.docker" })
+        #expect(dockerContainer.confidence == .low && !dockerContainer.defaultSelected)
+        #expect(ZapRuleCatalog.expandedPaths(for: "~/*/cache", home: tree.canonicalPath).isEmpty)
+
+        // #9 & #10: Root `/` prefix without FDA returns safe `/Library/...` payload while excluding `/var/db/receipts` descendants!
+        let safeSysFile = try tree.file("SafePayload/agent.plist", bytes: 16)
+        let receiptFile = try tree.file("receipts/com.vendor.root.plist", bytes: 16)
+        let rootPkgInfo = try PropertyListSerialization.data(
+            fromPropertyList: ["pkgid": "com.vendor.root", "volume": "/", "install-location": ""],
+            format: .xml, options: 0)
+        let relSafe = String(safeSysFile.resolvingSymlinksInPath().path.dropFirst())
+        let relReceipt = String(receiptFile.resolvingSymlinksInPath().path.dropFirst())
+        let receiptReader = AppReceiptService(
+            home: tree.canonicalPath,
+            selfBundle: URL(fileURLWithPath: "/Applications/FakeTessera.app"),
+            auditLogURL: log.fileURL,
+            hasFullDiskAccess: false,
+            receiptsRoot: tree.url.appendingPathComponent("receipts").path,
+            runner: { _, args in
+                if args.first == "--pkg-info-plist" { return .init(status: 0, output: rootPkgInfo, error: "") }
+                return .init(status: 0, output: Data("\(relSafe)\n\(relReceipt)\n".utf8), error: "")
+            }
+        )
+        let payloadPaths = receiptReader.receiptPaths(for: ["com.vendor.root"])
+        #expect(payloadPaths == [safeSysFile.resolvingSymlinksInPath().path])
     }
 }
 

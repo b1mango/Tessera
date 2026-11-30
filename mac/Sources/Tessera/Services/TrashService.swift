@@ -43,6 +43,7 @@ struct FileIdentity: Equatable, Sendable {
     var device: dev_t
     var inode: ino_t
     var isDirectory: Bool
+    var isSymlink: Bool = false
     var parentDevice: dev_t
     var parentInode: ino_t
 
@@ -53,10 +54,12 @@ struct FileIdentity: Equatable, Sendable {
         let parentPath = URL(fileURLWithPath: standardized).deletingLastPathComponent().standardized.path
         var pst = stat()
         guard stat(parentPath, &pst) == 0 else { return nil }
+        let kind = st.st_mode & S_IFMT
         return FileIdentity(
             device: st.st_dev,
             inode: st.st_ino,
-            isDirectory: (st.st_mode & S_IFMT) == S_IFDIR,
+            isDirectory: kind == S_IFDIR,
+            isSymlink: kind == S_IFLNK,
             parentDevice: pst.st_dev,
             parentInode: pst.st_ino
         )

@@ -187,7 +187,15 @@ struct ZapRuleCatalog: Sendable {
         else { path = raw }
 
         let stdPath = URL(fileURLWithPath: path).standardizedFileURL.path
-        if AppLeftoverService.isUserContentPath(stdPath, home: standardizedHome) {
+        // Never allow wildcards in the first component after ~/ or / regardless of suffix depth.
+        let rawParts = raw.split(separator: "/")
+        if rawParts.count >= 2 && (rawParts[1].contains("*") || rawParts[1].contains("?")) {
+            return []
+        }
+        if AppLeftoverService.isUserContentPath(stdPath, home: standardizedHome)
+            || AppLeftoverService.isNonAutoCleanUserDataPath(stdPath, home: standardizedHome)
+            || AppLeftoverService.isReceiptDatabasePath(stdPath)
+        {
             return []
         }
         if !hasFullDiskAccess && ProtectedLocations.intersects(stdPath, home: standardizedHome) {
@@ -221,6 +229,8 @@ struct ZapRuleCatalog: Sendable {
         func allowed(_ candidatePath: String, boundary: String) -> Bool {
             let url = URL(fileURLWithPath: candidatePath).standardizedFileURL
             guard !AppLeftoverService.isUserContentPath(url.path, home: standardizedHome),
+                !AppLeftoverService.isNonAutoCleanUserDataPath(url.path, home: standardizedHome),
+                !AppLeftoverService.isReceiptDatabasePath(url.path),
                 !protectedContainers.contains(where: { $0.caseInsensitiveCompare(url.path) == .orderedSame })
             else { return false }
             if !hasFullDiskAccess
@@ -329,12 +339,44 @@ struct AppLeftoverService: Sendable {
         "Library/Safari", "Library/Mail", "Library/Messages", "Library/Calendars", "Library/Contacts",
     ]
 
+    /// Developer/container directories that hold persistent user volumes, ADB keys,
+    /// SDKs or SQL workspaces: excluded from zap rules and forced to `.low`
+    /// (unchecked by default) even if matched by exact `bundleID`.
+    private static let nonAutoCleanUserDataHomeRelatives = [
+        ".android", ".docker",
+        "Library/Android/sdk", "Library/DBeaverData",
+        "Library/Containers/com.docker.docker",
+        "Library/Group Containers/group.com.docker",
+    ]
+
     static func isUserContentPath(_ path: String, home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> Bool {
         let stdHome = URL(fileURLWithPath: home).standardizedFileURL.path
         let stdPath = URL(fileURLWithPath: path).standardizedFileURL.path
         return userContentHomeRelatives.contains { rel in
             ProtectedLocations.isSameOrInside(stdPath, ZapRuleCatalog.joinPath(stdHome, rel))
         }
+    }
+
+    static func isNonAutoCleanUserDataPath(
+        _ path: String, home: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> Bool {
+        let stdHome = URL(fileURLWithPath: home).standardizedFileURL.path
+        let stdPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        return nonAutoCleanUserDataHomeRelatives.contains { rel in
+            ProtectedLocations.isSameOrInside(stdPath, ZapRuleCatalog.joinPath(stdHome, rel))
+        }
+    }
+
+    /// True if `path` is `/var/db/receipts` (or configured `receiptsRoot`) or any descendant.
+    static func isReceiptDatabasePath(_ path: String, receiptsRoot: String = "/var/db/receipts") -> Bool {
+        let stdPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        let roots = Set([
+            URL(fileURLWithPath: receiptsRoot).standardizedFileURL.path,
+            CoreTree.canonicalPath(receiptsRoot),
+            "/var/db/receipts",
+            "/private/var/db/receipts",
+        ])
+        return roots.contains { ProtectedLocations.isSameOrInside(stdPath, $0) }
     }
 
     private static func normalizedName(_ name: String) -> String {
@@ -474,7 +516,11 @@ struct AppLeftoverService: Sendable {
 
         func add(_ path: String, _ confidence: LeftoverConfidence, _ kind: LeftoverKind, _ reason: String, _ detail: String) {
             let original = URL(fileURLWithPath: path).standardizedFileURL
-            if Self.isUserContentPath(original.path, home: stdHome) { return }
+            if Self.isUserContentPath(original.path, home: stdHome)
+                || Self.isReceiptDatabasePath(original.path, receiptsRoot: receiptsRoot)
+            {
+                return
+            }
             if !hasFullDiskAccess
                 && (ProtectedLocations.intersects(original.path, home: stdHome)
                     || AppInventoryService.leadsIntoProtectedLocation(original, home: stdHome))
@@ -485,7 +531,11 @@ struct AppLeftoverService: Sendable {
                 let type = attributes[.type] as? FileAttributeType, type == .typeDirectory || type == .typeRegular
             else { return }
             let canonical = CoreTree.canonicalPath(original.path)
-            if Self.isUserContentPath(canonical, home: stdHome) { return }
+            if Self.isUserContentPath(canonical, home: stdHome)
+                || Self.isReceiptDatabasePath(canonical, receiptsRoot: receiptsRoot)
+            {
+                return
+            }
             if !hasFullDiskAccess && ProtectedLocations.intersects(canonical, home: stdHome) { return }
             let url = URL(fileURLWithPath: canonical).standardizedFileURL
             guard !protectedRoots.contains(canonical.lowercased()),
@@ -497,12 +547,19 @@ struct AppLeftoverService: Sendable {
             else { return }
 
             let isDuplicateInstall = !duplicates.isEmpty
-            let isSharedTeam = !isDuplicateInstall
+            let isNonAutoUserData =
+                Self.isNonAutoCleanUserDataPath(original.path, home: stdHome)
+                || Self.isNonAutoCleanUserDataPath(canonical, home: stdHome)
+            let isSharedTeam = !isDuplicateInstall && !isNonAutoUserData
                 && (sharedTeam(path: original.path) || (canonical != original.path && sharedTeam(path: canonical)))
-            let isShared = isDuplicateInstall || isSharedTeam
-            let effectiveConfidence: LeftoverConfidence = isShared ? .low : confidence
-            let effectiveReason = isDuplicateInstall ? "sharedInstall" : (isSharedTeam ? "sharedTeam" : reason)
-            let effectiveDetail = isDuplicateInstall ? duplicatePaths : (isSharedTeam ? teamNames : detail)
+            let isProtectedLow = isDuplicateInstall || isNonAutoUserData || isSharedTeam
+            let effectiveConfidence: LeftoverConfidence = isProtectedLow ? .low : confidence
+            let effectiveReason =
+                isDuplicateInstall ? "sharedInstall"
+                : (isNonAutoUserData ? "containsUserData" : (isSharedTeam ? "sharedTeam" : reason))
+            let effectiveDetail =
+                isDuplicateInstall ? duplicatePaths
+                : (isNonAutoUserData ? url.lastPathComponent : (isSharedTeam ? teamNames : detail))
 
             let candidate = Candidate(
                 url: url,
@@ -511,11 +568,11 @@ struct AppLeftoverService: Sendable {
                 reason: effectiveReason,
                 detail: effectiveDetail,
                 directory: type == .typeDirectory,
-                shared: isShared
+                shared: isProtectedLow
             )
             if let prior = candidates[canonical] {
                 if prior.shared { return }
-                if !isShared && candidate.confidence >= prior.confidence { return }
+                if !isProtectedLow && candidate.confidence >= prior.confidence { return }
             }
             candidates[canonical] = candidate
         }
@@ -563,6 +620,7 @@ struct AppLeftoverService: Sendable {
                 selfBundle: selfBundle,
                 auditLogURL: auditLogURL,
                 hasFullDiskAccess: hasFullDiskAccess,
+                receiptsRoot: receiptsRoot,
                 runner: receiptRunner
             )
             for id in usableReceipts

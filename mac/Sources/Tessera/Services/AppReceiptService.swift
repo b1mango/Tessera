@@ -1,13 +1,22 @@
 import Foundation
 
-/// Casks can stage their apps in the Caskroom or move them into `/Applications`.
-/// Only verified artifact installation paths match a cask token + Homebrew prefix;
-/// unrelated manual copies in another folder (such as `~/Applications`) never match
-/// by filename alone.
+/// Casks can stage their apps in the Caskroom or move them into an `appdir`.
+/// Brew execution is ONLY enabled when a cask's exact installed artifact path
+/// is verified (either staged inside the Caskroom, an explicit absolute `target`,
+/// or a JSON metadata `config` with explicit/default `appdir`) AND the cask owns
+/// a single `.app` artifact (so uninstalling one app never silently deletes
+/// sibling apps from a multi-app cask).
 struct HomebrewCaskInfo: Sendable {
     struct Entry: Sendable, Hashable {
         var token: String
         var brewPrefix: String
+        /// True when the cask owns >1 `.app` artifact (single-app `brew uninstall`
+        /// must stay disabled so sibling apps are not silently removed).
+        var isMultiApp: Bool
+        /// True when `appdir`/staged path is proven (safe for `brew uninstall --cask`).
+        var isVerifiedInstallPath: Bool
+
+        var isBrewUninstallable: Bool { !isMultiApp && isVerifiedInstallPath }
     }
 
     static let defaultCaskrooms = ["/opt/homebrew/Caskroom", "/usr/local/Caskroom"].map { URL(fileURLWithPath: $0) }
@@ -21,7 +30,7 @@ struct HomebrewCaskInfo: Sendable {
         applicationsRoot: URL = URL(fileURLWithPath: "/Applications")
     ) {
         let fm = FileManager.default
-        let appsDir = applicationsRoot.standardizedFileURL.path
+        let defaultAppsDir = applicationsRoot.standardizedFileURL.path
         for room in caskrooms {
             let brewPrefix = room.standardizedFileURL.deletingLastPathComponent().path
             let directories = (try? fm.contentsOfDirectory(at: room, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
@@ -31,21 +40,39 @@ struct HomebrewCaskInfo: Sendable {
                     (try? directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
                     let entries = fm.enumerator(at: directory, includingPropertiesForKeys: nil)
                 else { continue }
-                let entry = Entry(token: token, brewPrefix: brewPrefix)
+
+                var stagedApps: [URL] = []
+                var metadataApps: [(name: String, verifiedPath: URL?)] = []
+                var distinctAppNames = Set<String>()
+
                 for case let item as URL in entries {
                     if item.pathExtension.lowercased() == "app" {
-                        add(name: item.lastPathComponent, paths: [item], entry: entry)
+                        stagedApps.append(item)
+                        distinctAppNames.insert(item.lastPathComponent.lowercased())
                         entries.skipDescendants()
                     } else if item.path.contains("/.metadata/"), item.pathExtension == "json",
                         let data = try? Data(contentsOf: item),
                         let metadata = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                         let artifacts = metadata["artifacts"] as? [[String: Any]]
                     {
+                        let configuredAppdir = Self.configuredAppdir(from: metadata)
                         for artifact in artifacts {
-                            guard let name = (artifact["app"] as? [String])?.first else { continue }
-                            let target = artifact["target"] as? String
-                            let installed = Self.resolvedInstallURL(artifact: target ?? name, applicationsDir: appsDir)
-                            add(name: ((target ?? name) as NSString).lastPathComponent, paths: [installed], entry: entry)
+                            guard let parsed = Self.parseJSONAppArtifact(artifact) else { continue }
+                            let name = ((parsed.target ?? parsed.source) as NSString).lastPathComponent
+                            guard name.lowercased().hasSuffix(".app") else { continue }
+                            distinctAppNames.insert(name.lowercased())
+                            let verifiedURL: URL?
+                            if let target = parsed.target, target.hasPrefix("/") {
+                                verifiedURL = URL(fileURLWithPath: target).standardizedFileURL
+                            } else if let appdir = configuredAppdir {
+                                verifiedURL = URL(fileURLWithPath: appdir)
+                                    .appendingPathComponent(name).standardizedFileURL
+                            } else {
+                                // Without explicit/default `config.appdir` or absolute target,
+                                // we cannot distinguish `/Applications` from a custom `--appdir`.
+                                verifiedURL = nil
+                            }
+                            metadataApps.append((name, verifiedURL))
                         }
                     } else if item.path.contains("/.metadata/"), item.pathExtension == "rb",
                         let text = try? String(contentsOf: item, encoding: .utf8)
@@ -54,24 +81,82 @@ struct HomebrewCaskInfo: Sendable {
                         let matches = (try? NSRegularExpression(pattern: pattern))?.matches(
                             in: text, range: NSRange(text.startIndex..., in: text)) ?? []
                         for match in matches {
-                            let range = Range(match.range(at: 2), in: text) ?? Range(match.range(at: 1), in: text)
-                            guard let range else { continue }
-                            let raw = String(text[range])
-                            let installed = Self.resolvedInstallURL(artifact: raw, applicationsDir: appsDir)
-                            add(name: (raw as NSString).lastPathComponent, paths: [installed], entry: entry)
+                            let targetRange = Range(match.range(at: 2), in: text)
+                            let sourceRange = Range(match.range(at: 1), in: text)
+                            let raw = String(text[targetRange ?? sourceRange!])
+                            let name = (raw as NSString).lastPathComponent
+                            guard name.lowercased().hasSuffix(".app") else { continue }
+                            distinctAppNames.insert(name.lowercased())
+                            let verifiedURL = raw.hasPrefix("/") ? URL(fileURLWithPath: raw).standardizedFileURL : nil
+                            metadataApps.append((name, verifiedURL))
                         }
+                    }
+                }
+
+                let isMultiApp = distinctAppNames.count > 1
+                for staged in stagedApps {
+                    let entry = Entry(
+                        token: token,
+                        brewPrefix: brewPrefix,
+                        isMultiApp: isMultiApp,
+                        isVerifiedInstallPath: true
+                    )
+                    add(name: staged.lastPathComponent, paths: [staged], entry: entry)
+                }
+                for item in metadataApps {
+                    artifactNames.insert(item.name)
+                    if let verifiedPath = item.verifiedPath {
+                        let entry = Entry(
+                            token: token,
+                            brewPrefix: brewPrefix,
+                            isMultiApp: isMultiApp,
+                            isVerifiedInstallPath: true
+                        )
+                        add(name: item.name, paths: [verifiedPath], entry: entry)
+                    } else {
+                        // Record for display/source classification under defaultAppsDir ONLY
+                        // as `isVerifiedInstallPath: false` so `brew uninstall --cask` is NOT offered.
+                        let fallback = URL(fileURLWithPath: defaultAppsDir)
+                            .appendingPathComponent(item.name).standardizedFileURL
+                        let entry = Entry(
+                            token: token,
+                            brewPrefix: brewPrefix,
+                            isMultiApp: isMultiApp,
+                            isVerifiedInstallPath: false
+                        )
+                        add(name: item.name, paths: [fallback], entry: entry)
                     }
                 }
             }
         }
     }
 
-    private static func resolvedInstallURL(artifact raw: String, applicationsDir: String) -> URL {
-        if raw.hasPrefix("/") {
-            return URL(fileURLWithPath: raw).standardizedFileURL
+    private static func configuredAppdir(from metadata: [String: Any]) -> String? {
+        guard let config = metadata["config"] as? [String: Any] else { return nil }
+        if let explicit = config["explicit"] as? [String: Any],
+            let dir = explicit["appdir"] as? String,
+            dir.hasPrefix("/")
+        {
+            return dir
         }
-        let leaf = (raw as NSString).lastPathComponent
-        return URL(fileURLWithPath: applicationsDir).appendingPathComponent(leaf).standardizedFileURL
+        if let defaults = config["default"] as? [String: Any],
+            let dir = defaults["appdir"] as? String,
+            dir.hasPrefix("/")
+        {
+            return dir
+        }
+        return nil
+    }
+
+    private static func parseJSONAppArtifact(_ artifact: [String: Any]) -> (source: String, target: String?)? {
+        guard let rawApp = artifact["app"] as? [Any], let source = rawApp.first as? String else { return nil }
+        if let dict = rawApp.dropFirst().first as? [String: Any], let target = dict["target"] as? String {
+            return (source, target)
+        }
+        if let target = artifact["target"] as? String {
+            return (source, target)
+        }
+        return (source, nil)
     }
 
     private mutating func add(name: String, paths: [URL], entry: Entry) {
@@ -87,16 +172,20 @@ struct HomebrewCaskInfo: Sendable {
         }
     }
 
-    /// Returns the unambiguous `(token, brewPrefix)` ONLY when `appURL` matches a
-    /// verified installed/staged cask artifact path.
+    /// Returns the unambiguous entry ONLY when `appURL` matches a recorded artifact path.
+    /// Callers MUST check `entry.isBrewUninstallable` before enabling `brew uninstall --cask`.
     func entry(for appURL: URL) -> Entry? {
         let std = appURL.standardizedFileURL.path
         let resolved = appURL.resolvingSymlinksInPath().standardizedFileURL.path
         let canonical = CoreTree.canonicalPath(std)
         for key in [canonical, resolved, std] {
-            if let matches = entriesByPath[key], matches.count == 1 {
-                return matches.first
-            }
+            guard let matches = entriesByPath[key], !matches.isEmpty else { continue }
+            // Prefer verified entries if both a verified and unverified record exist for the same token.
+            let tokens = Set(matches.map(\.token))
+            guard tokens.count == 1 else { return nil }
+            let prefixes = Set(matches.map(\.brewPrefix))
+            guard prefixes.count == 1 else { return nil }
+            return matches.first(where: \.isVerifiedInstallPath) ?? matches.first
         }
         return nil
     }
@@ -232,6 +321,7 @@ struct AppReceiptService: Sendable {
     var selfBundle = Bundle.main.bundleURL
     var auditLogURL: URL? = OperationLog().fileURL
     var hasFullDiskAccess = true
+    var receiptsRoot = AppReceiptService.defaultReceiptsRoot.path
     var runner: Runner = Self.run
 
     // \z anchors at the absolute end, including after a possible trailing newline.
@@ -274,27 +364,34 @@ struct AppReceiptService: Sendable {
                 let prefix = Self.installPath(volume: volume, location: location),
                 let files = try? runner(Self.pkgutil, ["--files", id]), files.status == 0
             else { continue }
-            if !hasFullDiskAccess && ProtectedLocations.intersects(prefix, home: home) {
+            // Check prefix itself with `contains` (not `intersects`) so root `/`
+            // packages still enumerate safe `/Library/...` payloads without FDA,
+            // while each individual payload path below is checked with `intersects`.
+            if !hasFullDiskAccess && ProtectedLocations.contains(prefix, home: home) {
                 continue
             }
             let resolvedPrefix = CoreTree.canonicalPath(prefix)
             for line in String(decoding: files.output, as: UTF8.self).split(whereSeparator: \.isNewline) {
                 guard let path = Self.payloadPath(String(line), under: prefix) else { continue }
                 let url = URL(fileURLWithPath: path).standardizedFileURL
-                // Filter protected and user-content paths BEFORE touching the filesystem.
+                // Filter protected, user-content, and receipt database paths BEFORE touching disk.
                 if !hasFullDiskAccess
                     && (ProtectedLocations.intersects(url.path, home: home)
                         || AppInventoryService.leadsIntoProtectedLocation(url, home: home))
                 {
                     continue
                 }
-                if AppLeftoverService.isUserContentPath(url.path, home: home) {
+                if AppLeftoverService.isUserContentPath(url.path, home: home)
+                    || AppLeftoverService.isReceiptDatabasePath(url.path, receiptsRoot: receiptsRoot)
+                {
                     continue
                 }
                 guard let attributes = try? fm.attributesOfItem(atPath: url.path),
                     let type = attributes[.type] as? FileAttributeType, type == .typeRegular || type == .typeSymbolicLink
                 else { continue }
-                guard ProtectedLocations.isSameOrInside(CoreTree.canonicalPath(url.deletingLastPathComponent().path), resolvedPrefix),
+                let canonical = CoreTree.canonicalPath(url.path)
+                guard !AppLeftoverService.isReceiptDatabasePath(canonical, receiptsRoot: receiptsRoot),
+                    ProtectedLocations.isSameOrInside(CoreTree.canonicalPath(url.deletingLastPathComponent().path), resolvedPrefix),
                     TrashService.rejection(for: url, home: home, selfBundle: selfBundle, auditLogURL: auditLogURL) == nil
                 else { continue }
                 paths.insert(url.path)
