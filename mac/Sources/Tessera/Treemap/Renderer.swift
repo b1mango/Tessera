@@ -10,6 +10,14 @@ enum RendererError: Error, Equatable {
     case commandQueueUnavailable
 }
 
+/// Selectable treemap surface style: smoked frosted glass or original flat matte.
+enum TreemapVisualStyle: String, CaseIterable, Identifiable, Sendable {
+    case glass, classic
+
+    var id: String { rawValue }
+    var title: String { L10n.string("space.style.\(rawValue)") }
+}
+
 /// Camera applied on the GPU: `screen = layout * zoom + pan`, in points.
 ///
 /// Zoom animations and panning only change this value; the layout buffer is
@@ -72,12 +80,28 @@ final class Renderer {
         var options: UInt32 = 0
         var reserved: SIMD2<Float> = .zero
 
+        nonisolated static let glassOption: UInt32 = 1 << 0
+
         nonisolated static let dark = Theme(
             canvas: SIMD4(0.102, 0.110, 0.122, 1), accent: SIMD4(0.400, 0.690, 1.000, 1))
         nonisolated static let light = Theme(
             canvas: SIMD4(0.957, 0.961, 0.969, 0), accent: SIMD4(0.000, 0.478, 1.000, 1))
+        nonisolated static let glassDark = Theme(
+            canvas: SIMD4(0.086, 0.098, 0.137, 1), accent: SIMD4(0.451, 0.729, 1.000, 1), options: glassOption)
+        nonisolated static let glassLight = Theme(
+            canvas: SIMD4(0.925, 0.941, 0.961, 0), accent: SIMD4(0.000, 0.478, 1.000, 1), options: glassOption)
+
+        nonisolated static func make(dark: Bool, style: TreemapVisualStyle) -> Theme {
+            switch (dark, style) {
+            case (true, .glass): .glassDark
+            case (false, .glass): .glassLight
+            case (true, .classic): .dark
+            case (false, .classic): .light
+            }
+        }
 
         var isDark: Bool { canvas.w > 0.5 }
+        var isGlass: Bool { (options & Self.glassOption) != 0 }
         var clearColor: MTLClearColor {
             MTLClearColor(red: Double(canvas.x), green: Double(canvas.y), blue: Double(canvas.z), alpha: 1)
         }

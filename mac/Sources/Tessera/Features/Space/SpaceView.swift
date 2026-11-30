@@ -11,6 +11,10 @@ struct SpaceView: View {
         VStack(spacing: 0) {
             header
             Divider()
+            if space.visualStyle == .glass && !space.isAwaitingAccess && space.hasTree {
+                glassLegendStrip
+                Divider()
+            }
             ZStack(alignment: .bottom) {
                 if space.isAwaitingAccess {
                     accessGate
@@ -72,6 +76,7 @@ struct SpaceView: View {
             navigationButtons
             breadcrumb
             Spacer(minLength: 8)
+            styleControl
             depthControl
             Button {
                 space.resetZoom()
@@ -157,6 +162,60 @@ struct SpaceView: View {
         .frame(maxWidth: 520)
     }
 
+    private var styleControl: some View {
+        Picker(
+            L10n.string("space.style.title"),
+            selection: Binding(get: { space.visualStyle }, set: { space.visualStyle = $0 })
+        ) {
+            ForEach(TreemapVisualStyle.allCases) { style in
+                Text(style.title).tag(style)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .controlSize(.small)
+        .frame(width: 96)
+        .help(L10n.string("space.style.help"))
+    }
+
+    private var glassLegendStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 12) {
+                if let focus = space.focusDetail {
+                    Text("\(Format.bytes(focus.info.allocSize)) · \(L10n.format("space.files", Format.count(focus.info.fileCount)))")
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    Divider().frame(height: 11)
+                }
+                ForEach(Self.legendItems, id: \.category) { item in
+                    HStack(spacing: 4) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(item.color)
+                            .frame(width: 8, height: 8)
+                        Text(item.category.title)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+        .frame(height: 26)
+        .background(.bar)
+    }
+
+    private static let legendItems: [(category: CoreCategory, color: Color)] = [
+        (.code, Color(red: 0.310, green: 0.486, blue: 0.710)),
+        (.build, Color(red: 0.620, green: 0.431, blue: 0.302)),
+        (.cache, Color(red: 0.573, green: 0.533, blue: 0.306)),
+        (.toolchain, Color(red: 0.255, green: 0.537, blue: 0.404)),
+        (.application, Color(red: 0.463, green: 0.349, blue: 0.588)),
+        (.media, Color(red: 0.569, green: 0.318, blue: 0.392)),
+        (.document, Color(red: 0.412, green: 0.455, blue: 0.522)),
+        (.sync, Color(red: 0.251, green: 0.506, blue: 0.549)),
+    ]
+
     private var depthControl: some View {
         HStack(spacing: 6) {
             Text(L10n.string("space.depth"))
@@ -195,7 +254,8 @@ struct SpaceView: View {
                     maxDepth: space.layoutMaxDepth,
                     selected: space.selected,
                     searchText: space.searchText,
-                    resetZoomRequest: space.resetZoomRequest
+                    resetZoomRequest: space.resetZoomRequest,
+                    visualStyle: space.visualStyle
                 )
             )
         } else {

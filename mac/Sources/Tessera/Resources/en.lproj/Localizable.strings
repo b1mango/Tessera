@@ -126,6 +126,10 @@
 "space.location.help" = "Choose what to scan";
 
 /* Space: header */
+"space.style.title" = "Surface Style";
+"space.style.glass" = "Glass";
+"space.style.classic" = "Classic";
+"space.style.help" = "Switch between smoked frosted glass and classic matte treemap styles";
 "space.depth" = "Depth";
 "space.depth.all" = "All";
 "space.depth.help" = "Levels shown below the current focus";
@@ -233,9 +237,13 @@
 /* Trash review and result */
 "trash.review.title" = "Move %@ apps to the Trash · %@";
 "trash.review.explain" = "These apps go to the Trash, where “Put Back” restores them. Every item is written to the operation log (~/Library/Logs/Tessera/operations.jsonl). App data folders are not deleted.";
-"trash.review.running" = "%@ of them are running and will be asked to quit first; apps that do not quit are left in place.";
+"trash.review.running" = "%@ of them are running; you will be asked to stop them before moving to the Trash.";
 "trash.review.runningBadge" = "Running";
 "trash.review.unverifiedBadge" = "Unverified (skipped)";
+"trash.stopRunning.titleOne" = "“%@” is currently running";
+"trash.stopRunning.titleMany" = "%@ selected apps are currently running";
+"trash.stopRunning.message" = "Running apps must be stopped before moving to the Trash (stubborn processes will be force-stopped). Unsaved work may be lost. Stop and move to the Trash?";
+"trash.stopRunning.confirm" = "Stop and Move to Trash";
 "trash.review.working" = "Moving to the Trash…";
 "trash.review.confirm" = "Move to Trash";
 "trash.result.title" = "Moved %@ to the Trash · %@ freed";
@@ -255,8 +263,10 @@
 "trash.reject.unverifiedIdentity" = "Could not verify file identity during review; refused. Please review again.";
 "trash.reject.crossesMountPoint" = "Folder contains a mounted volume; deletion aborted and folder restored";
 "trash.error.stagingIncomplete" = "Deletion stopped partway; remaining files are staged at %@ (%@)";
-"trash.error.stillRunning" = "The app did not quit, so it was skipped. Quit it and try again.";
+"trash.error.stillRunning" = "Could not stop the running app (it may be managed by a system daemon). Quit it manually and try again.";
 "trash.error.authCancelled" = "Administrator authentication was cancelled; item not deleted.";
+"trash.error.finderAutomationDenied" = "Allow Tessera to control Finder in System Settings › Privacy & Security › Automation to trash administrator-owned apps.";
+"trash.error.finderFailed" = "Finder could not move this item to the Trash.";
 "trash.error.logWriteFailed" = "Audit log could not be written (%@); deletion aborted";
 "trash.result.auditLogFailed" = "Warning: some audit log entries could not be written (%@). The list above reflects file deletion outcomes only.";
 

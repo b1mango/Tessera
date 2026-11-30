@@ -54,19 +54,40 @@ constant uint kFlagDataless = 1u << 5;
 constant uint kFlagMatch = 1u << 6;   // Swift-side: matches the search
 constant uint kFlagDimmed = 1u << 7;  // Swift-side: dimmed by the search
 
-// Low-saturation hues with roughly even lightness.
+constant uint kOptionGlass = 1u << 0;
+
+// Classic palette: low-saturation hues with roughly even lightness.
 constant float3 kPalette[10] = {
-    float3(0.384, 0.522, 0.678),  // steel blue
-    float3(0.333, 0.580, 0.565),  // teal
-    float3(0.451, 0.588, 0.443),  // sage
-    float3(0.588, 0.565, 0.380),  // olive
-    float3(0.663, 0.537, 0.369),  // ochre
-    float3(0.675, 0.463, 0.408),  // clay
-    float3(0.659, 0.447, 0.537),  // rose
-    float3(0.553, 0.475, 0.667),  // mauve
-    float3(0.443, 0.494, 0.698),  // indigo
-    float3(0.478, 0.533, 0.584),  // slate
+    float3(0.384, 0.522, 0.678),  // 0: code (steel blue)
+    float3(0.333, 0.580, 0.565),  // 1: build (teal)
+    float3(0.451, 0.588, 0.443),  // 2: cache (sage)
+    float3(0.588, 0.565, 0.380),  // 3: toolchain (olive)
+    float3(0.663, 0.537, 0.369),  // 4: application (ochre)
+    float3(0.675, 0.463, 0.408),  // 5: media (clay)
+    float3(0.659, 0.447, 0.537),  // 6: document (rose)
+    float3(0.553, 0.475, 0.667),  // 7: sync (mauve)
+    float3(0.443, 0.494, 0.698),  // 8: system (indigo)
+    float3(0.478, 0.533, 0.584),  // 9: other (slate)
 };
+
+// Smoked-glass architectural palette: mineral & deep jewel tints over slate glass.
+constant float3 kGlassPalette[10] = {
+    float3(0.310, 0.486, 0.710),  // 0: code (mineral steel blue)
+    float3(0.620, 0.431, 0.302),  // 1: build (smoked bronze / amber)
+    float3(0.573, 0.533, 0.306),  // 2: cache (muted olive gold)
+    float3(0.255, 0.537, 0.404),  // 3: toolchain (deep forest emerald)
+    float3(0.463, 0.349, 0.588),  // 4: application (smoked amethyst)
+    float3(0.569, 0.318, 0.392),  // 5: media (muted burgundy rose)
+    float3(0.412, 0.455, 0.522),  // 6: document (architectural slate)
+    float3(0.251, 0.506, 0.549),  // 7: sync (frosted deep teal)
+    float3(0.333, 0.396, 0.565),  // 8: system (smoky indigo)
+    float3(0.369, 0.416, 0.478),  // 9: other (cool smoked glass)
+};
+
+static float glass_grain(float2 pixel_pos) {
+    float n = fract(sin(dot(floor(pixel_pos), float2(12.9898, 78.233))) * 43758.5453);
+    return n - 0.5;
+}
 
 struct VertexOut {
     float4 position [[position]];
@@ -124,26 +145,90 @@ fragment float4 treemap_fragment(VertexOut in [[stage_in]],
     bool is_root = in.depth == 0;
     bool is_aggregate = (in.flags & kFlagAggregate) != 0;
     bool dark = t.canvas.w > 0.5;
+    bool glass = (t.options & kOptionGlass) != 0;
     float3 kCanvas = t.canvas.rgb;
     float3 kAccent = t.accent.rgb;
     float px = 1.0 / max(u.scale, 1.0);  // one device pixel in points
 
-    float inset = is_root ? 0.0 : (is_dir ? 0.5 : 0.75);
+    float inset = is_root ? 0.0 : (glass ? (is_dir ? 0.85 : 0.60) : (is_dir ? 0.5 : 0.75));
     float2 half_size = max(in.size * 0.5 - inset, float2(0.0));
-    float radius = is_root ? 0.0 : min(is_dir ? 4.0 : 3.0, min(half_size.x, half_size.y));
+    float radius = is_root ? 0.0 : min(glass ? (is_dir ? 2.5 : 1.5) : (is_dir ? 4.0 : 3.0), min(half_size.x, half_size.y));
     float d = rounded_box(in.local - in.size * 0.5, half_size, radius);
     float coverage = clamp(0.5 - d / px, 0.0, 1.0);
     if (coverage <= 0.0) {
         discard_fragment();
     }
 
-    float3 base = kPalette[in.color % 10u];
-    if (!dark) {
-        // Light theme: same hues, lifted so dark labels stay legible.
+    float3 base = glass ? kGlassPalette[in.color % 10u] : kPalette[in.color % 10u];
+    if (!dark && !glass) {
+        // Classic light theme: same hues, lifted so dark labels stay legible.
         base = mix(base, float3(1.0), 0.22);
     }
     float3 rgb;
-    if (is_root) {
+    if (glass) {
+        float2 uv = clamp((in.local - inset) / max(in.size - inset * 2.0, float2(1.0)), 0.0, 1.0);
+        float top_dist = in.local.y - inset;
+        float bottom_dist = (in.size.y - inset) - in.local.y;
+        float left_dist = in.local.x - inset;
+        float right_dist = (in.size.x - inset) - in.local.x;
+        float grain = glass_grain(in.position.xy) * (dark ? 0.012 : 0.008);
+
+        if (is_root) {
+            rgb = kCanvas;
+        } else if (is_aggregate) {
+            // Frosted micro-grid glass tile for merged small items.
+            float3 fill = dark ? mix(kCanvas, base, 0.24) : mix(kCanvas, base, 0.16);
+            float cell = 4.5 * u.scale;
+            float2 g = fract(in.position.xy / cell) - 0.5;
+            float dots = clamp(1.35 - length(g) * cell, 0.0, 1.0);
+            rgb = mix(fill, dark ? float3(0.85, 0.90, 0.98) : float3(0.15, 0.20, 0.28), 0.10 * dots);
+            float edge = clamp((d + max(px, 0.6)) / px + 0.5, 0.0, 1.0);
+            float3 rim = dark ? mix(kCanvas, base, 0.42) : mix(kCanvas, base, 0.36);
+            rgb = mix(rgb, rim, edge * 0.65);
+        } else if (is_dir) {
+            // Smoked-glass architectural container with overhead specular top rim.
+            float3 body = dark ? mix(kCanvas, base, 0.20) : mix(float3(1.0), base, 0.13);
+            float sheen = pow(1.0 - uv.y, 2.2) * (dark ? 0.038 : 0.045);
+            body = mix(body, dark ? float3(0.88, 0.93, 1.0) : float3(1.0), sheen);
+
+            // Subtle frosted header pane strip at the top of directory panels.
+            float strip_h = min(18.0, in.size.y * 0.25);
+            if (in.size.y >= 26.0 && top_dist <= strip_h) {
+                body = mix(body, dark ? mix(base, float3(1.0), 0.25) : float3(1.0), dark ? 0.08 : 0.35);
+            }
+
+            // Crisp 1px perimeter frosted bevel.
+            float border_w = max(px, 0.75);
+            float edge = clamp((d + border_w) / px + 0.5, 0.0, 1.0);
+            float3 border_col = dark ? mix(kCanvas, base, 0.56) : mix(kCanvas, base, 0.46);
+            rgb = mix(body, border_col, edge);
+
+            // Signature luminous top-edge specular accent rim (stronger on depth 1 panels).
+            float top_rim_h = in.depth == 1u ? max(1.6, px * 2.0) : max(1.0, px * 1.3);
+            float top_rim = clamp(1.0 - max(top_dist - (top_rim_h - px), 0.0) / px, 0.0, 1.0);
+            float3 specular = dark ? mix(base, float3(0.95, 0.98, 1.0), in.depth == 1u ? 0.32 : 0.18)
+                                   : mix(base, float3(0.10, 0.14, 0.22), 0.15);
+            rgb = mix(rgb, specular, top_rim * (in.depth == 1u ? 0.88 : 0.55));
+            rgb += grain * 0.6;
+        } else {
+            // Leaf pane: translucent smoked glass with soft sheen + machined 1px bevel.
+            float3 pane = dark ? mix(kCanvas, base, 0.44) : mix(float3(0.98, 0.99, 1.0), base, 0.34);
+            float sheen = pow(1.0 - uv.y, 1.7) * (dark ? 0.055 : 0.085);
+            pane = mix(pane, float3(1.0), sheen);
+
+            // Top & left catchlight vs bottom & right subtle recessed glass groove.
+            float bevel_w = max(px, 0.75);
+            float top_catch = clamp(1.0 - max(top_dist - (bevel_w - px), 0.0) / px, 0.0, 1.0);
+            float left_catch = clamp(1.0 - max(left_dist - (bevel_w - px), 0.0) / px, 0.0, 1.0);
+            float bot_shade = clamp(1.0 - max(bottom_dist - (bevel_w - px), 0.0) / px, 0.0, 1.0);
+            float right_shade = clamp(1.0 - max(right_dist - (bevel_w - px), 0.0) / px, 0.0, 1.0);
+
+            pane = mix(pane, float3(1.0), max(top_catch, left_catch * 0.55) * (dark ? 0.14 : 0.38));
+            pane = mix(pane, dark ? float3(0.02, 0.03, 0.05) : mix(base, float3(0.10, 0.14, 0.22), 0.45),
+                       max(bot_shade, right_shade * 0.75) * (dark ? 0.36 : 0.18));
+            rgb = pane + grain;
+        }
+    } else if (is_root) {
         rgb = dark ? mix(kCanvas, float3(1.0), 0.015) : mix(kCanvas, float3(0.0), 0.015);
     } else if (is_aggregate) {
         // «N more items»: muted fill with a fine dot grid.
@@ -175,16 +260,19 @@ fragment float4 treemap_fragment(VertexOut in [[stage_in]],
     }
 
     if ((in.flags & kFlagCleanable) != 0) {
-        // 45-degree stripes in device pixels, anti-aliased over one pixel.
-        float period = 7.0 * u.scale;
+        // 45-degree stripes in device pixels; glass mode uses finer etched lines.
+        float period = (glass ? 5.5 : 7.0) * u.scale;
         float s = (in.position.x + in.position.y) * 0.70710678;
         float distance_to_center = abs(fract(s / period) - 0.5) * period;
-        float stripe = clamp(period * 0.2 - distance_to_center + 0.5, 0.0, 1.0);
-        rgb = mix(rgb, float3(1.0), 0.16 * stripe);
+        float width_ratio = glass ? 0.14 : 0.20;
+        float stripe = clamp(period * width_ratio - distance_to_center + 0.5, 0.0, 1.0);
+        float3 etch_tint = (glass && !dark) ? float3(0.12, 0.18, 0.26) : float3(1.0);
+        float etch_alpha = glass ? (dark ? 0.12 : 0.14) : 0.16;
+        rgb = mix(rgb, etch_tint, etch_alpha * stripe);
     }
 
     if ((in.flags & kFlagDimmed) != 0) {
-        rgb = mix(rgb, kCanvas, 0.72);
+        rgb = mix(rgb, kCanvas, glass ? 0.76 : 0.72);
     }
 
     bool hovered = !is_root && !is_aggregate && in.node == u.hoveredNode;
@@ -192,17 +280,17 @@ fragment float4 treemap_fragment(VertexOut in [[stage_in]],
                     (!is_root && !is_aggregate && in.node == t.selectedNode);
     bool matched = (in.flags & kFlagMatch) != 0;
     if (hovered && !is_dir) {
-        rgb = mix(rgb, float3(1.0), dark ? 0.10 : 0.18);
+        rgb = mix(rgb, float3(1.0), glass ? (dark ? 0.11 : 0.22) : (dark ? 0.10 : 0.18));
     }
     if (selected || hovered || matched) {
         // Inner stroke hugging the rounded edge, anti-aliased over one pixel.
         float stroke = selected ? 2.0 : 1.5;
         float ring = clamp((d + stroke) / px + 0.5, 0.0, 1.0);
-        float3 hover_tint = dark ? float3(1.0) : float3(0.08);
+        float3 hover_tint = dark ? float3(0.95, 0.97, 1.0) : float3(0.08, 0.12, 0.18);
         float3 tint = (selected || matched) ? kAccent : hover_tint;
         float strength = selected ? 1.0 : (hovered ? 0.9 : 0.75);
         rgb = mix(rgb, tint, ring * strength);
     }
 
-    return float4(rgb, coverage);
+    return float4(clamp(rgb, 0.0, 1.0), coverage);
 }

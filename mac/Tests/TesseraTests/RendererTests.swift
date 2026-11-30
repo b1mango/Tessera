@@ -36,6 +36,24 @@ struct RendererTests {
         #expect(renderer.instanceCount == layout.count)
     }
 
+    @MainActor
+    @Test func glassAndClassicThemesRenderOffscreen() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+        let renderer = try Renderer()
+        let tree = try #require(CoreTree.demo())
+        let layout = try #require(tree.computeViewLayout(width: 640, height: 480))
+        renderer.upload(layout)
+        let target = try #require(renderer.makeRenderTarget(width: 640, height: 480))
+        for style in TreemapVisualStyle.allCases {
+            for dark in [true, false] {
+                renderer.theme = Renderer.Theme.make(dark: dark, style: style)
+                #expect(renderer.theme.isGlass == (style == .glass))
+                let cb = renderer.renderOffscreen(to: target, viewport: CGSize(width: 640, height: 480), scale: 1)
+                #expect(cb != nil)
+            }
+        }
+    }
+
     @Test func localizedStringsResolve() {
         let title = L10n.string("app.title")
         #expect(title != "app.title")

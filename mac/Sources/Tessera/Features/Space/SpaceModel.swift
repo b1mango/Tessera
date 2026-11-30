@@ -122,6 +122,7 @@ struct SpaceMarkedItem: Identifiable, Equatable, Sendable {
 enum SpaceTrashPhase: Equatable, Sendable {
     case review
     case confirmingPermanent
+    case confirmingStopRunning(permanent: Bool)
     case running(permanent: Bool)
     case finished(report: TrashBatchReport, permanent: Bool)
 }
@@ -150,6 +151,7 @@ final class SpaceModel {
     static let maxDepthSetting = 9
     static let locationKey = "space.location"
     static let depthKey = "space.depthLimit"
+    static let visualStyleKey = "space.visualStyle"
 
     private(set) var location: SpaceLocation
     private(set) var phase: Phase = .idle
@@ -180,6 +182,11 @@ final class SpaceModel {
         didSet { defaults.set(depthLimit, forKey: Self.depthKey) }
     }
 
+    /// Smoked frosted glass (`.glass`) or original flat matte (`.classic`).
+    var visualStyle: TreemapVisualStyle {
+        didSet { defaults.set(visualStyle.rawValue, forKey: Self.visualStyleKey) }
+    }
+
     var searchText = "" {
         didSet {
             if searchText != oldValue { scheduleSearch() }
@@ -193,6 +200,7 @@ final class SpaceModel {
     private(set) var markedPaths: Set<String> = []
     /// Frozen snapshot of marked items being reviewed/executed in the sheet.
     private(set) var reviewItems: [SpaceMarkedItem] = []
+    private(set) var runningReviewPaths: Set<String> = []
     private(set) var trashPhase: SpaceTrashPhase?
 
     var inspectorTab: InspectorTab = .details
@@ -225,6 +233,8 @@ final class SpaceModel {
         self.location = location
         let depth = defaults.object(forKey: Self.depthKey) as? Int ?? 0
         self.depthLimit = min(max(depth, 0), Self.maxDepthSetting)
+        self.visualStyle =
+            TreemapVisualStyle(rawValue: defaults.string(forKey: Self.visualStyleKey) ?? "") ?? .glass
     }
 
     var hasTree: Bool { treeVersion > 0 && tree != nil }
@@ -269,10 +279,18 @@ final class SpaceModel {
 
     /// Receives each Full Disk Access probe. Once access appears while the
     /// guide is showing, the held-back location starts loading at once.
+    /// Conversely, if access is revoked while a protected location is actively
+    /// scanning or watching, stop immediately so macOS does not raise a storm
+    /// of per-folder or Photos consent dialogs.
     func updateFullDiskAccess(_ granted: Bool?) {
         if fullDiskAccess != granted { fullDiskAccess = granted }
         if granted == true, phase == .awaitingAccess {
             load(location)
+        } else if granted == false, phase != .awaitingAccess, phase != .idle,
+            Self.requiresFullDiskAccess(location, userInitiated: false)
+        {
+            stopWork()
+            phase = .awaitingAccess
         }
     }
 
@@ -879,6 +897,10 @@ final class SpaceModel {
         trashPhase = .review
     }
 
+    var runningReviewNames: [String] {
+        reviewItems.filter { runningReviewPaths.contains($0.path) }.map(\.name)
+    }
+
     func confirmTrash(permanent: Bool = false) {
         switch trashPhase {
         case .review where !permanent, .confirmingPermanent where permanent:
@@ -886,10 +908,28 @@ final class SpaceModel {
         default:
             return
         }
-        Task { await performTrash(permanent: permanent) }
+        let targets = reviewItems.filter { $0.identity != nil }.map {
+            TrashTarget(url: URL(fileURLWithPath: $0.path), name: $0.name, bytes: $0.allocSize)
+        }
+        runningReviewPaths = TrashService.runningPaths(of: targets)
+        if !runningReviewPaths.isEmpty {
+            trashPhase = .confirmingStopRunning(permanent: permanent)
+            return
+        }
+        Task { await performTrash(permanent: permanent, forceStopRunning: false) }
     }
 
-    func performTrash(permanent: Bool = false) async {
+    func confirmStopRunningAndTrash() {
+        guard case .confirmingStopRunning(let permanent) = trashPhase else { return }
+        Task { await performTrash(permanent: permanent, forceStopRunning: true) }
+    }
+
+    func cancelStopRunningConfirmation() {
+        guard case .confirmingStopRunning(let permanent) = trashPhase else { return }
+        trashPhase = permanent ? .confirmingPermanent : .review
+    }
+
+    func performTrash(permanent: Bool = false, forceStopRunning: Bool = false) async {
         let frozen = reviewItems.isEmpty ? markedItems : reviewItems
         guard !frozen.isEmpty else { return }
         reviewItems = frozen
@@ -901,8 +941,8 @@ final class SpaceModel {
         }
         let report =
             permanent
-            ? await trashService.permanentlyDeleteItems(targets)
-            : await trashService.trashItems(targets, requireIdentity: true)
+            ? await trashService.permanentlyDeleteItems(targets, forceStopRunning: forceStopRunning)
+            : await trashService.trashItems(targets, requireIdentity: true, forceStopRunning: forceStopRunning)
         let removed = Set(report.succeeded.map { Self.standardized($0.path) })
         if !removed.isEmpty {
             markedItems.removeAll { removed.contains($0.path) }
@@ -921,5 +961,6 @@ final class SpaceModel {
         if case .running = trashPhase { return }
         trashPhase = nil
         reviewItems = []
+        runningReviewPaths = []
     }
 }

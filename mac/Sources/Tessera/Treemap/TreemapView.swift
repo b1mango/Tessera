@@ -13,6 +13,7 @@ struct TreemapViewState: Equatable {
     var selected: UInt32?
     var searchText = ""
     var resetZoomRequest = 0
+    var visualStyle: TreemapVisualStyle = .glass
 }
 
 /// SwiftUI wrapper for the Metal treemap canvas.
@@ -304,7 +305,7 @@ final class TreemapNSView: NSView {
 
     private func applyTheme() {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        var theme = dark ? Renderer.Theme.dark : Renderer.Theme.light
+        var theme = Renderer.Theme.make(dark: dark, style: state.visualStyle)
         theme.selectedNode = state.selected ?? Renderer.noHoveredNode
         if renderer.theme != theme {
             renderer.theme = theme
@@ -312,7 +313,7 @@ final class TreemapNSView: NSView {
                 srgbRed: CGFloat(theme.canvas.x), green: CGFloat(theme.canvas.y), blue: CGFloat(theme.canvas.z),
                 alpha: 1)
         }
-        labels.isDark = dark
+        labels.updateAppearance(dark: dark, glass: state.visualStyle == .glass)
     }
 
     private func render() {
@@ -799,10 +800,17 @@ final class TreemapLabelsView: NSView {
     }
 
     var drawHandler: (() -> Void)?
-    var isDark = true {
-        didSet { if isDark != oldValue { styles = Self.makeStyles(dark: isDark) } }
+    private var isDark = true
+    private var isGlass = true
+    private(set) var styles = TreemapLabelsView.makeStyles(dark: true, glass: true)
+
+    func updateAppearance(dark: Bool, glass: Bool) {
+        if isDark != dark || isGlass != glass {
+            isDark = dark
+            isGlass = glass
+            styles = Self.makeStyles(dark: dark, glass: glass)
+        }
     }
-    private(set) var styles = TreemapLabelsView.makeStyles(dark: true)
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
@@ -812,11 +820,24 @@ final class TreemapLabelsView: NSView {
         drawHandler?()
     }
 
-    private static func makeStyles(dark: Bool) -> Styles {
+    private static func makeStyles(dark: Bool, glass: Bool) -> Styles {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingTail
-        let primary = dark ? NSColor(white: 1, alpha: 0.9) : NSColor(white: 0, alpha: 0.82)
-        let secondary = dark ? NSColor(white: 1, alpha: 0.55) : NSColor(white: 0, alpha: 0.5)
+        let primary: NSColor
+        let secondary: NSColor
+        if glass {
+            primary =
+                dark
+                ? NSColor(srgbRed: 0.91, green: 0.94, blue: 0.98, alpha: 0.92)
+                : NSColor(srgbRed: 0.09, green: 0.13, blue: 0.19, alpha: 0.88)
+            secondary =
+                dark
+                ? NSColor(srgbRed: 0.72, green: 0.78, blue: 0.88, alpha: 0.62)
+                : NSColor(srgbRed: 0.22, green: 0.28, blue: 0.36, alpha: 0.56)
+        } else {
+            primary = dark ? NSColor(white: 1, alpha: 0.9) : NSColor(white: 0, alpha: 0.82)
+            secondary = dark ? NSColor(white: 1, alpha: 0.55) : NSColor(white: 0, alpha: 0.5)
+        }
         return Styles(
             title: [
                 .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: primary,
