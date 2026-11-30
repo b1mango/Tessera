@@ -132,23 +132,27 @@ final class AppsModel {
     }
 
     /// Receives Full Disk Access probe updates from `SystemStatusModel`.
-    /// Only acts on real permission transitions (avoiding resetting review
-    /// selections on repeated `false -> false` reactivation probes).
-    /// - When FDA becomes granted: re-runs background footprint enrichment.
-    /// - When FDA is revoked (`true -> false`): bumps `fdaEpoch`, cancels active
-    ///   inventory/footprint/plan tasks, clears stale footprints, and rebuilds
-    ///   any open review plan under `hasFullDiskAccess = false`.
+    /// Only bumps `fdaEpoch` and restarts work on real effective-permission
+    /// transitions (`false/nil -> true` or `true -> false`), never on `nil -> false`
+    /// or repeated `false -> false`, so startup scans never stall and user review
+    /// selections are never wiped.
     func updateFullDiskAccess(_ granted: Bool?) {
         let previous = fullDiskAccess
         guard previous != granted else { return }
+        let wasGranted = previous == true
+        let isNowGranted = granted == true
         fullDiskAccess = granted
+        guard wasGranted != isNowGranted else { return }
+
         fdaEpoch &+= 1
-        if previous != true, granted == true {
-            if !records.isEmpty && !isLoading {
+        let wasLoading = isLoading
+        if isNowGranted {
+            if wasLoading {
+                reload()
+            } else if !records.isEmpty {
                 enrichFootprints(for: records)
             }
-        } else if previous == true, granted == false {
-            let wasLoading = isLoading
+        } else {
             loadTask?.cancel()
             loadTask = nil
             isLoading = false
@@ -193,13 +197,25 @@ final class AppsModel {
         )
         let service = self.service
         let progress: @Sendable (Int, Int) -> Void = { done, total in
-            Task { @MainActor in self.loadProgress = (done, total) }
+            Task { @MainActor in
+                guard self.fdaEpoch == epoch else { return }
+                self.loadProgress = (done, total)
+            }
         }
+        // Structured child task (NOT Task.detached) so cancelling `loadTask`
+        // immediately propagates cancellation into `service.scan`.
         loadTask = Task {
-            let records = await Task.detached(priority: .userInitiated) {
-                await service.scan(options: options, progress: progress)
-            }.value
-            guard !Task.isCancelled, self.fdaEpoch == epoch else { return }
+            let records = await withTaskGroup(of: [AppRecord]?.self) { group in
+                group.addTask(priority: .userInitiated) {
+                    guard !Task.isCancelled else { return nil }
+                    return await service.scan(options: options, progress: progress)
+                }
+                for await result in group {
+                    return result
+                }
+                return nil
+            }
+            guard !Task.isCancelled, self.fdaEpoch == epoch, let records else { return }
             self.install(records)
             self.lastScan = Date()
             self.isLoading = false

@@ -128,16 +128,26 @@ struct AppInventoryService: Sendable {
             var results: [AppRecord] = []
             results.reserveCapacity(total)
             for _ in 0..<max(1, options.maxConcurrency) {
-                guard let url = iterator.next() else { break }
-                group.addTask { Self.record(for: url, casks: casks, receipts: receipts) }
+                guard !Task.isCancelled, let url = iterator.next() else { break }
+                group.addTask {
+                    guard !Task.isCancelled else { return nil }
+                    return Self.record(for: url, casks: casks, receipts: receipts)
+                }
             }
             var done = 0
             for await record in group {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
                 done += 1
                 if let record { results.append(record) }
                 if done % 4 == 0 || done == total { progress(done, total) }
                 if let url = iterator.next() {
-                    group.addTask { Self.record(for: url, casks: casks, receipts: receipts) }
+                    group.addTask {
+                        guard !Task.isCancelled else { return nil }
+                        return Self.record(for: url, casks: casks, receipts: receipts)
+                    }
                 }
             }
             return results.sorted { $0.sizeBytes > $1.sizeBytes }

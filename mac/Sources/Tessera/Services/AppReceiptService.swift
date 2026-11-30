@@ -49,7 +49,7 @@ struct HomebrewCaskInfo: Sendable {
                 for case let item as URL in entries {
                     if item.pathExtension.lowercased() == "app" {
                         stagedApps.append(item)
-                        distinctStagedKeys.insert(item.standardizedFileURL.path.lowercased())
+                        distinctStagedKeys.insert(item.standardizedFileURL.path)
                         entries.skipDescendants()
                     } else if item.path.contains("/.metadata/"), item.pathExtension == "json",
                         let data = try? Data(contentsOf: item),
@@ -70,19 +70,19 @@ struct HomebrewCaskInfo: Sendable {
                             if rawTarget.hasPrefix("/") {
                                 let url = URL(fileURLWithPath: rawTarget).standardizedFileURL
                                 verifiedURL = url
-                                targetKey = url.path.lowercased()
+                                targetKey = url.path
                             } else if let appdir = configuredAppdir {
                                 // Preserve relative subdirectories (e.g. `Vendor/Tool.app`
                                 // under `/Applications` -> `/Applications/Vendor/Tool.app`).
                                 let url = URL(fileURLWithPath: appdir)
                                     .appendingPathComponent(rawTarget).standardizedFileURL
                                 verifiedURL = url
-                                targetKey = url.path.lowercased()
+                                targetKey = url.path
                             } else {
                                 // Without explicit/default `config.appdir` or absolute target,
                                 // we cannot distinguish `/Applications` from a custom `--appdir`.
                                 verifiedURL = nil
-                                targetKey = rawTarget.lowercased()
+                                targetKey = rawTarget
                             }
                             distinctMetadataKeys.insert(targetKey)
                             metadataApps.append((name, rawTarget, verifiedURL))
@@ -103,7 +103,7 @@ struct HomebrewCaskInfo: Sendable {
                                 !raw.split(separator: "/").contains(".")
                             else { continue }
                             let verifiedURL = raw.hasPrefix("/") ? URL(fileURLWithPath: raw).standardizedFileURL : nil
-                            let targetKey = (verifiedURL?.path ?? raw).lowercased()
+                            let targetKey = verifiedURL?.path ?? raw
                             distinctMetadataKeys.insert(targetKey)
                             metadataApps.append((name, raw, verifiedURL))
                         }
