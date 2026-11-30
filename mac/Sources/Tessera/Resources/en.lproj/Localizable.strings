@@ -334,6 +334,7 @@
 "leftover.reason.zap" = "Listed in the %@ cask zap rule.";
 "leftover.reason.teamID" = "Matches signing team %@, used by this app only.";
 "leftover.reason.sharedTeam" = "May be shared with %@, which has the same signing team.";
+"leftover.reason.sharedInstall" = "Another installed copy of this app (%@) still uses this data.";
 "leftover.reason.name" = "Matches the name of %@.";
 "leftover.reason.fuzzy" = "The name may be related to %@.";
 "leftover.reason.receipt" = "Receipt for package %@.";
@@ -348,6 +349,7 @@
 "uninstall.error.exitStatus" = "The command exited with status %d.";
 "uninstall.error.uninstallerPath" = "The uninstaller path is missing or invalid.";
 "uninstall.error.uninstallerOpen" = "macOS could not open the uninstaller.";
+"uninstall.error.appNotRemoved" = "Skipped because the application bundle was not removed.";
 
 /* M5: App real footprint, uninstall review & Space By-App view */
 "apps.column.associatedSize" = "App Data";
@@ -370,8 +372,8 @@
 "uninstall.review.zapAttribution" = "Leftover rules include Homebrew/homebrew-cask zap snapshots (BSD-2-Clause).";
 "uninstall.review.bundledBanner" = "Bundled uninstaller detected: %@";
 "uninstall.review.bundledHint" = "Apps with helpers or drivers are often cleanest when removed with their bundled uninstaller.";
-"uninstall.review.brewToggle" = "Use Homebrew Cask (brew uninstall --zap --cask %@)";
-"uninstall.review.brewHint" = "Homebrew removes the app and cask zap paths directly without using Finder Trash.";
+"uninstall.review.brewToggle" = "Uninstall bundle with Homebrew Cask (brew uninstall --cask %@)";
+"uninstall.review.brewHint" = "Homebrew removes the app bundle only; checked associated items below still go to Finder Trash.";
 "uninstall.review.pkgForgetToggle" = "Forget %@ package receipts after uninstall (pkgutil --forget)";
 "uninstall.review.section.apps" = "Applications (%@)";
 "uninstall.review.section.high" = "High Confidence Leftovers (%@ · checked by default)";

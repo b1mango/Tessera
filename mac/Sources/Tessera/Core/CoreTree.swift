@@ -14,15 +14,17 @@ final class CoreTree: @unchecked Sendable {
 
     private let handle: OpaquePointer
     private let customPaths: [UInt32: String]
+    let isSynthetic: Bool
 
     /// Adopts an owned handle; it is released in `deinit`.
     convenience init(adopting handle: OpaquePointer) {
-        self.init(adopting: handle, customPaths: [:])
+        self.init(adopting: handle, customPaths: [:], isSynthetic: false)
     }
 
-    init(adopting handle: OpaquePointer, customPaths: [UInt32: String]) {
+    init(adopting handle: OpaquePointer, customPaths: [UInt32: String], isSynthetic: Bool = false) {
         self.handle = handle
         self.customPaths = customPaths
+        self.isSynthetic = isSynthetic
     }
 
     deinit {
@@ -71,9 +73,11 @@ final class CoreTree: @unchecked Sendable {
         }
     }
 
-    /// Absolute path: custom override for synthetic trees, otherwise root joined with names.
+    /// Absolute path: custom override for synthetic trees (returning nil for
+    /// navigation-only synthetic containers), otherwise root joined with names.
     func nodePath(_ id: UInt32) -> String? {
         if let override = customPaths[id] { return override }
+        if isSynthetic { return nil }
         guard let root = rootPath, nodeInfo(id) != nil else { return nil }
         var components: [String] = []
         var cursor = id
@@ -384,6 +388,6 @@ final class CoreTreeBuilder {
         guard let raw = handle else { return nil }
         handle = nil
         guard let treeHandle = ts_tree_builder_finish(raw) else { return nil }
-        return CoreTree(adopting: treeHandle, customPaths: customPaths)
+        return CoreTree(adopting: treeHandle, customPaths: customPaths, isSynthetic: true)
     }
 }

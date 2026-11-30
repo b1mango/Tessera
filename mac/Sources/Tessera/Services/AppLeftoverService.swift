@@ -63,6 +63,7 @@ struct AppUninstallPlan: Sendable, Equatable {
     var leftovers: [AppLeftoverItem]
     var pkgReceiptIDs: [String]
     var caskToken: String?
+    var caskPrefix: String?
     var bundledUninstallerPath: String?
     var matchedZapRule: Bool
 }
@@ -125,11 +126,51 @@ struct ZapRuleCatalog: Sendable {
         return nameMatches.count == 1 ? nameMatches.first : nil
     }
 
-    /// Expand only a single wildcard component. Enumerating only this component
-    /// avoids recursive globs and never traverses a symlink out of the Library root.
+    /// Joins `parent` and `component` without creating double leading slashes when `parent == "/"`.
+    static func joinPath(_ parent: String, _ component: String) -> String {
+        parent == "/" ? "/" + component : parent + "/" + component
+    }
+
+    /// Expected physical path derived from the canonical parent of `root`,
+    /// preserving the exact relative suffix so symlinked Library roots are caught.
+    static func expectedCanonicalPath(for path: String, under root: String) -> String {
+        let rootURL = URL(fileURLWithPath: root).standardizedFileURL
+        let rootParent = CoreTree.canonicalPath(rootURL.deletingLastPathComponent().path)
+        let expectedRoot = joinPath(rootParent, rootURL.lastPathComponent)
+        let suffix = String(path.dropFirst(rootURL.path.count))
+        return expectedRoot + suffix
+    }
+
+    /// Walks every path component strictly inside `base` down to `path` via `lstat`,
+    /// returning `true` only if no intermediate directory or leaf is a symbolic link.
+    static func hasNoSymlinks(at path: String, below base: String) -> Bool {
+        let stdBase = URL(fileURLWithPath: base).standardizedFileURL.path
+        let stdPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        guard stdPath != stdBase, ProtectedLocations.isSameOrInside(stdPath, stdBase) else { return false }
+        let rel = String(stdPath.dropFirst(stdBase.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !rel.isEmpty else { return false }
+        var cursor = stdBase
+        for part in rel.split(separator: "/") {
+            cursor = joinPath(cursor, String(part))
+            var st = stat()
+            guard lstat(cursor, &st) == 0 else { return false }
+            if (st.st_mode & S_IFMT) == S_IFLNK {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Expand at most one wildcard component inside an allowed Library root,
+    /// rejecting user-content/sync directories, FDA-protected paths (when FDA is
+    /// missing), and ANY intermediate or leaf symbolic link inside the boundary.
     static func expandedPaths(
-        for raw: String, home: String, systemLibraryRoot: String = "/Library",
-        selfBundle: URL = Bundle.main.bundleURL, auditLogURL: URL? = OperationLog().fileURL
+        for raw: String,
+        home: String,
+        systemLibraryRoot: String = "/Library",
+        selfBundle: URL = Bundle.main.bundleURL,
+        auditLogURL: URL? = OperationLog().fileURL,
+        hasFullDiskAccess: Bool = true
     ) -> [String] {
         guard raw.hasPrefix("~/") || raw.hasPrefix("/"),
             !raw.split(separator: "/").contains(".."),
@@ -138,58 +179,105 @@ struct ZapRuleCatalog: Sendable {
         else { return [] }
 
         let standardizedHome = URL(fileURLWithPath: home).standardizedFileURL.path
-        let userLibrary = standardizedHome + "/Library"
+        let userLibrary = joinPath(standardizedHome, "Library")
         let systemLibrary = URL(fileURLWithPath: systemLibraryRoot).standardizedFileURL.path
         let path: String
         if raw.hasPrefix("~/") { path = standardizedHome + String(raw.dropFirst()) }
         else if raw == "/Library" || raw.hasPrefix("/Library/") { path = systemLibrary + String(raw.dropFirst("/Library".count)) }
         else { path = raw }
 
-        let libraryRoots = userLibraryKinds.map { userLibrary + "/" + $0.0 }
-            + systemLibraryKinds.map { systemLibrary + "/" + $0.0 }
-        let protectedContainers = libraryRoots + [userLibrary, systemLibrary]
-        // Derive the expected physical path from the parent of each Library.
-        // A Library or Library subdirectory symlink must not redirect a zap.
-        func expectedLibraryPath(_ path: String) -> String {
-            let base = ProtectedLocations.isSameOrInside(path, userLibrary) ? userLibrary : systemLibrary
-            let url = URL(fileURLWithPath: base)
-            return CoreTree.canonicalPath(url.deletingLastPathComponent().path) + "/" + url.lastPathComponent
-                + String(path.dropFirst(base.count))
+        let stdPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        if AppLeftoverService.isUserContentPath(stdPath, home: standardizedHome) {
+            return []
         }
-        let components = path.split(separator: "/").map(String.init)
+        if !hasFullDiskAccess && ProtectedLocations.intersects(stdPath, home: standardizedHome) {
+            return []
+        }
+
+        let userLibRoots = userLibraryKinds.map { joinPath(userLibrary, $0.0) }
+        let sysLibRoots = systemLibraryKinds.map { joinPath(systemLibrary, $0.0) }
+        let libraryRoots = userLibRoots + sysLibRoots
+        let dotConfigRoots = [
+            joinPath(standardizedHome, ".config"),
+            joinPath(standardizedHome, ".cache"),
+            joinPath(standardizedHome, ".local/share"),
+        ]
+        let protectedContainers = libraryRoots + dotConfigRoots + [userLibrary, systemLibrary, standardizedHome]
+
+        func expectedBoundaryBase(_ boundary: String) -> String {
+            if ProtectedLocations.isSameOrInside(boundary, userLibrary) {
+                return expectedCanonicalPath(for: boundary, under: userLibrary)
+            }
+            if ProtectedLocations.isSameOrInside(boundary, systemLibrary) {
+                return expectedCanonicalPath(for: boundary, under: systemLibrary)
+            }
+            return expectedCanonicalPath(for: boundary, under: standardizedHome)
+        }
+
+        let components = stdPath.split(separator: "/").map(String.init)
         let wildcardIndices = components.indices.filter { components[$0].contains("*") || components[$0].contains("?") }
         let fm = FileManager.default
 
-        func allowed(_ path: String, boundary: String?) -> Bool {
-            let url = URL(fileURLWithPath: path).standardizedFileURL
-            guard !protectedContainers.contains(where: { $0.caseInsensitiveCompare(url.path) == .orderedSame }),
-                let attributes = try? fm.attributesOfItem(atPath: url.path),
-                attributes[.type] as? FileAttributeType != .typeSymbolicLink,
-                TrashService.rejection(for: url, home: home, selfBundle: selfBundle, auditLogURL: auditLogURL) == nil
+        func allowed(_ candidatePath: String, boundary: String) -> Bool {
+            let url = URL(fileURLWithPath: candidatePath).standardizedFileURL
+            guard !AppLeftoverService.isUserContentPath(url.path, home: standardizedHome),
+                !protectedContainers.contains(where: { $0.caseInsensitiveCompare(url.path) == .orderedSame })
             else { return false }
-            if let boundary {
-                let resolved = CoreTree.canonicalPath(url.path)
-                let expected = protectedContainers.contains(boundary)
-                    ? expectedLibraryPath(boundary) : CoreTree.canonicalPath(boundary)
-                return resolved != expected && ProtectedLocations.isSameOrInside(resolved, expected)
+            if !hasFullDiskAccess
+                && (ProtectedLocations.intersects(url.path, home: standardizedHome)
+                    || AppInventoryService.leadsIntoProtectedLocation(url, home: standardizedHome))
+            {
+                return false
             }
+            // Verify boundary itself isn't a symlink redirect, AND no intermediate
+            // directory or leaf inside the boundary is a symlink.
+            guard CoreTree.canonicalPath(boundary) == expectedBoundaryBase(boundary),
+                hasNoSymlinks(at: url.path, below: boundary),
+                let attributes = try? fm.attributesOfItem(atPath: url.path),
+                let type = attributes[.type] as? FileAttributeType,
+                type == .typeDirectory || type == .typeRegular,
+                TrashService.rejection(for: url, home: standardizedHome, selfBundle: selfBundle, auditLogURL: auditLogURL) == nil
+            else { return false }
             return true
         }
 
         if wildcardIndices.isEmpty {
-            let boundary = protectedContainers.sorted { $0.count > $1.count }.first {
-                ProtectedLocations.isSameOrInside(path, $0)
-            } ?? (raw.hasPrefix("~/") ? home : nil)
-            return allowed(path, boundary: boundary) ? [URL(fileURLWithPath: path).standardizedFileURL.path] : []
+            let explicitBoundary =
+                (libraryRoots + dotConfigRoots)
+                .sorted { $0.count > $1.count }
+                .first { ProtectedLocations.isSameOrInside(stdPath, $0) }
+                ?? (ProtectedLocations.isSameOrInside(stdPath, userLibrary) ? userLibrary : nil)
+                ?? (ProtectedLocations.isSameOrInside(stdPath, systemLibrary) ? systemLibrary : nil)
+                ?? {
+                    // Allow explicit top-level app dotdirs like ~/.vscode or ~/.docker
+                    // with strict component-wise symlink verification from home.
+                    let parent = URL(fileURLWithPath: stdPath).deletingLastPathComponent().standardizedFileURL.path
+                    let leaf = URL(fileURLWithPath: stdPath).lastPathComponent
+                    if parent == standardizedHome && leaf.hasPrefix(".") && leaf.count >= 3 {
+                        return standardizedHome
+                    }
+                    return nil
+                }()
+            guard let boundary = explicitBoundary else { return [] }
+            return allowed(stdPath, boundary: boundary) ? [stdPath] : []
         }
+
+        // Wildcards are restricted to a single segment strictly inside known Library roots.
         guard wildcardIndices.count == 1, let index = wildcardIndices.first,
             components[index].contains(where: { $0.isLetter || $0.isNumber })
         else { return [] }
         let parent = URL(fileURLWithPath: "/" + components[..<index].joined(separator: "/")).standardizedFileURL.path
-        guard let allowedRoot = libraryRoots.reversed().first(where: { ProtectedLocations.isSameOrInside(parent, $0) }),
-            CoreTree.canonicalPath(parent) == expectedLibraryPath(parent),
+        if !hasFullDiskAccess && ProtectedLocations.contains(parent, home: standardizedHome) {
+            return []
+        }
+        guard let allowedRoot = libraryRoots.sorted(by: { $0.count > $1.count }).first(where: {
+            ProtectedLocations.isSameOrInside(parent, $0)
+        }),
+            CoreTree.canonicalPath(allowedRoot) == expectedBoundaryBase(allowedRoot),
+            parent == allowedRoot || hasNoSymlinks(at: parent, below: allowedRoot),
             let names = try? fm.contentsOfDirectory(atPath: parent)
         else { return [] }
+
         let pattern = components[index].map { character in
             switch character {
             case "*": ".*"
@@ -215,6 +303,7 @@ struct AppLeftoverService: Sendable {
     var zapCatalog = ZapRuleCatalog.bundled
     var selfBundle = Bundle.main.bundleURL
     var auditLogURL: URL? = OperationLog().fileURL
+    var hasFullDiskAccess = true
     var receiptRunner: AppReceiptService.Runner = AppReceiptService.run
 
     private struct Candidate {
@@ -224,12 +313,29 @@ struct AppLeftoverService: Sendable {
         let reason: String
         let detail: String
         let directory: Bool
+        let shared: Bool
     }
 
     private static let stopWords: Set<String> = [
         "app", "mac", "pro", "helper", "data", "test", "notes", "mail", "music", "photos", "system", "tools", "utils",
         "client", "server", "apple", "inc", "ltd", "llc", "com", "net", "org", "group", "software", "application",
     ]
+
+    /// User-authored content and cloud-sync roots that must NEVER be proposed
+    /// as automatic app leftovers, even with Full Disk Access granted.
+    private static let userContentHomeRelatives = [
+        "Desktop", "Documents", "Downloads", "Pictures", "Movies", "Music",
+        "Library/CloudStorage", "Library/Mobile Documents",
+        "Library/Safari", "Library/Mail", "Library/Messages", "Library/Calendars", "Library/Contacts",
+    ]
+
+    static func isUserContentPath(_ path: String, home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> Bool {
+        let stdHome = URL(fileURLWithPath: home).standardizedFileURL.path
+        let stdPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        return userContentHomeRelatives.contains { rel in
+            ProtectedLocations.isSameOrInside(stdPath, ZapRuleCatalog.joinPath(stdHome, rel))
+        }
+    }
 
     private static func normalizedName(_ name: String) -> String {
         String(name.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
@@ -261,8 +367,14 @@ struct AppLeftoverService: Sendable {
 
     private func zapPaths(for rule: ZapRuleCatalog.Rule) -> [String] {
         rule.trash.flatMap {
-            ZapRuleCatalog.expandedPaths(for: $0, home: home, systemLibraryRoot: systemLibraryRoot,
-                selfBundle: selfBundle, auditLogURL: auditLogURL)
+            ZapRuleCatalog.expandedPaths(
+                for: $0,
+                home: home,
+                systemLibraryRoot: systemLibraryRoot,
+                selfBundle: selfBundle,
+                auditLogURL: auditLogURL,
+                hasFullDiskAccess: hasFullDiskAccess
+            )
         }
     }
 
@@ -277,28 +389,57 @@ struct AppLeftoverService: Sendable {
     func buildUninstallPlan(for app: AppRecord, allApps: [AppRecord], includeReceiptFiles: Bool = true) -> AppUninstallPlan {
         let rule = zapCatalog.rule(for: app)
         let appPath = CoreTree.canonicalPath(app.path)
-        let exclusiveReceipts = app.pkgReceiptIDs.filter { id in
-            AppReceiptService.validPkgID(id) && !allApps.contains {
-                CoreTree.canonicalPath($0.path) != appPath && $0.pkgReceiptIDs.contains(id)
-            }
+        let duplicates = allApps.filter {
+            CoreTree.canonicalPath($0.path) != appPath
+                && !app.bundleID.isEmpty
+                && $0.bundleID.caseInsensitiveCompare(app.bundleID) == .orderedSame
         }
-        return AppUninstallPlan(app: app, leftovers: scan(app: app, allApps: allApps, rule: rule,
-            includeReceiptFiles: includeReceiptFiles), pkgReceiptIDs: Array(Set(exclusiveReceipts)).sorted(),
-            caskToken: app.caskToken, bundledUninstallerPath: app.bundledUninstallerPath, matchedZapRule: rule != nil)
+        let exclusiveReceipts = duplicates.isEmpty
+            ? app.pkgReceiptIDs.filter { id in
+                AppReceiptService.validPkgID(id)
+                    && !app.sharedPkgReceiptIDs.contains(id)
+                    && !allApps.contains {
+                        CoreTree.canonicalPath($0.path) != appPath && $0.pkgReceiptIDs.contains(id)
+                    }
+            }
+            : []
+        return AppUninstallPlan(
+            app: app,
+            leftovers: scan(app: app, allApps: allApps, rule: rule, includeReceiptFiles: includeReceiptFiles),
+            pkgReceiptIDs: Array(Set(exclusiveReceipts)).sorted(),
+            caskToken: app.caskToken,
+            caskPrefix: app.caskPrefix,
+            bundledUninstallerPath: app.bundledUninstallerPath,
+            matchedZapRule: rule != nil
+        )
     }
 
     private func scan(
         app: AppRecord, allApps: [AppRecord], rule: ZapRuleCatalog.Rule?, includeReceiptFiles: Bool
     ) -> [AppLeftoverItem] {
         let fm = FileManager.default
-        let userRoot = home + "/Library"
-        let locations = userLibraryKinds.map { (userRoot + "/" + $0.0, $0.1) }
-            + systemLibraryKinds.map { (systemLibraryRoot + "/" + $0.0, $0.1) }
-        let standardRoots = locations.map(\.0) + [userRoot, systemLibraryRoot, receiptsRoot]
-        let protectedRoots = Set(standardRoots.map { CoreTree.canonicalPath($0).lowercased() })
+        let stdHome = URL(fileURLWithPath: home).standardizedFileURL.path
+        let userRoot = ZapRuleCatalog.joinPath(stdHome, "Library")
+        let sysRoot = URL(fileURLWithPath: systemLibraryRoot).standardizedFileURL.path
+        let locations = userLibraryKinds.map { (ZapRuleCatalog.joinPath(userRoot, $0.0), $0.1) }
+            + systemLibraryKinds.map { (ZapRuleCatalog.joinPath(sysRoot, $0.0), $0.1) }
+        let standardRoots = locations.map(\.0) + [userRoot, sysRoot, receiptsRoot]
+        let protectedRoots = Set(
+            standardRoots
+                .filter { hasFullDiskAccess || !ProtectedLocations.intersects($0, home: stdHome) }
+                .map { CoreTree.canonicalPath($0).lowercased() }
+                + standardRoots.map { $0.lowercased() }
+        )
         let appPath = CoreTree.canonicalPath(app.path)
         let others = allApps.filter { CoreTree.canonicalPath($0.path) != appPath }
         let allAppPaths = [appPath] + others.map { CoreTree.canonicalPath($0.path) }
+        // Another installed copy of the exact same app (same bundle ID in another
+        // folder such as ~/Applications vs /Applications) shares ALL user data.
+        let duplicates = app.bundleID.isEmpty ? [] : others.filter {
+            $0.bundleID.caseInsensitiveCompare(app.bundleID) == .orderedSame
+        }
+        let duplicatePaths = duplicates.map(\.path).sorted().joined(separator: ", ")
+
         let team = app.teamID.lowercased()
         let teammates = team.isEmpty ? [] : others.filter { $0.teamID.lowercased() == team }
         let teamNames = Set(teammates.map(\.name)).sorted().joined(separator: ", ")
@@ -333,39 +474,67 @@ struct AppLeftoverService: Sendable {
 
         func add(_ path: String, _ confidence: LeftoverConfidence, _ kind: LeftoverKind, _ reason: String, _ detail: String) {
             let original = URL(fileURLWithPath: path).standardizedFileURL
+            if Self.isUserContentPath(original.path, home: stdHome) { return }
+            if !hasFullDiskAccess
+                && (ProtectedLocations.intersects(original.path, home: stdHome)
+                    || AppInventoryService.leadsIntoProtectedLocation(original, home: stdHome))
+            {
+                return
+            }
             guard let attributes = try? fm.attributesOfItem(atPath: original.path),
                 let type = attributes[.type] as? FileAttributeType, type == .typeDirectory || type == .typeRegular
             else { return }
             let canonical = CoreTree.canonicalPath(original.path)
+            if Self.isUserContentPath(canonical, home: stdHome) { return }
+            if !hasFullDiskAccess && ProtectedLocations.intersects(canonical, home: stdHome) { return }
             let url = URL(fileURLWithPath: canonical).standardizedFileURL
             guard !protectedRoots.contains(canonical.lowercased()),
                 !allAppPaths.contains(where: {
                     ProtectedLocations.isSameOrInside(canonical, $0) || ProtectedLocations.isSameOrInside($0, canonical)
                 }),
-                TrashService.rejection(for: original, home: home, selfBundle: selfBundle, auditLogURL: auditLogURL) == nil,
-                TrashService.rejection(for: url, home: home, selfBundle: selfBundle, auditLogURL: auditLogURL) == nil
+                TrashService.rejection(for: original, home: stdHome, selfBundle: selfBundle, auditLogURL: auditLogURL) == nil,
+                TrashService.rejection(for: url, home: stdHome, selfBundle: selfBundle, auditLogURL: auditLogURL) == nil
             else { return }
-            let shared = sharedTeam(path: original.path) || (canonical != original.path && sharedTeam(path: canonical))
-            let candidate = Candidate(url: url, confidence: shared ? .low : confidence, kind: kind,
-                reason: shared ? "sharedTeam" : reason, detail: shared ? teamNames : detail, directory: type == .typeDirectory)
+
+            let isDuplicateInstall = !duplicates.isEmpty
+            let isSharedTeam = !isDuplicateInstall
+                && (sharedTeam(path: original.path) || (canonical != original.path && sharedTeam(path: canonical)))
+            let isShared = isDuplicateInstall || isSharedTeam
+            let effectiveConfidence: LeftoverConfidence = isShared ? .low : confidence
+            let effectiveReason = isDuplicateInstall ? "sharedInstall" : (isSharedTeam ? "sharedTeam" : reason)
+            let effectiveDetail = isDuplicateInstall ? duplicatePaths : (isSharedTeam ? teamNames : detail)
+
+            let candidate = Candidate(
+                url: url,
+                confidence: effectiveConfidence,
+                kind: kind,
+                reason: effectiveReason,
+                detail: effectiveDetail,
+                directory: type == .typeDirectory,
+                shared: isShared
+            )
             if let prior = candidates[canonical] {
-                if prior.reason == "sharedTeam" { return }
-                if !shared && candidate.confidence >= prior.confidence { return }
+                if prior.shared { return }
+                if !isShared && candidate.confidence >= prior.confidence { return }
             }
             candidates[canonical] = candidate
         }
 
         for (directory, kind) in locations {
-            let root = directory.hasPrefix(userRoot + "/") ? userRoot : systemLibraryRoot
-            let rootParent = (root as NSString).deletingLastPathComponent
-            let expected = CoreTree.canonicalPath(rootParent) + "/" + (root as NSString).lastPathComponent
-                + String(directory.dropFirst(root.count))
+            // Shallow listing skips guarded Library roots themselves (Containers,
+            // Group Containers, Cookies, ...), while per-child `add(...)` uses
+            // `intersects` to skip protected children like AddressBook/CallHistoryDB.
+            if !hasFullDiskAccess && ProtectedLocations.contains(directory, home: stdHome) {
+                continue
+            }
+            let root = directory.hasPrefix(userRoot + "/") ? userRoot : sysRoot
+            let expected = ZapRuleCatalog.expectedCanonicalPath(for: directory, under: root)
             // Skip Library folders that redirect scans to a different location.
             guard CoreTree.canonicalPath(directory) == expected,
                 let children = try? fm.contentsOfDirectory(atPath: directory)
             else { continue }
             for child in children {
-                let path = directory + "/" + child
+                let path = ZapRuleCatalog.joinPath(directory, child)
                 let leaf = child.lowercased()
                 let name = Self.normalizedName(Self.stem(child))
                 if Self.matchesBundleID(app.bundleID, name: child) {
@@ -385,30 +554,38 @@ struct AppLeftoverService: Sendable {
         if let rule {
             for path in zapPaths(for: rule) { add(path, .high, .zapRule, "zap", rule.token) }
         }
-        for id in usableReceipts {
-            let sharing = others.filter { $0.pkgReceiptIDs.contains(id) }
-            for ext in ["plist", "bom"] {
-                let path = receiptsRoot + "/" + id + "." + ext
-                let confidence: LeftoverConfidence = sharing.isEmpty ? .high : .low
-                add(path, confidence, .pkgReceipt, sharing.isEmpty ? "receipt" : "sharedReceipt",
-                    sharing.isEmpty ? id : Set(sharing.map(\.name)).sorted().joined(separator: ", "))
-            }
-        }
-        if includeReceiptFiles {
-            let reader = AppReceiptService(home: home, selfBundle: selfBundle, auditLogURL: auditLogURL, runner: receiptRunner)
-            for id in usableReceipts where !others.contains(where: { $0.pkgReceiptIDs.contains(id) }) {
+        // Package receipts (/var/db/receipts/*.plist & *.bom) are NOT added to
+        // Finder Trash leftovers; they are managed exclusively via `pkgutil --forget`
+        // when the user opts in on the Uninstall Review Sheet.
+        if includeReceiptFiles && duplicates.isEmpty {
+            let reader = AppReceiptService(
+                home: stdHome,
+                selfBundle: selfBundle,
+                auditLogURL: auditLogURL,
+                hasFullDiskAccess: hasFullDiskAccess,
+                runner: receiptRunner
+            )
+            for id in usableReceipts
+            where !app.sharedPkgReceiptIDs.contains(id) && !others.contains(where: { $0.pkgReceiptIDs.contains(id) }) {
                 for path in reader.receiptPaths(for: [id]) { add(path, .medium, .other, "receiptFile", id) }
             }
         }
 
         // An already-matched parent must not put a shared child back into the
         // default selection by swallowing the child's low-confidence row.
-        for (path, item) in candidates.filter({ $0.value.reason == "sharedTeam" }) {
+        for (path, item) in candidates.filter({ $0.value.shared }) {
             var parent = (path as NSString).deletingLastPathComponent
             while parent != "/" && !parent.isEmpty {
                 if let ancestor = candidates[parent], ancestor.directory, ancestor.confidence != .low {
-                    candidates[parent] = Candidate(url: ancestor.url, confidence: .low, kind: ancestor.kind,
-                        reason: item.reason, detail: item.detail, directory: true)
+                    candidates[parent] = Candidate(
+                        url: ancestor.url,
+                        confidence: .low,
+                        kind: ancestor.kind,
+                        reason: item.reason,
+                        detail: item.detail,
+                        directory: true,
+                        shared: true
+                    )
                 }
                 parent = (parent as NSString).deletingLastPathComponent
             }
@@ -423,10 +600,16 @@ struct AppLeftoverService: Sendable {
             }
             return true
         }.map { _, item in
-            AppLeftoverItem(path: item.url.path, name: item.url.lastPathComponent,
-                sizeBytes: AppInventoryService.allocatedSize(of: item.url), confidence: item.confidence, kind: item.kind,
-                reasonKey: "leftover.reason.\(item.reason)", reasonDetail: item.detail,
-                requiresAdmin: TrashService.mayRequireElevation(for: item.url))
+            AppLeftoverItem(
+                path: item.url.path,
+                name: item.url.lastPathComponent,
+                sizeBytes: AppInventoryService.allocatedSize(of: item.url),
+                confidence: item.confidence,
+                kind: item.kind,
+                reasonKey: "leftover.reason.\(item.reason)",
+                reasonDetail: item.detail,
+                requiresAdmin: TrashService.mayRequireElevation(for: item.url)
+            )
         }.sorted { lhs, rhs in
             if lhs.confidence != rhs.confidence { return lhs.confidence < rhs.confidence }
             if lhs.sizeBytes != rhs.sizeBytes { return lhs.sizeBytes > rhs.sizeBytes }

@@ -10,8 +10,8 @@ enum AppTrashPhase: Equatable, Sendable {
     case finished(TrashBatchReport)
 }
 
-/// State of the «Apps» section: the inventory, background real-footprint
-/// enrichment, query, columns, selection and M5 complete uninstall flow.
+/// State of the «Apps» section: the inventory, FDA-respecting background
+/// real-footprint enrichment, query, columns, selection and M5 complete uninstall.
 @MainActor
 @Observable
 final class AppsModel {
@@ -33,6 +33,9 @@ final class AppsModel {
     /// Cached per-app associated data footprints, keyed by `AppRecord.path`.
     private(set) var footprintsByAppPath: [String: AppFootprintSummary] = [:]
 
+    /// Last known Full Disk Access state, pushed by `SystemStatusModel`.
+    private(set) var fullDiskAccess: Bool?
+
     /// Uninstall review flow; `nil` when the review sheet is closed.
     private(set) var trashPhase: AppTrashPhase?
     /// Applications listed in the review sheet, frozen when it opens.
@@ -47,7 +50,7 @@ final class AppsModel {
     private(set) var planLeftovers: [AppLeftoverItem] = []
     /// Leftover paths currently checked for removal (defaults to `.high` only).
     private(set) var selectedLeftoverPaths: Set<String> = []
-    /// App paths opted into `brew uninstall --zap --cask` instead of Finder Trash.
+    /// App paths opted into `brew uninstall --cask` instead of Finder Trash.
     private(set) var brewCaskSelectedAppPaths: Set<String> = []
     /// Whether to run `pkgutil --forget` for trashed `.pkg` receipts.
     var forgetPkgReceipts = true
@@ -89,6 +92,8 @@ final class AppsModel {
     @ObservationIgnored private var icons: [String: NSImage] = [:]
     @ObservationIgnored private var trashCandidateIdentities: [String: FileIdentity] = [:]
     @ObservationIgnored private var leftoverIdentities: [String: FileIdentity] = [:]
+    @ObservationIgnored private var leftoverOwners: [String: Set<String>] = [:]
+    @ObservationIgnored private var bundledUninstallerIdentities: [String: (appURL: URL, identity: FileIdentity)] = [:]
 
     static let includeSystemKey = "apps.includeSystem"
 
@@ -97,13 +102,15 @@ final class AppsModel {
         inventoryRoots: [URL]? = nil,
         trashService: TrashService = TrashService(),
         leftoverService: AppLeftoverService = AppLeftoverService(),
-        uninstallService: AppUninstallService? = nil
+        uninstallService: AppUninstallService? = nil,
+        fullDiskAccess: Bool? = nil
     ) {
         self.defaults = defaults
         self.inventoryRoots = inventoryRoots
         self.trashService = trashService
         self.leftoverService = leftoverService
         self.uninstallService = uninstallService ?? AppUninstallService(trashService: trashService)
+        self.fullDiskAccess = fullDiskAccess
         self.columns = AppColumnSettings.load(from: defaults)
         self.includeSystemApps = defaults.bool(forKey: Self.includeSystemKey)
     }
@@ -113,15 +120,38 @@ final class AppsModel {
         return records.first { $0.id == selectedID }
     }
 
+    private var effectiveLeftoverService: AppLeftoverService {
+        var scanner = leftoverService
+        // When FDA has been probed (or defaults to false while unknown), never
+        // bypass FDA gating during background scans or review planning.
+        scanner.hasFullDiskAccess = (fullDiskAccess == true) && leftoverService.hasFullDiskAccess
+        return scanner
+    }
+
+    /// Receives Full Disk Access probe updates from `SystemStatusModel`.
+    /// When FDA newly becomes granted, re-runs background footprint enrichment
+    /// so previously skipped Containers/Group Containers become visible.
+    func updateFullDiskAccess(_ granted: Bool?) {
+        let wasGranted = fullDiskAccess == true
+        if fullDiskAccess != granted { fullDiskAccess = granted }
+        if !wasGranted, granted == true, !records.isEmpty, !isLoading {
+            enrichFootprints(for: records)
+        }
+    }
+
     /// Rescans the application folders in the background, then enriches each
-    /// third-party app with its real associated data footprint.
+    /// third-party app with its real associated data footprint (respecting FDA).
     func reload() {
         loadTask?.cancel()
         footprintTask?.cancel()
         isLoading = true
         isEnrichingFootprint = false
         loadProgress = (0, 0)
-        let options = AppInventoryService.Options(includeSystem: includeSystemApps, roots: inventoryRoots)
+        let options = AppInventoryService.Options(
+            includeSystem: includeSystemApps,
+            roots: inventoryRoots,
+            hasFullDiskAccess: fullDiskAccess ?? false
+        )
         let service = self.service
         let progress: @Sendable (Int, Int) -> Void = { done, total in
             Task { @MainActor in self.loadProgress = (done, total) }
@@ -149,7 +179,7 @@ final class AppsModel {
             return
         }
         isEnrichingFootprint = true
-        let scanner = leftoverService
+        let scanner = effectiveLeftoverService
         let allApps = snapshot
         footprintTask = Task {
             let updates = await Task.detached(priority: .utility) { () -> [String: AppFootprintSummary] in
@@ -309,6 +339,8 @@ final class AppsModel {
         }
         trashCandidateIdentities = identities
         leftoverIdentities = [:]
+        leftoverOwners = [:]
+        bundledUninstallerIdentities = [:]
         uninstallPlans = []
         planLeftovers = []
         selectedLeftoverPaths = []
@@ -321,7 +353,7 @@ final class AppsModel {
         isScanningPlans = true
         trashPhase = .review
 
-        let scanner = leftoverService
+        let scanner = effectiveLeftoverService
         let allApps = records
         planTask = Task {
             let plans = await Task.detached(priority: .userInitiated) {
@@ -335,16 +367,31 @@ final class AppsModel {
     }
 
     /// Populates plans and freezes POSIX file identities for every discovered
-    /// leftover item (default-selecting ONLY `.high` confidence items).
+    /// leftover item and bundled uninstaller (default-selecting ONLY `.high`).
     func applyUninstallPlans(_ plans: [AppUninstallPlan]) {
         uninstallPlans = plans
         var byPath: [String: AppLeftoverItem] = [:]
+        var owners: [String: Set<String>] = [:]
+        var uninstallerIDs: [String: (appURL: URL, identity: FileIdentity)] = [:]
+
         for plan in plans {
+            if let uninstallerPath = plan.bundledUninstallerPath,
+                let id = FileIdentity.capture(atPath: uninstallerPath)
+            {
+                uninstallerIDs[uninstallerPath] = (plan.app.url, id)
+            }
             for item in plan.leftovers {
+                owners[item.path, default: []].insert(plan.app.path)
                 if let existing = byPath[item.path] {
                     // Shared/lower confidence safety: never promote a shared low item.
-                    if existing.reasonKey == "leftover.reason.sharedTeam" { continue }
-                    if item.reasonKey == "leftover.reason.sharedTeam" || item.confidence < existing.confidence {
+                    let existingShared =
+                        existing.reasonKey == "leftover.reason.sharedTeam"
+                        || existing.reasonKey == "leftover.reason.sharedInstall"
+                    let incomingShared =
+                        item.reasonKey == "leftover.reason.sharedTeam"
+                        || item.reasonKey == "leftover.reason.sharedInstall"
+                    if existingShared { continue }
+                    if incomingShared || item.confidence < existing.confidence {
                         byPath[item.path] = item
                     }
                 } else {
@@ -358,6 +405,8 @@ final class AppsModel {
             return lhs.path < rhs.path
         }
         planLeftovers = sorted
+        leftoverOwners = owners
+        bundledUninstallerIdentities = uninstallerIDs
         var identities: [String: FileIdentity] = [:]
         var defaultChecked = Set<String>()
         for item in sorted {
@@ -382,6 +431,7 @@ final class AppsModel {
     }
 
     func setLeftoverSelected(_ item: AppLeftoverItem, _ selected: Bool) {
+        guard trashPhase == .review else { return }
         if selected {
             selectedLeftoverPaths.insert(item.path)
         } else {
@@ -394,7 +444,7 @@ final class AppsModel {
     }
 
     func setBrewCaskSelected(for app: AppRecord, _ selected: Bool) {
-        guard app.caskToken != nil else { return }
+        guard trashPhase == .review, app.caskToken != nil, trashCandidateIdentities[app.path] != nil else { return }
         if selected {
             brewCaskSelectedAppPaths.insert(app.path)
         } else {
@@ -444,27 +494,35 @@ final class AppsModel {
         leftoverIdentities[item.path] == nil
     }
 
+    /// Every executable candidate (whether Finder Trash or Homebrew Cask) MUST
+    /// have a verified frozen identity.
     var hasVerifiedTrashCandidates: Bool {
-        trashCandidates.contains {
-            trashCandidateIdentities[$0.path] != nil || brewCaskSelectedAppPaths.contains($0.path)
-        }
+        trashCandidates.contains { trashCandidateIdentities[$0.path] != nil }
     }
 
     var runningCandidateNames: [String] {
         trashCandidates.filter { runningCandidatePaths.contains($0.path) }.map(\.name)
     }
 
-    func launchBundledUninstaller(at path: String) {
-        bundledUninstallerResult = uninstallService.launchBundledUninstaller(at: path)
+    func launchBundledUninstaller(at path: String, forApp record: AppRecord? = nil) {
+        guard trashPhase != .running else { return }
+        let frozen = bundledUninstallerIdentities[path]
+        let appURL = frozen?.appURL ?? record?.url
+        let appIdentity = appURL.flatMap { trashCandidateIdentities[$0.path] ?? FileIdentity.capture(atPath: $0.path) }
+        let uninstallerIdentity = frozen?.identity ?? FileIdentity.capture(atPath: path)
+        bundledUninstallerResult = uninstallService.launchBundledUninstaller(
+            at: path,
+            expectedIdentity: uninstallerIdentity,
+            forApp: appURL,
+            expectedAppIdentity: appIdentity
+        )
     }
 
-    /// Confirms the review: if any candidate is currently running, pops
+    /// Confirms the review: if any verified candidate is currently running, pops
     /// a confirmation alert asking whether to stop it and proceed.
     func confirmTrash() {
         guard trashPhase == .review, !isScanningPlans else { return }
-        let verified = trashCandidates.filter {
-            trashCandidateIdentities[$0.path] != nil || brewCaskSelectedAppPaths.contains($0.path)
-        }
+        let verified = trashCandidates.filter { trashCandidateIdentities[$0.path] != nil }
         runningCandidatePaths = TrashService.runningPaths(of: verified.map { TrashTarget($0) })
         if !runningCandidatePaths.isEmpty {
             trashPhase = .confirmingStopRunning
@@ -483,79 +541,154 @@ final class AppsModel {
         trashPhase = .review
     }
 
+    /// Immutable execution snapshot captured BEFORE any `await` so in-flight UI
+    /// state cannot mutate the active batch.
+    private struct ExecutionSnapshot {
+        let brewApps: [(app: AppRecord, token: String, prefix: String?, identity: FileIdentity?)]
+        let trashAppTargets: [TrashTarget]
+        let selectedLeftovers: [(item: AppLeftoverItem, identity: FileIdentity?, owners: Set<String>)]
+        let forgetPkgReceipts: Bool
+        let receiptsByAppPath: [String: [String]]
+    }
+
     func performTrash(forceStopRunning: Bool = false) async {
         guard trashPhase == .review || trashPhase == .confirmingStopRunning, !trashCandidates.isEmpty else { return }
-        planTask?.cancel()
+        // Wait for any in-flight plan scan to finish before freezing the
+        // immutable execution snapshot so plans are never silently truncated.
+        if isScanningPlans, let pending = planTask {
+            await pending.value
+            guard trashPhase == .review || trashPhase == .confirmingStopRunning else { return }
+        }
         trashPhase = .running
 
-        // Separate apps explicitly opted into `brew uninstall --zap --cask` from
-        // apps moving to Trash via Finder.
-        let brewApps = trashCandidates.filter {
-            brewCaskSelectedAppPaths.contains($0.path) && $0.caskToken != nil
-        }
-        let brewPaths = Set(brewApps.map(\.path))
-        let trashApps = trashCandidates.filter { !brewPaths.contains($0.path) }
+        // Capture immutable execution snapshot before any asynchronous mutation.
+        let brewPaths = Set(
+            trashCandidates
+                .filter { brewCaskSelectedAppPaths.contains($0.path) && $0.caskToken != nil }
+                .map(\.path)
+        )
+        let snapshot = ExecutionSnapshot(
+            brewApps: trashCandidates.compactMap { app in
+                guard brewPaths.contains(app.path), let token = app.caskToken else { return nil }
+                return (app, token, app.caskPrefix, trashCandidateIdentities[app.path])
+            },
+            trashAppTargets: trashCandidates
+                .filter { !brewPaths.contains($0.path) }
+                .map { record in
+                    TrashTarget(record, expectedIdentity: trashCandidateIdentities[record.path])
+                },
+            selectedLeftovers: selectedLeftovers.map { item in
+                (item, leftoverIdentities[item.path], leftoverOwners[item.path] ?? [])
+            },
+            forgetPkgReceipts: forgetPkgReceipts,
+            receiptsByAppPath: Dictionary(
+                uniqueKeysWithValues: uninstallPlans.map { ($0.app.path, $0.pkgReceiptIDs) }
+            )
+        )
 
         var caskResults: [CommandActionResult] = []
+        var brewRemovedPaths = Set<String>()
         var auditLogError: String?
 
-        // Stop running brew-uninstalled apps if the user confirmed stopping them.
-        if forceStopRunning && !brewApps.isEmpty {
-            for app in brewApps {
-                _ = await trashService.stopRunningProcesses(for: TrashTarget(app), forceStop: true)
+        // PHASE 1A: Homebrew Cask `.app` uninstalls (`brew uninstall --cask`, no `--zap`).
+        for entry in snapshot.brewApps {
+            let target = TrashTarget(entry.app, expectedIdentity: entry.identity)
+            if TrashService.isRunning(target) {
+                let stopped = await trashService.stopRunningProcesses(for: target, forceStop: forceStopRunning)
+                if !stopped {
+                    caskResults.append(
+                        CommandActionResult(
+                            title: L10n.format("uninstall.action.cask", entry.token),
+                            command: "brew uninstall --cask \(entry.token)",
+                            succeeded: false,
+                            error: L10n.string("trash.error.stillRunning")
+                        )
+                    )
+                    continue
+                }
             }
-        }
-        for app in brewApps {
-            guard let token = app.caskToken else { continue }
-            let caskReport = await uninstallService.uninstallHomebrewCask(token: token)
-            if let results = caskReport.caskResults { caskResults.append(contentsOf: results) }
+            let caskReport = await uninstallService.uninstallHomebrewCask(
+                token: entry.token,
+                brewPrefix: entry.prefix,
+                expectedAppURL: entry.app.url,
+                expectedIdentity: entry.identity
+            )
+            if let results = caskReport.caskResults {
+                caskResults.append(contentsOf: results)
+                if results.allSatisfy(\.succeeded), !results.isEmpty {
+                    brewRemovedPaths.insert(entry.app.path)
+                }
+            }
             if auditLogError == nil { auditLogError = caskReport.auditLogError }
         }
 
-        // Trash remaining apps and all selected leftovers using frozen identities.
-        var targets: [TrashTarget] = trashApps.map { record in
-            TrashTarget(record, expectedIdentity: trashCandidateIdentities[record.path])
-        }
-        var seen = Set(targets.map { $0.url.standardizedFileURL.path })
-        for item in selectedLeftovers {
-            let standardized = item.url.standardizedFileURL.path
-            guard seen.insert(standardized).inserted else { continue }
-            targets.append(
-                TrashTarget(
-                    url: item.url,
-                    name: item.name,
-                    bytes: item.sizeBytes,
-                    expectedIdentity: leftoverIdentities[item.path]
-                ))
-        }
-
-        var report =
-            targets.isEmpty
+        // PHASE 1B: Finder Trash `.app` bundles first (before touching ANY leftover).
+        let appReport =
+            snapshot.trashAppTargets.isEmpty
             ? TrashBatchReport()
-            : await trashService.trashItems(targets, requireIdentity: true, forceStopRunning: forceStopRunning)
+            : await trashService.trashItems(
+                snapshot.trashAppTargets, requireIdentity: true, forceStopRunning: forceStopRunning)
+        if auditLogError == nil { auditLogError = appReport.auditLogError }
 
-        if report.auditLogError == nil { report.auditLogError = auditLogError }
+        let trashedAppPaths = Set(appReport.succeeded.map(\.path))
+        let removedAppPaths = trashedAppPaths.union(brewRemovedPaths)
 
-        // Optionally forget `.pkg` receipts for apps that were successfully removed.
-        let trashedSucceededPaths = Set(report.succeeded.map(\.path))
-        let brewSucceededPaths = Set(
-            zip(brewApps, caskResults).compactMap { app, res in res.succeeded ? app.path : nil }
+        // PHASE 2: Remove selected leftovers ONLY when every owning candidate app
+        // was actually removed in Phase 1. If an app failed to uninstall, keep all
+        // of its data intact and report why the leftover was skipped.
+        var eligibleLeftoverTargets: [TrashTarget] = []
+        var skippedLeftoverResults: [TrashItemResult] = []
+        var seenPaths = Set(snapshot.trashAppTargets.map { $0.url.standardizedFileURL.path })
+
+        for entry in snapshot.selectedLeftovers {
+            let standardized = entry.item.url.standardizedFileURL.path
+            guard seenPaths.insert(standardized).inserted else { continue }
+            let ownersRemoved = !entry.owners.isEmpty && entry.owners.isSubset(of: removedAppPaths)
+            if ownersRemoved {
+                eligibleLeftoverTargets.append(
+                    TrashTarget(
+                        url: entry.item.url,
+                        name: entry.item.name,
+                        bytes: entry.item.sizeBytes,
+                        expectedIdentity: entry.identity
+                    )
+                )
+            } else {
+                skippedLeftoverResults.append(
+                    TrashItemResult(
+                        path: entry.item.path,
+                        name: entry.item.name,
+                        bytes: entry.item.sizeBytes,
+                        error: L10n.string("uninstall.error.appNotRemoved")
+                    )
+                )
+            }
+        }
+
+        let leftoverReport =
+            eligibleLeftoverTargets.isEmpty
+            ? TrashBatchReport()
+            : await trashService.trashItems(
+                eligibleLeftoverTargets, requireIdentity: true, forceStopRunning: false)
+        if auditLogError == nil { auditLogError = leftoverReport.auditLogError }
+
+        var combinedReport = TrashBatchReport(
+            items: appReport.items + leftoverReport.items + skippedLeftoverResults,
+            auditLogError: auditLogError
         )
-        let removedAppPaths = trashedSucceededPaths.union(brewSucceededPaths)
 
+        // PHASE 3: Forget exclusive `.pkg` receipts ONLY for apps removed in Phase 1.
         var pkgForgetResults: [CommandActionResult] = []
-        if forgetPkgReceipts {
+        if snapshot.forgetPkgReceipts {
             let receiptsToForget = Array(
                 Set(
-                    uninstallPlans
-                        .filter { removedAppPaths.contains($0.app.path) }
-                        .flatMap(\.pkgReceiptIDs)
+                    removedAppPaths.flatMap { snapshot.receiptsByAppPath[$0] ?? [] }
                 )
             ).sorted()
             if !receiptsToForget.isEmpty {
                 let forgetReport = await uninstallService.forgetPackages(receiptsToForget)
                 if let results = forgetReport.pkgForgetResults { pkgForgetResults = results }
-                if report.auditLogError == nil { report.auditLogError = forgetReport.auditLogError }
+                if combinedReport.auditLogError == nil { combinedReport.auditLogError = forgetReport.auditLogError }
             }
         }
 
@@ -572,7 +705,7 @@ final class AppsModel {
             install(records.filter { !removedAppPaths.contains($0.path) })
             reload()
         }
-        trashPhase = .finished(report)
+        trashPhase = .finished(combinedReport)
     }
 
     /// Closes the sheet (not while items are moving).
@@ -584,6 +717,8 @@ final class AppsModel {
         trashCandidates = []
         trashCandidateIdentities = [:]
         leftoverIdentities = [:]
+        leftoverOwners = [:]
+        bundledUninstallerIdentities = [:]
         uninstallPlans = []
         planLeftovers = []
         selectedLeftoverPaths = []

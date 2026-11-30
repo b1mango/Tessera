@@ -65,7 +65,7 @@ struct AppTrashReviewSheet: View {
                 .background(.bar)
                 Divider()
             }
-            sourceOptionsBar
+            sourceOptionsBar(running: running)
             List {
                 Section(L10n.format("uninstall.review.section.apps", Format.count(apps.trashCandidates.count))) {
                     ForEach(apps.trashCandidates) { record in
@@ -85,17 +85,17 @@ struct AppTrashReviewSheet: View {
                     } else {
                         if !high.isEmpty {
                             Section(L10n.format("uninstall.review.section.high", Format.count(high.count))) {
-                                ForEach(high) { leftoverRow($0) }
+                                ForEach(high) { leftoverRow($0, running: running) }
                             }
                         }
                         if !medium.isEmpty {
                             Section(L10n.format("uninstall.review.section.medium", Format.count(medium.count))) {
-                                ForEach(medium) { leftoverRow($0) }
+                                ForEach(medium) { leftoverRow($0, running: running) }
                             }
                         }
                         if !low.isEmpty {
                             Section(L10n.format("uninstall.review.section.low", Format.count(low.count))) {
-                                ForEach(low) { leftoverRow($0) }
+                                ForEach(low) { leftoverRow($0, running: running) }
                             }
                         }
                     }
@@ -147,7 +147,7 @@ struct AppTrashReviewSheet: View {
         .padding(.vertical, 16)
     }
 
-    @ViewBuilder private var sourceOptionsBar: some View {
+    @ViewBuilder private func sourceOptionsBar(running: Bool) -> some View {
         let uninstallers = apps.detectedBundledUninstallers
         let casks = apps.detectedHomebrewCasks
         let receipts = apps.detectedPkgReceiptIDs
@@ -166,15 +166,26 @@ struct AppTrashReviewSheet: View {
                         }
                         Spacer(minLength: 8)
                         Button(L10n.string("apps.action.openUninstaller")) {
-                            apps.launchBundledUninstaller(at: entry.path)
+                            apps.launchBundledUninstaller(at: entry.path, forApp: entry.app)
                         }
                         .controlSize(.small)
+                        .disabled(running)
                     }
                 }
-                if let result = apps.bundledUninstallerResult, let error = result.error {
-                    Text(error)
+                if let result = apps.bundledUninstallerResult {
+                    if let error = result.error {
+                        Text(error)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.red)
+                    }
+                    if let logError = result.auditLogError {
+                        Label(
+                            L10n.format("trash.result.auditLogFailed", logError),
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
                         .font(.system(size: 11))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(.orange)
+                    }
                 }
                 ForEach(casks, id: \.app.path) { entry in
                     VStack(alignment: .leading, spacing: 2) {
@@ -187,6 +198,7 @@ struct AppTrashReviewSheet: View {
                         )
                         .toggleStyle(.checkbox)
                         .font(.system(size: 12))
+                        .disabled(running || apps.isCandidateUnverified(entry.app))
                         if apps.isBrewCaskSelected(for: entry.app) {
                             Text(L10n.string("uninstall.review.brewHint"))
                                 .font(.system(size: 10.5))
@@ -205,6 +217,7 @@ struct AppTrashReviewSheet: View {
                     )
                     .toggleStyle(.checkbox)
                     .font(.system(size: 12))
+                    .disabled(running)
                 }
             }
             .padding(.horizontal, 20)
@@ -248,7 +261,7 @@ struct AppTrashReviewSheet: View {
         .padding(.vertical, 3)
     }
 
-    private func leftoverRow(_ item: AppLeftoverItem) -> some View {
+    private func leftoverRow(_ item: AppLeftoverItem, running: Bool) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Toggle(
                 "",
@@ -260,7 +273,7 @@ struct AppTrashReviewSheet: View {
             .labelsHidden()
             .toggleStyle(.checkbox)
             .padding(.top, 2)
-            .disabled(apps.isLeftoverUnverified(item))
+            .disabled(running || apps.isLeftoverUnverified(item))
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {

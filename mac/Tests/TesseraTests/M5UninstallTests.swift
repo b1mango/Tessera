@@ -129,9 +129,13 @@ struct M5UninstallTests {
         #expect(AppReceiptService.bundledUninstaller(for: app, applicationsRoot: root) == bundled.resolvingSymlinksInPath().path)
         let sibling = try tree.file("Applications/Vendor/Uninstall Example.app/Contents/Info.plist", bytes: 10)
             .deletingLastPathComponent().deletingLastPathComponent()
+        let vendorExample = try tree.file("Applications/Vendor/Example.app/Contents/Info.plist", bytes: 10)
+            .deletingLastPathComponent().deletingLastPathComponent()
         let other = try tree.file("Applications/Vendor/Other.app/Contents/Info.plist", bytes: 10)
             .deletingLastPathComponent().deletingLastPathComponent()
-        #expect(AppReceiptService.bundledUninstaller(for: other, applicationsRoot: root) == sibling.resolvingSymlinksInPath().path)
+        // Sibling uninstaller matches Example.app by product name, NEVER Other.app in a multi-app vendor folder!
+        #expect(AppReceiptService.bundledUninstaller(for: vendorExample, applicationsRoot: root) == sibling.resolvingSymlinksInPath().path)
+        #expect(AppReceiptService.bundledUninstaller(for: other, applicationsRoot: root) == nil)
         try tree.file("Applications/Uninstall Someone Else.app/Contents/Info.plist", bytes: 10)
         let direct = root.appendingPathComponent("Direct.app")
         let contents = direct.appendingPathComponent("Contents/MacOS")
@@ -238,15 +242,15 @@ struct M5UninstallTests {
             Issue.record("Footprint scan called pkgutil")
             return .init(status: 1, output: Data(), error: "")
         }
-        #expect(footprintOnly.scanFootprint(for: app, allApps: [app]).items.allSatisfy { $0.kind == .pkgReceipt && $0.defaultSelected })
+        #expect(footprintOnly.scanFootprint(for: app, allApps: [app]).items.isEmpty)
         let plan = service.buildUninstallPlan(for: app, allApps: [app])
         #expect(plan.pkgReceiptIDs == [receiptID])
-        #expect(plan.leftovers.filter { $0.kind != .pkgReceipt }.map(\.path) == [payload.resolvingSymlinksInPath().path])
+        // Receipts (.plist/.bom) are never added to Finder Trash leftovers; managed strictly by pkgutil --forget.
+        #expect(plan.leftovers.map(\.path) == [payload.resolvingSymlinksInPath().path])
         let sibling = record(tree.url.appendingPathComponent("Other.app"), name: "Other", receipts: [receiptID])
         let shared = footprintOnly.buildUninstallPlan(for: app, allApps: [app, sibling])
         #expect(shared.pkgReceiptIDs.isEmpty)
-        #expect(shared.leftovers.count == 2)
-        #expect(shared.leftovers.allSatisfy { !$0.defaultSelected && $0.reasonDetail == "Other" })
+        #expect(shared.leftovers.isEmpty)
     }
 
     @MainActor @Test func trashUsesFrozenIdentitiesAndAuditsEveryTarget() async throws {
@@ -294,7 +298,7 @@ struct M5UninstallTests {
             #expect(preceding.phase == "intent" && preceding.path == arguments.last)
             switch executable {
             case "/opt/homebrew/bin/brew":
-                #expect(arguments == ["uninstall", "--zap", "--cask", "example@beta+"])
+                #expect(arguments == ["uninstall", "--cask", "example@beta+"])
                 #expect(preceding.action == "brew_uninstall_cask")
             case "/usr/sbin/pkgutil":
                 #expect(arguments == ["--forget", "com.vendor.example"])
@@ -307,7 +311,7 @@ struct M5UninstallTests {
             default: Issue.record("Unexpected executable \(executable)")
             }
             return .init(status: 0, output: Data(), error: "")
-        }, brewExecutable: { "/opt/homebrew/bin/brew" })
+        }, brewExecutable: { _ in "/opt/homebrew/bin/brew" })
         for token in ["--all", "a;true", "example\n", "example/other"] {
             let report = await service.uninstallHomebrewCask(token: token)
             #expect(report.caskResults?.first?.succeeded == false)
@@ -334,7 +338,7 @@ struct M5UninstallTests {
             runner: { _, _ in
                 Issue.record("Mutation ran without durable audit intent")
                 return .init(status: 0, output: Data(), error: "")
-            }, brewExecutable: { "/opt/homebrew/bin/brew" })
+            }, brewExecutable: { _ in "/opt/homebrew/bin/brew" })
         let cask = await service.uninstallHomebrewCask(token: "example")
         let pkg = await service.forgetPackages(["com.vendor.example"])
         #expect(cask.caskResults?.first?.succeeded == false && cask.auditLogError != nil)
@@ -376,6 +380,8 @@ struct M5UninstallTests {
         var alpha = record(URL(fileURLWithPath: "/Applications/Alpha.app"), name: "Alpha")
         alpha.sizeBytes = 200_000
         alpha.associatedBytes = 100_000
+        // Year 2200 future mtime (> UInt32.max) must clamp safely without trapping.
+        alpha.modifiedDate = Date(timeIntervalSince1970: Double(UInt32.max) + 1_000_000_000)
         var beta = record(URL(fileURLWithPath: "/Applications/Beta.app"), name: "Beta")
         beta.sizeBytes = 500_000
 
@@ -419,7 +425,11 @@ struct M5UninstallTests {
         #expect(tree.nodeName(top[0]) == "Beta")
         #expect(tree.nodeName(top[1]) == "Alpha")
         #expect(tree.nodeInfo(top[1])?.allocSize == 300_000)
-        #expect(tree.nodePath(top[1]) == alpha.path)
+        // Synthetic app group container has NO deletable path; only the bundle leaf owns `alpha.path`.
+        #expect(tree.nodePath(top[1]) == nil)
+        let bundleNode = tree.node(atPath: alpha.path)
+        #expect(bundleNode != nil && bundleNode != top[1])
+        #expect(tree.nodeInfo(bundleNode!)?.allocSize == alpha.sizeBytes)
         #expect(tree.node(atPath: cacheItem.path) != nil)
         #expect(tree.node(atPath: sharedLowItem.path) == nil)
         let layout = tree.computeLayout(width: 800, height: 600)
@@ -461,7 +471,8 @@ struct M5UninstallTests {
             defaults: defaults,
             trashService: trash,
             leftoverService: leftover,
-            uninstallService: uninstall
+            uninstallService: uninstall,
+            fullDiskAccess: true
         )
         let app = record(appURL, receipts: ["com.vendor.example.pkg"])
         model.install([app])
@@ -482,6 +493,163 @@ struct M5UninstallTests {
         #expect(Set(trashedPaths) == [appURL.path, highCache.resolvingSymlinksInPath().path])
         #expect(lock.withLock { forgotten.values } == ["com.vendor.example.pkg"])
         #expect(model.lastPkgForgetResults.count == 1 && model.lastPkgForgetResults[0].succeeded)
+    }
+
+    @MainActor @Test func failedAppRemovalBlocksLeftoverDeletionAndPkgForget() async throws {
+        let tree = try TemporaryTree()
+        let appURL = try tree.file("Example.app/Contents/Info.plist", bytes: 32)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let highCache = try tree.file("Library/Caches/com.vendor.example/data", bytes: 64).deletingLastPathComponent()
+        let log = OperationLog(directory: tree.url.appendingPathComponent("audit"))
+
+        var trashedPaths: [String] = []
+        let trash = TrashService(log: log, home: tree.canonicalPath, recycle: { url in
+            trashedPaths.append(url.path)
+        })
+        let uninstall = AppUninstallService(
+            trashService: trash,
+            runner: { _, _ in
+                Issue.record("pkgutil --forget must not run when app removal fails")
+                return .init(status: 0, output: Data(), error: "")
+            }
+        )
+        let leftover = AppLeftoverService(
+            home: tree.canonicalPath,
+            systemLibraryRoot: tree.canonicalPath + "/SystemLibrary",
+            receiptsRoot: tree.canonicalPath + "/receipts",
+            zapCatalog: .init(rules: []),
+            auditLogURL: log.fileURL
+        )
+        let defaults = UserDefaults(suiteName: "tessera.test.m5.fail.\(UUID().uuidString)")!
+        let model = AppsModel(
+            defaults: defaults,
+            trashService: trash,
+            leftoverService: leftover,
+            uninstallService: uninstall,
+            fullDiskAccess: true
+        )
+        let app = record(appURL, receipts: ["com.vendor.example.pkg"])
+        model.install([app])
+        model.beginUninstall(for: app)
+        let plan = leftover.buildUninstallPlan(for: app, allApps: [app], includeReceiptFiles: false)
+        model.applyUninstallPlans([plan])
+
+        // Replace app bundle on disk AFTER review freeze so Phase 1 rejects it (identityChanged).
+        try FileManager.default.moveItem(at: appURL, to: appURL.appendingPathExtension("old"))
+        try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
+
+        await model.performTrash()
+        guard case .finished(let report) = model.trashPhase else {
+            Issue.record("Expected finished phase")
+            return
+        }
+        #expect(trashedPaths.isEmpty)
+        #expect(report.succeeded.isEmpty)
+        #expect(report.failed.count == 2)
+        #expect(FileManager.default.fileExists(atPath: highCache.path))
+        #expect(model.lastPkgForgetResults.isEmpty)
+    }
+
+    @Test func zapExcludesUserContentIntermediateSymlinksAndRootLibraryJoinsCleanly() throws {
+        // #12: Root `/Library` path joining never produces `//Library`.
+        #expect(
+            ZapRuleCatalog.expectedCanonicalPath(for: "/Library/LaunchAgents", under: "/Library")
+                == "/Library/LaunchAgents"
+        )
+        // #1: Bundled rules never contain CloudStorage, Documents, Desktop, or Safari paths.
+        for rule in ZapRuleCatalog.bundled.rules {
+            for path in rule.trash {
+                let lower = path.lowercased()
+                #expect(!lower.hasPrefix("~/documents"))
+                #expect(!lower.hasPrefix("~/desktop"))
+                #expect(!lower.hasPrefix("~/library/cloudstorage"))
+                #expect(!lower.hasPrefix("~/library/safari"))
+            }
+        }
+        // #1 & #8: Runtime expansion rejects user-content folders AND intermediate symlinks inside Library.
+        let tree = try TemporaryTree()
+        let home = tree.canonicalPath
+        try tree.file("Documents/Zoom/meeting.mp4", bytes: 32)
+        try tree.file("Library/CloudStorage/Dropbox/secret.txt", bytes: 32)
+        let victim = try tree.file("Library/Application Support/VictimApp/db.sqlite", bytes: 64)
+        let googleDir = tree.url.appendingPathComponent("Library/Application Support/Google")
+        try FileManager.default.createDirectory(at: googleDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: googleDir.appendingPathComponent("Chrome"),
+            withDestinationURL: victim.deletingLastPathComponent()
+        )
+        #expect(ZapRuleCatalog.expandedPaths(for: "~/Documents/Zoom", home: home).isEmpty)
+        #expect(ZapRuleCatalog.expandedPaths(for: "~/Library/CloudStorage/Dropbox", home: home).isEmpty)
+        #expect(ZapRuleCatalog.expandedPaths(for: "~/Library/Application Support/Google/Chrome", home: home).isEmpty)
+        #expect(ZapRuleCatalog.expandedPaths(for: "~/Library/Application Support/Google/Chrome/db.sqlite", home: home).isEmpty)
+    }
+
+    @Test func duplicateBundleIDAndOutOfInventoryBOMShareDowngradeAndFDAGate() throws {
+        let tree = try TemporaryTree()
+        let appA = try tree.file("Applications/Dup.app/Contents/Info.plist", bytes: 16)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let appB = try tree.file("UserApps/Dup.app/Contents/Info.plist", bytes: 16)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        try tree.file("Library/Application Support/com.vendor.dup/data", bytes: 64)
+        try tree.file("Library/Containers/com.vendor.dup/box", bytes: 64)
+
+        let recA = record(appA, name: "Dup", bundleID: "com.vendor.dup", teamID: "")
+        let recB = record(appB, name: "Dup", bundleID: "com.vendor.dup", teamID: "")
+
+        // #3: Duplicate bundle ID copy forces ALL leftovers to Low & unchecked.
+        let serviceWithFDA = AppLeftoverService(
+            home: tree.canonicalPath,
+            systemLibraryRoot: tree.canonicalPath + "/SystemLibrary",
+            zapCatalog: .init(rules: []),
+            auditLogURL: nil,
+            hasFullDiskAccess: true
+        )
+        let dupPlan = serviceWithFDA.buildUninstallPlan(for: recA, allApps: [recA, recB], includeReceiptFiles: false)
+        #expect(!dupPlan.leftovers.isEmpty)
+        #expect(dupPlan.leftovers.allSatisfy { $0.confidence == .low && !$0.defaultSelected && $0.reasonKey == "leftover.reason.sharedInstall" })
+
+        // #4: Without FDA, `~/Library/Containers` is never enumerated.
+        let serviceWithoutFDA = AppLeftoverService(
+            home: tree.canonicalPath,
+            systemLibraryRoot: tree.canonicalPath + "/SystemLibrary",
+            zapCatalog: .init(rules: []),
+            auditLogURL: nil,
+            hasFullDiskAccess: false
+        )
+        let noFDAPlan = serviceWithoutFDA.buildUninstallPlan(for: recA, allApps: [recA], includeReceiptFiles: false)
+        #expect(!noFDAPlan.leftovers.contains { $0.kind == .containers })
+        #expect(noFDAPlan.leftovers.contains { $0.kind == .applicationSupport })
+
+        // #5: Cask info does NOT match an unrelated manual copy in ~/Applications by filename alone.
+        let json = try tree.file("opt/homebrew/Caskroom/dup/.metadata/1/a/Casks/dup.json", bytes: 0)
+        try Data(#"{"artifacts":[{"app":["Dup.app"]}]}"#.utf8).write(to: json)
+        let casks = HomebrewCaskInfo(
+            caskrooms: [tree.url.appendingPathComponent("opt/homebrew/Caskroom")],
+            applicationsRoot: tree.url.appendingPathComponent("Applications")
+        )
+        #expect(casks.entry(for: appA)?.token == "dup")
+        #expect(casks.entry(for: appA)?.brewPrefix == tree.url.appendingPathComponent("opt/homebrew").standardizedFileURL.path)
+        #expect(casks.entry(for: appB) == nil)
+    }
+
+    @MainActor @Test func spaceModeSwitchBackPreservesFDAGateAndUninstallerAuditErrorSurfaces() throws {
+        // #13: Switching to By-App and back to Folders must NOT bypass FDA gate.
+        let defaults = UserDefaults(suiteName: "tessera.test.space.fda.\(UUID().uuidString)")!
+        let space = SpaceModel(defaults: defaults)
+        space.updateFullDiskAccess(false)
+        space.load(.home, userInitiated: false)
+        #expect(space.phase == .awaitingAccess)
+        space.setViewMode(.byApp)
+        space.setViewMode(.folders)
+        #expect(space.phase == .awaitingAccess)
+
+        // Low/Note: Rejected bundled uninstaller still surfaces auditLogError when log write fails.
+        let tree = try TemporaryTree()
+        let blocked = try tree.file("audit-file", bytes: 4)
+        let uninstall = AppUninstallService(trashService: TrashService(log: OperationLog(directory: blocked)))
+        let res = uninstall.launchBundledUninstaller(at: "/nonexistent/Fake.app")
+        #expect(!res.succeeded)
+        #expect(res.auditLogError != nil)
     }
 }
 

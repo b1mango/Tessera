@@ -113,7 +113,6 @@
       ],
       "trash": [
         "~/.android",
-        "~/Library/Android/sdk",
         "~/Library/Application Support/Google/AndroidStudio2026.2",
         "~/Library/Caches/Google/AndroidStudio2026.2",
         "~/Library/Logs/Google/AndroidStudio2026.2",
@@ -423,7 +422,6 @@
       ],
       "trash": [
         "~/Library/Caches/org.jkiss.dbeaver.core.product",
-        "~/Library/DBeaverData",
         "~/Library/HTTPStorages/org.jkiss.dbeaver.core.product",
         "~/Library/Preferences/org.jkiss.dbeaver.core.product.plist",
         "~/Library/Saved Application State/org.jkiss.dbeaver.core.product.savedState"
@@ -466,8 +464,6 @@
         "com.docker.docker"
       ],
       "trash": [
-        "/usr/local/bin/docker-compose.backup",
-        "/usr/local/bin/docker.backup",
         "~/.docker",
         "~/Library/Application Scripts/com.docker.helper",
         "~/Library/Application Scripts/group.com.docker",
@@ -525,7 +521,6 @@
         "~/Library/Caches/com.getdropbox.DropboxMetaInstaller",
         "~/Library/Caches/com.getdropbox.dropbox",
         "~/Library/Caches/com.plausiblelabs.crashreporter.data/com.dropbox.DropboxMacUpdate",
-        "~/Library/CloudStorage/Dropbox",
         "~/Library/Containers/com.dropbox.activityprovider",
         "~/Library/Containers/com.dropbox.alternatenotificationservice",
         "~/Library/Containers/com.dropbox.foldertagger",
@@ -806,7 +801,6 @@
         "~/Library/Logs/DiagnosticReports/IINA*.crash",
         "~/Library/Logs/com.colliderli.iina",
         "~/Library/Preferences/com.colliderli.iina.plist",
-        "~/Library/Safari/Extensions/Open in IINA*.safariextz",
         "~/Library/Saved Application State/com.colliderli.iina.savedState",
         "~/Library/WebKit/com.colliderli.iina"
       ],
@@ -1181,7 +1175,6 @@
         "Proxyman.app"
       ],
       "trash": [
-        "~/.proxyman*",
         "~/Library/Application Support/Proxyman",
         "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.proxyman.nsproxy.sfl*",
         "~/Library/Application Support/com.proxyman",
@@ -1820,8 +1813,6 @@
       ],
       "trash": [
         "~/.zoomus",
-        "~/Desktop/Zoom",
-        "~/Documents/Zoom",
         "~/Library/Application Scripts/*.ZoomClient3rd",
         "~/Library/Application Support/CloudDocs/session/containers/iCloud.us.zoom.videomeetings",
         "~/Library/Application Support/CloudDocs/session/containers/iCloud.us.zoom.videomeetings.plist",

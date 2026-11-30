@@ -22,10 +22,47 @@ STRING = r'''(?:"[^"\\\n]*"|'[^'\\\n]*')'''
 VALUE = rf"(?:{STRING}|\[\s*(?:{STRING}\s*,\s*)*(?:{STRING}\s*)?\])"
 
 
+FORBIDDEN_PREFIXES = (
+    "~/Desktop",
+    "~/Documents",
+    "~/Downloads",
+    "~/Pictures",
+    "~/Movies",
+    "~/Music",
+    "~/Library/CloudStorage",
+    "~/Library/Mobile Documents",
+    "~/Library/Safari",
+    "~/Library/Mail",
+    "~/Library/Messages",
+    "~/Library/Calendars",
+    "~/Library/Contacts",
+    "/System",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/etc",
+    "/private/etc",
+    "/Library/Apple",
+)
+
+
 def safe_path(path):
-    return path.startswith(("/", "~/")) and not any(
-        part == ".." for part in path.split("/")
-    ) and "\\" not in path
+    if not path.startswith(("/", "~/")) or "\\" in path:
+        return False
+    parts = path.split("/")
+    if any(part == ".." for part in parts):
+        return False
+    lowered = path.lower().rstrip("/")
+    for forbidden in FORBIDDEN_PREFIXES:
+        f = forbidden.lower()
+        if lowered == f or lowered.startswith(f + "/"):
+            return False
+    # Never allow a wildcard directly in ~ or /
+    if path.startswith("~/") and len(parts) == 2 and ("*" in parts[1] or "?" in parts[1]):
+        return False
+    if path.startswith("/") and len(parts) == 2 and ("*" in parts[1] or "?" in parts[1]):
+        return False
+    return True
 
 
 def validate(document):

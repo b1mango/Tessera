@@ -1,17 +1,29 @@
 import Foundation
 
-/// Casks can stage their apps in the Caskroom or move them out to /Applications.
+/// Casks can stage their apps in the Caskroom or move them into `/Applications`.
+/// Only verified artifact installation paths match a cask token + Homebrew prefix;
+/// unrelated manual copies in another folder (such as `~/Applications`) never match
+/// by filename alone.
 struct HomebrewCaskInfo: Sendable {
+    struct Entry: Sendable, Hashable {
+        var token: String
+        var brewPrefix: String
+    }
+
     static let defaultCaskrooms = ["/opt/homebrew/Caskroom", "/usr/local/Caskroom"].map { URL(fileURLWithPath: $0) }
 
-    private var tokensByPath: [String: String] = [:]
-    private var tokensByName: [String: Set<String>] = [:]
+    private var entriesByPath: [String: Set<Entry>] = [:]
     private var artifactNames: Set<String> = []
     var appNames: Set<String> { artifactNames }
 
-    init(caskrooms: [URL] = Self.defaultCaskrooms) {
+    init(
+        caskrooms: [URL] = Self.defaultCaskrooms,
+        applicationsRoot: URL = URL(fileURLWithPath: "/Applications")
+    ) {
         let fm = FileManager.default
+        let appsDir = applicationsRoot.standardizedFileURL.path
         for room in caskrooms {
+            let brewPrefix = room.standardizedFileURL.deletingLastPathComponent().path
             let directories = (try? fm.contentsOfDirectory(at: room, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
             for directory in directories.sorted(by: { $0.path < $1.path }) {
                 let token = directory.lastPathComponent
@@ -19,9 +31,10 @@ struct HomebrewCaskInfo: Sendable {
                     (try? directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
                     let entries = fm.enumerator(at: directory, includingPropertiesForKeys: nil)
                 else { continue }
+                let entry = Entry(token: token, brewPrefix: brewPrefix)
                 for case let item as URL in entries {
                     if item.pathExtension.lowercased() == "app" {
-                        add(name: item.lastPathComponent, path: item, token: token)
+                        add(name: item.lastPathComponent, paths: [item], entry: entry)
                         entries.skipDescendants()
                     } else if item.path.contains("/.metadata/"), item.pathExtension == "json",
                         let data = try? Data(contentsOf: item),
@@ -31,8 +44,8 @@ struct HomebrewCaskInfo: Sendable {
                         for artifact in artifacts {
                             guard let name = (artifact["app"] as? [String])?.first else { continue }
                             let target = artifact["target"] as? String
-                            let absolute = target.flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil }
-                            add(name: ((target ?? name) as NSString).lastPathComponent, path: absolute, token: token)
+                            let installed = Self.resolvedInstallURL(artifact: target ?? name, applicationsDir: appsDir)
+                            add(name: ((target ?? name) as NSString).lastPathComponent, paths: [installed], entry: entry)
                         }
                     } else if item.path.contains("/.metadata/"), item.pathExtension == "rb",
                         let text = try? String(contentsOf: item, encoding: .utf8)
@@ -43,9 +56,9 @@ struct HomebrewCaskInfo: Sendable {
                         for match in matches {
                             let range = Range(match.range(at: 2), in: text) ?? Range(match.range(at: 1), in: text)
                             guard let range else { continue }
-                            let name = String(text[range])
-                            add(name: (name as NSString).lastPathComponent,
-                                path: name.hasPrefix("/") ? URL(fileURLWithPath: name) : nil, token: token)
+                            let raw = String(text[range])
+                            let installed = Self.resolvedInstallURL(artifact: raw, applicationsDir: appsDir)
+                            add(name: (raw as NSString).lastPathComponent, paths: [installed], entry: entry)
                         }
                     }
                 }
@@ -53,21 +66,48 @@ struct HomebrewCaskInfo: Sendable {
         }
     }
 
-    private mutating func add(name: String, path: URL?, token: String) {
+    private static func resolvedInstallURL(artifact raw: String, applicationsDir: String) -> URL {
+        if raw.hasPrefix("/") {
+            return URL(fileURLWithPath: raw).standardizedFileURL
+        }
+        let leaf = (raw as NSString).lastPathComponent
+        return URL(fileURLWithPath: applicationsDir).appendingPathComponent(leaf).standardizedFileURL
+    }
+
+    private mutating func add(name: String, paths: [URL], entry: Entry) {
         guard name.lowercased().hasSuffix(".app") else { return }
         artifactNames.insert(name)
-        tokensByName[name.lowercased(), default: []].insert(token)
-        if let path { tokensByPath[path.resolvingSymlinksInPath().standardizedFileURL.path] = token }
+        for path in paths {
+            let std = path.standardizedFileURL.path
+            entriesByPath[std, default: []].insert(entry)
+            let resolved = path.resolvingSymlinksInPath().standardizedFileURL.path
+            entriesByPath[resolved, default: []].insert(entry)
+            let canonical = CoreTree.canonicalPath(std)
+            entriesByPath[canonical, default: []].insert(entry)
+        }
+    }
+
+    /// Returns the unambiguous `(token, brewPrefix)` ONLY when `appURL` matches a
+    /// verified installed/staged cask artifact path.
+    func entry(for appURL: URL) -> Entry? {
+        let std = appURL.standardizedFileURL.path
+        let resolved = appURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let canonical = CoreTree.canonicalPath(std)
+        for key in [canonical, resolved, std] {
+            if let matches = entriesByPath[key], matches.count == 1 {
+                return matches.first
+            }
+        }
+        return nil
     }
 
     func token(for appURL: URL) -> String? {
-        if let token = tokensByPath[appURL.resolvingSymlinksInPath().standardizedFileURL.path] { return token }
-        let matches = tokensByName[appURL.lastPathComponent.lowercased()] ?? []
-        return matches.count == 1 ? matches.first : nil
+        entry(for: appURL)?.token
     }
 }
 
-/// Batch index. Each candidate receipt and BOM is read once for a scan.
+/// Batch index. Each candidate receipt and BOM is read once for a scan while
+/// respecting Full Disk Access boundaries and preserving complete BOM app ownership.
 struct PkgReceiptIndex: Sendable {
     private struct Receipt: Sendable {
         let id: String
@@ -77,12 +117,32 @@ struct PkgReceiptIndex: Sendable {
     private var byBundleID: [String: [Receipt]] = [:]
     private var byAppName: [String: [Receipt]] = [:]
     private var byPath: [String: Set<String>] = [:]
+    /// All `.app` paths listed in each BOM (including apps outside scanned roots).
+    private var bomAppsByReceiptID: [String: Set<String>] = [:]
 
-    init(directory: URL = AppReceiptService.defaultReceiptsRoot, appURLs: [URL]? = nil) {
+    init(
+        directory: URL = AppReceiptService.defaultReceiptsRoot,
+        appURLs: [URL]? = nil,
+        hasFullDiskAccess: Bool = true,
+        home: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) {
         let keys = [URLResourceKey.isRegularFileKey]
         let fm = FileManager.default
         let files = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys)) ?? []
-        let searchApps = appURLs?.flatMap { [$0.standardizedFileURL.path, CoreTree.canonicalPath($0.path)] }
+        let searchApps = appURLs?.flatMap { url -> [String] in
+            let std = url.standardizedFileURL.path
+            if !hasFullDiskAccess && ProtectedLocations.intersects(std, home: home) {
+                return [std]
+            }
+            return [std, CoreTree.canonicalPath(std)]
+        }
+        func safePathKey(_ raw: String) -> String {
+            let std = URL(fileURLWithPath: raw).standardizedFileURL.path
+            if !hasFullDiskAccess && ProtectedLocations.intersects(std, home: home) {
+                return std
+            }
+            return CoreTree.canonicalPath(std)
+        }
         for file in files where file.pathExtension == "plist" {
             guard (try? file.resourceValues(forKeys: Set(keys)).isRegularFile) == true,
                 let data = try? Data(contentsOf: file), let plist = AppReceiptService.plist(data),
@@ -90,7 +150,7 @@ struct PkgReceiptIndex: Sendable {
                 id == file.deletingPathExtension().lastPathComponent,
                 let prefix = AppReceiptService.installPath(volume: "/", location: plist["InstallPrefixPath"] as? String ?? "")
             else { continue }
-            let canonicalPrefix = CoreTree.canonicalPath(prefix)
+            let canonicalPrefix = safePathKey(prefix)
             if let searchApps, !searchApps.contains(where: { ProtectedLocations.isSameOrInside($0, canonicalPrefix) }) {
                 continue
             }
@@ -109,13 +169,16 @@ struct PkgReceiptIndex: Sendable {
                     let components = URL(fileURLWithPath: path).pathComponents
                     if let end = components.firstIndex(where: { $0.lowercased().hasSuffix(".app") }) {
                         let appPath = NSString.path(withComponents: Array(components[...end]))
-                        payloadApps.insert(appPath)
+                        payloadApps.insert(safePathKey(appPath))
                     }
                 }
-                for app in payloadApps {
-                    byPath[CoreTree.canonicalPath(app), default: []].insert(id)
+                if !payloadApps.isEmpty {
+                    bomAppsByReceiptID[id, default: []].formUnion(payloadApps)
+                    for app in payloadApps {
+                        byPath[app, default: []].insert(id)
+                    }
+                    continue
                 }
-                if !payloadApps.isEmpty { continue }
             }
             byBundleID[id.lowercased(), default: []].append(receipt)
             if !packageName.isEmpty { byAppName[packageName, default: []].append(receipt) }
@@ -124,9 +187,10 @@ struct PkgReceiptIndex: Sendable {
 
     func receiptIDs(for appURL: URL, bundleID: String) -> [String] {
         let path = CoreTree.canonicalPath(appURL.path)
+        let std = appURL.standardizedFileURL.path
         let parent = (path as NSString).deletingLastPathComponent
         let name = appURL.deletingPathExtension().lastPathComponent.lowercased()
-        var matches = byPath[path] ?? []
+        var matches = (byPath[path] ?? []).union(byPath[std] ?? [])
         // Name-only fallback is limited to the install directory of that app.
         for receipt in (byBundleID[bundleID.lowercased()] ?? []) + (byAppName[name] ?? [])
         where receipt.prefix == parent || receipt.prefix == path
@@ -134,6 +198,22 @@ struct PkgReceiptIndex: Sendable {
             matches.insert(receipt.id)
         }
         return matches.sorted()
+    }
+
+    /// Receipt IDs whose BOM owns at least one OTHER `.app` bundle besides `appURL`
+    /// (even if that other app lives outside the scanned `/Applications` roots).
+    func sharedReceiptIDs(for appURL: URL, receiptIDs: [String]) -> Set<String> {
+        let path = CoreTree.canonicalPath(appURL.path)
+        let std = appURL.standardizedFileURL.path
+        var shared = Set<String>()
+        for id in receiptIDs {
+            guard let bomApps = bomAppsByReceiptID[id] else { continue }
+            let others = bomApps.filter { $0 != path && $0 != std }
+            if !others.isEmpty {
+                shared.insert(id)
+            }
+        }
+        return shared
     }
 }
 
@@ -151,12 +231,13 @@ struct AppReceiptService: Sendable {
     var home = FileManager.default.homeDirectoryForCurrentUser.path
     var selfBundle = Bundle.main.bundleURL
     var auditLogURL: URL? = OperationLog().fileURL
+    var hasFullDiskAccess = true
     var runner: Runner = Self.run
 
     // \z anchors at the absolute end, including after a possible trailing newline.
     static func validPkgID(_ id: String) -> Bool {
         id != "." && id != ".." && id.range(of: #"\A[A-Za-z0-9._-]+\z"#, options: .regularExpression) != nil
-            && !id.hasPrefix("-") // Never allow another pkgutil option as the operand.
+            && !id.hasPrefix("-")  // Never allow another pkgutil option as the operand.
     }
 
     static func validCaskToken(_ token: String) -> Bool {
@@ -193,17 +274,30 @@ struct AppReceiptService: Sendable {
                 let prefix = Self.installPath(volume: volume, location: location),
                 let files = try? runner(Self.pkgutil, ["--files", id]), files.status == 0
             else { continue }
+            if !hasFullDiskAccess && ProtectedLocations.intersects(prefix, home: home) {
+                continue
+            }
             let resolvedPrefix = CoreTree.canonicalPath(prefix)
             for line in String(decoding: files.output, as: UTF8.self).split(whereSeparator: \.isNewline) {
-                guard let path = Self.payloadPath(String(line), under: prefix),
-                    let attributes = try? fm.attributesOfItem(atPath: path),
+                guard let path = Self.payloadPath(String(line), under: prefix) else { continue }
+                let url = URL(fileURLWithPath: path).standardizedFileURL
+                // Filter protected and user-content paths BEFORE touching the filesystem.
+                if !hasFullDiskAccess
+                    && (ProtectedLocations.intersects(url.path, home: home)
+                        || AppInventoryService.leadsIntoProtectedLocation(url, home: home))
+                {
+                    continue
+                }
+                if AppLeftoverService.isUserContentPath(url.path, home: home) {
+                    continue
+                }
+                guard let attributes = try? fm.attributesOfItem(atPath: url.path),
                     let type = attributes[.type] as? FileAttributeType, type == .typeRegular || type == .typeSymbolicLink
                 else { continue }
-                let url = URL(fileURLWithPath: path)
                 guard ProtectedLocations.isSameOrInside(CoreTree.canonicalPath(url.deletingLastPathComponent().path), resolvedPrefix),
                     TrashService.rejection(for: url, home: home, selfBundle: selfBundle, auditLogURL: auditLogURL) == nil
                 else { continue }
-                paths.insert(path)
+                paths.insert(url.path)
             }
         }
         return paths.sorted()
@@ -216,18 +310,49 @@ struct AppReceiptService: Sendable {
             && (requirePrefix ? name.hasPrefix("uninstall") : name.contains("uninstall"))
     }
 
+    private static func normalizedProductName(_ text: String) -> String {
+        String(
+            text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+                .filter { $0.isLetter || $0.isNumber }
+        )
+    }
+
+    /// Checks whether a sibling `Uninstall*.app` clearly belongs to `appURL`
+    /// rather than a different product living in the same vendor folder.
+    private static func siblingUninstallerMatchesApp(uninstaller: URL, app: URL, siblingAppCount: Int) -> Bool {
+        if siblingAppCount == 1 { return true }
+        let appNorm = normalizedProductName(app.deletingPathExtension().lastPathComponent)
+        guard appNorm.count >= 2 else { return false }
+        var stem = uninstaller.deletingPathExtension().lastPathComponent
+        for prefix in ["uninstaller", "uninstall", "remove"] {
+            if stem.lowercased().hasPrefix(prefix) {
+                stem = String(stem.dropFirst(prefix.count))
+                break
+            }
+        }
+        let targetNorm = normalizedProductName(stem)
+        return !targetNorm.isEmpty && targetNorm == appNorm
+    }
+
     static func bundledUninstaller(for appURL: URL, applicationsRoot: URL = URL(fileURLWithPath: "/Applications")) -> String? {
         let app = appURL.resolvingSymlinksInPath().standardizedFileURL
         let appPath = CoreTree.canonicalPath(app.path)
         let fm = FileManager.default
-        func find(in directory: URL, expectedPath: String, sibling: Bool = false) -> String? {
+        func find(
+            in directory: URL,
+            expectedPath: String,
+            sibling: Bool = false,
+            siblingAppCount: Int = 1
+        ) -> String? {
             guard CoreTree.canonicalPath(directory.path) == expectedPath,
                 let children = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             else { return nil }
             return children.sorted { $0.path < $1.path }.first { url in
                 let canonical = CoreTree.canonicalPath(url.path)
-                guard canonical != appPath, canonical == expectedPath + "/" + url.lastPathComponent,
+                let joined = expectedPath == "/" ? "/" + url.lastPathComponent : expectedPath + "/" + url.lastPathComponent
+                guard canonical != appPath, canonical == joined,
                     isUninstaller(url, requirePrefix: sibling),
+                    !sibling || siblingUninstallerMatchesApp(uninstaller: url, app: app, siblingAppCount: siblingAppCount),
                     let attributes = try? fm.attributesOfItem(atPath: url.path)
                 else { return false }
                 let expected: FileAttributeType = url.pathExtension.lowercased() == "app" ? .typeDirectory : .typeRegular
@@ -245,7 +370,12 @@ struct AppReceiptService: Sendable {
         guard CoreTree.canonicalPath(parent.deletingLastPathComponent().path) == root, parent.pathExtension.lowercased() != "app",
             !["utilities", "setapp"].contains(vendor.lowercased())
         else { return nil }
-        return find(in: parent, expectedPath: root + "/" + vendor, sibling: true)
+        let expectedVendor = root == "/" ? "/" + vendor : root + "/" + vendor
+        let siblings = (try? fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)) ?? []
+        let nonUninstallerAppCount = siblings.filter {
+            $0.pathExtension.lowercased() == "app" && !isUninstaller($0, requirePrefix: true)
+        }.count
+        return find(in: parent, expectedPath: expectedVendor, sibling: true, siblingAppCount: nonUninstallerAppCount)
     }
 
     static func run(_ executable: String, _ arguments: [String]) throws -> CommandOutput {

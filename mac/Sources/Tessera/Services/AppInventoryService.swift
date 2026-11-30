@@ -59,7 +59,9 @@ struct AppRecord: Sendable, Identifiable, Hashable {
     var isSystemLocation: Bool
 
     var caskToken: String? = nil
+    var caskPrefix: String? = nil
     var pkgReceiptIDs: [String] = []
+    var sharedPkgReceiptIDs: Set<String> = []
     var bundledUninstallerPath: String? = nil
     var associatedBytes: UInt64 = 0
     var associatedCount: Int = 0
@@ -114,7 +116,11 @@ struct AppInventoryService: Sendable {
         let hasFullDiskAccess = options.hasFullDiskAccess ?? SystemStatusService.hasFullDiskAccess()
         let bundles = Self.appBundles(in: roots, skippingProtectedLinks: !hasFullDiskAccess)
         let casks = HomebrewCaskInfo(caskrooms: options.caskrooms)
-        let receipts = PkgReceiptIndex(directory: options.receiptsRoot, appURLs: bundles)
+        let receipts = PkgReceiptIndex(
+            directory: options.receiptsRoot,
+            appURLs: bundles,
+            hasFullDiskAccess: hasFullDiskAccess
+        )
         let total = bundles.count
         progress(0, total)
         return await withTaskGroup(of: AppRecord?.self) { group in
@@ -248,8 +254,11 @@ struct AppInventoryService: Sendable {
             : self.architecture(ofExecutable: resolved.appendingPathComponent("Contents/MacOS/\(executableName)"))
 
         let bundleID = string("CFBundleIdentifier")
-        let caskToken = casks?.token(for: url)
+        let caskEntry = casks?.entry(for: url)
+        let caskToken = caskEntry?.token
+        let caskPrefix = caskEntry?.brewPrefix
         let pkgReceiptIDs = receipts?.receiptIDs(for: url, bundleID: bundleID) ?? []
+        let sharedPkgReceiptIDs = receipts?.sharedReceiptIDs(for: url, receiptIDs: pkgReceiptIDs) ?? []
 
         return AppRecord(
             path: path,
@@ -271,7 +280,9 @@ struct AppInventoryService: Sendable {
             architecture: architecture,
             isSystemLocation: isSystemLocation,
             caskToken: caskToken,
+            caskPrefix: caskPrefix,
             pkgReceiptIDs: pkgReceiptIDs,
+            sharedPkgReceiptIDs: sharedPkgReceiptIDs,
             bundledUninstallerPath: AppReceiptService.bundledUninstaller(for: url)
         )
     }

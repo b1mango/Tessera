@@ -313,7 +313,9 @@ final class SpaceModel {
         viewMode = mode
         switch mode {
         case .folders:
-            load(location, userInitiated: true)
+            // Restore the remembered location as non-user-initiated so FDA
+            // gating is never bypassed by switching modes.
+            load(location, userInitiated: false)
         case .byApp:
             refreshByApp()
         }
@@ -363,7 +365,14 @@ final class SpaceModel {
         var claimedPaths = Set<String>()
         var addedApps = 0
         for app in nonSystem.sorted(by: { $0.totalSizeBytes > $1.totalSizeBytes }) {
-            let mtime = UInt32(max(0, Int64(app.modifiedDate?.timeIntervalSince1970 ?? 0)))
+            let rawSeconds = app.modifiedDate?.timeIntervalSince1970 ?? 0
+            let mtime: UInt32 =
+                rawSeconds.isFinite && rawSeconds > 0
+                ? UInt32(min(rawSeconds, Double(UInt32.max)))
+                : 0
+            // Aggregated group container is navigation-only (`realPath: nil`) so
+            // marking/deletion only ever operates on real leaf items whose size
+            // matches what will actually be trashed.
             guard let appNode = builder.addNode(
                 parent: CoreTree.rootNode,
                 name: app.name,
@@ -374,7 +383,7 @@ final class SpaceModel {
                 isDirectory: true,
                 category: .application,
                 cleanable: false,
-                realPath: app.path
+                realPath: nil
             ) else { continue }
 
             let bundleName = app.url.lastPathComponent

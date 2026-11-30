@@ -281,7 +281,7 @@ struct AppInspectorView: View {
                         }
                         if let uninstaller = record.bundledUninstallerPath {
                             Button(L10n.string("apps.action.openUninstaller")) {
-                                _ = model.apps.uninstallService.launchBundledUninstaller(at: uninstaller)
+                                model.apps.launchBundledUninstaller(at: uninstaller, forApp: record)
                             }
                         }
                     }
