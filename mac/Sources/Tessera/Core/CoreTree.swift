@@ -13,10 +13,16 @@ final class CoreTree: @unchecked Sendable {
     static let rootNode: UInt32 = 0
 
     private let handle: OpaquePointer
+    private let customPaths: [UInt32: String]
 
     /// Adopts an owned handle; it is released in `deinit`.
-    init(adopting handle: OpaquePointer) {
+    convenience init(adopting handle: OpaquePointer) {
+        self.init(adopting: handle, customPaths: [:])
+    }
+
+    init(adopting handle: OpaquePointer, customPaths: [UInt32: String]) {
         self.handle = handle
+        self.customPaths = customPaths
     }
 
     deinit {
@@ -65,8 +71,9 @@ final class CoreTree: @unchecked Sendable {
         }
     }
 
-    /// Absolute path: the root path joined with every name below the root.
+    /// Absolute path: custom override for synthetic trees, otherwise root joined with names.
     func nodePath(_ id: UInt32) -> String? {
+        if let override = customPaths[id] { return override }
         guard let root = rootPath, nodeInfo(id) != nil else { return nil }
         var components: [String] = []
         var cursor = id
@@ -115,11 +122,21 @@ final class CoreTree: @unchecked Sendable {
         return (path as NSString).standardizingPath
     }
 
-    /// Finds a node by absolute path by walking names from the root.
+    /// Finds a node by absolute path (checking custom paths first for synthetic trees).
     func node(atPath path: String) -> UInt32? {
+        let targetStandard = (path as NSString).standardizingPath
+        if !customPaths.isEmpty {
+            if let match = customPaths.first(where: { ($0.value as NSString).standardizingPath == targetStandard }) {
+                return match.key
+            }
+            let targetCanonical = Self.canonicalPath(path)
+            if let match = customPaths.first(where: { Self.canonicalPath($0.value) == targetCanonical }) {
+                return match.key
+            }
+        }
         guard let root = rootPath else { return nil }
         let rootStandard = (root as NSString).standardizingPath
-        var standardized = (path as NSString).standardizingPath
+        var standardized = targetStandard
         let prefix = rootStandard.hasSuffix("/") ? rootStandard : rootStandard + "/"
         if standardized != rootStandard, !standardized.hasPrefix(prefix) {
             standardized = Self.canonicalPath(path)
@@ -303,5 +320,70 @@ extension TsStr {
     var string: String? {
         guard let data else { return nil }
         return String(decoding: UnsafeBufferPointer(start: data, count: len), as: UTF8.self)
+    }
+}
+
+/// Builds a custom immutable `CoreTree` via Rust's `ts_tree_builder_*` C API
+/// (used by the Space «By App» aggregated view).
+final class CoreTreeBuilder {
+    private var handle: OpaquePointer?
+    private var customPaths: [UInt32: String] = [:]
+
+    init?(rootPath: String, rootName: String) {
+        let created = rootPath.withCString { cRoot in
+            rootName.withCString { cName in
+                ts_tree_builder_new(cRoot, cName)
+            }
+        }
+        guard let created else { return nil }
+        self.handle = created
+    }
+
+    deinit {
+        if let handle {
+            ts_tree_builder_free(handle)
+        }
+    }
+
+    @discardableResult
+    func addNode(
+        parent: UInt32,
+        name: String,
+        allocSize: UInt64,
+        logicalSize: UInt64? = nil,
+        fileCount: UInt32 = 1,
+        mtime: UInt32 = 0,
+        isDirectory: Bool,
+        category: CoreCategory,
+        cleanable: Bool = false,
+        realPath: String? = nil
+    ) -> UInt32? {
+        guard let handle else { return nil }
+        let id = name.withCString { cName in
+            ts_tree_builder_add_node(
+                handle,
+                parent,
+                cName,
+                allocSize,
+                logicalSize ?? allocSize,
+                fileCount,
+                mtime,
+                isDirectory,
+                category.rawValue,
+                cleanable
+            )
+        }
+        guard id != CoreTree.noNode else { return nil }
+        if let realPath {
+            customPaths[id] = realPath
+        }
+        return id
+    }
+
+    func finish() -> CoreTree? {
+        guard let raw = handle else { return nil }
+        handle = nil
+        guard let treeHandle = ts_tree_builder_finish(raw) else { return nil }
+        return CoreTree(adopting: treeHandle, customPaths: customPaths)
     }
 }

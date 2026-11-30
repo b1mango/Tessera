@@ -1,0 +1,1850 @@
+{
+  "schemaVersion": 1,
+  "source": "Homebrew/homebrew-cask",
+  "license": "BSD-2-Clause",
+  "rules": [
+    {
+      "token": "1password",
+      "bundleIDs": [
+        "com.1password.1password",
+        "group.com.1password"
+      ],
+      "appNames": [
+        "1Password.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/2BUA8C4S2C.com.1password*",
+        "~/Library/Application Scripts/2BUA8C4S2C.com.agilebits",
+        "~/Library/Application Scripts/com.1password.1password-launcher",
+        "~/Library/Application Scripts/com.1password.browser-support",
+        "~/Library/Application Support/1Password",
+        "~/Library/Application Support/Arc/User Data/NativeMessagingHosts/com.1password.1password.json",
+        "~/Library/Application Support/CrashReporter/1Password*",
+        "~/Library/Application Support/Google/Chrome Beta/NativeMessagingHosts/com.1password.1password.json",
+        "~/Library/Application Support/Google/Chrome Canary/NativeMessagingHosts/com.1password.1password.json",
+        "~/Library/Application Support/Google/Chrome Dev/NativeMessagingHosts/com.1password.1password.json",
+        "~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.1password.1password.json",
+        "~/Library/Application Support/Microsoft Edge Beta/NativeMessagingHosts/com.1password.1password.json",
+        "~/Library/Application Support/Microsoft Edge Canary/NativeMessagingHosts/com.1password.1password.json",
+        "~/Library/Application Support/Microsoft Edge Dev/NativeMessagingHosts/com.1password.1password.json",
+        "~/Library/Application Support/Microsoft Edge/NativeMessagingHosts/com.1password.1password.json",
+        "~/Library/Application Support/Mozilla/NativeMessagingHosts/com.1password.1password.json",
+        "~/Library/Application Support/Vivaldi/NativeMessagingHosts/com.1password.1password.json",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.1password.1password.sfl*",
+        "~/Library/Containers/2BUA8C4S2C.com.1password.browser-helper",
+        "~/Library/Containers/com.1password.1password*",
+        "~/Library/Containers/com.1password.browser-support",
+        "~/Library/Group Containers/2BUA8C4S2C.com.1password",
+        "~/Library/Group Containers/2BUA8C4S2C.com.agilebits",
+        "~/Library/Logs/1Password",
+        "~/Library/Preferences/com.1password.1password.plist",
+        "~/Library/Preferences/group.com.1password.plist",
+        "~/Library/Saved Application State/com.1password.1password.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "affinity-designer",
+      "bundleIDs": [
+        "com.seriflabs.affinitydesigner2"
+      ],
+      "appNames": [
+        "Affinity Designer 2.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Affinity Designer 2",
+        "~/Library/Caches/com.seriflabs.affinitydesigner2",
+        "~/Library/HTTPStorages/com.seriflabs.affinitydesigner2",
+        "~/Library/Preferences/com.seriflabs.affinitydesigner2.plist",
+        "~/Library/Saved Application State/com.seriflabs.affinitydesigner2.savedState",
+        "~/Library/WebKit/com.seriflabs.affinitydesigner2"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "affinity-photo",
+      "bundleIDs": [
+        "com.seriflabs.affinityphoto2"
+      ],
+      "appNames": [
+        "Affinity Photo 2.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Affinity Photo 2",
+        "~/Library/Caches/com.seriflabs.affinityphoto2",
+        "~/Library/HTTPStorages/com.seriflabs.affinityphoto2",
+        "~/Library/Preferences/com.seriflabs.affinityphoto2.plist",
+        "~/Library/Saved Application State/com.seriflabs.affinityphoto2.savedState",
+        "~/Library/WebKit/com.seriflabs.affinityphoto2"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "alfred",
+      "bundleIDs": [
+        "com.runningwithcrayons.Alfred",
+        "com.runningwithcrayons.Alfred-Preferences"
+      ],
+      "appNames": [
+        "Alfred 6.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Alfred",
+        "~/Library/Caches/com.runningwithcrayons.Alfred",
+        "~/Library/Cookies/com.runningwithcrayons.Alfred.binarycookies",
+        "~/Library/Preferences/com.runningwithcrayons.Alfred-Preferences.plist",
+        "~/Library/Preferences/com.runningwithcrayons.Alfred.plist",
+        "~/Library/Saved Application State/com.runningwithcrayons.Alfred-Preferences.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "android-studio",
+      "bundleIDs": [
+        "com.android.Emulator",
+        "com.google.android.studio"
+      ],
+      "appNames": [
+        "Android Studio.app"
+      ],
+      "trash": [
+        "~/.android",
+        "~/Library/Android/sdk",
+        "~/Library/Application Support/Google/AndroidStudio2026.2",
+        "~/Library/Caches/Google/AndroidStudio2026.2",
+        "~/Library/Logs/Google/AndroidStudio2026.2",
+        "~/Library/Preferences/com.android.Emulator.plist",
+        "~/Library/Preferences/com.google.android.studio.plist",
+        "~/Library/Saved Application State/com.google.android.studio.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "appcleaner",
+      "bundleIDs": [
+        "net.freemacsoft.AppCleaner",
+        "net.freemacsoft.AppCleaner-SmartDelete"
+      ],
+      "appNames": [
+        "AppCleaner.app"
+      ],
+      "trash": [
+        "~/Library/Caches/net.freemacsoft.AppCleaner",
+        "~/Library/HTTPStorages/net.freemacsoft.AppCleaner",
+        "~/Library/Preferences/net.freemacsoft.AppCleaner-SmartDelete.plist",
+        "~/Library/Preferences/net.freemacsoft.AppCleaner.plist",
+        "~/Library/Saved Application State/net.freemacsoft.AppCleaner.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "arc",
+      "bundleIDs": [
+        "company.thebrowser.Browser"
+      ],
+      "appNames": [
+        "Arc.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Arc",
+        "~/Library/Caches/Arc",
+        "~/Library/Caches/CloudKit/company.thebrowser.Browser",
+        "~/Library/Caches/company.thebrowser.Browser",
+        "~/Library/HTTPStorages/company.thebrowser.Browser",
+        "~/Library/HTTPStorages/company.thebrowser.Browser.binarycookies",
+        "~/Library/Preferences/company.thebrowser.Browser.plist",
+        "~/Library/Saved Application State/company.thebrowser.Browser.savedState",
+        "~/Library/WebKit/company.thebrowser.Browser"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "bartender",
+      "bundleIDs": [
+        "com.surteesstudios.Bartender"
+      ],
+      "appNames": [
+        "Bartender 4.app",
+        "Bartender 5.app",
+        "Bartender 6.app",
+        "Bartender 7.app",
+        "Bartender.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/24J875RH8J.com.surteesstudios.Bartender",
+        "~/Library/Application Support/Bartender 7",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.surteesstudios.bartender.sfl*",
+        "~/Library/Application Support/com.surteesstudios.Bartender.revenuecat",
+        "~/Library/Caches/com.surteesstudios.Bartender",
+        "~/Library/Caches/com.surteesstudios.Bartender.revenuecat",
+        "~/Library/Cookies/com.surteesstudios.Bartender.binarycookies",
+        "~/Library/Group Containers/24J875RH8J.com.surteesstudios.Bartender",
+        "~/Library/HTTPStorages/com.surteesstudios.Bartender",
+        "~/Library/Preferences/com.surteesstudios.Bartender.plist"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "bettertouchtool",
+      "bundleIDs": [
+        "com.hegenberg.BetterTouchTool"
+      ],
+      "appNames": [
+        "BetterTouchTool.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/com.hegenberg.BetterTouchTool.BTTFinderContextMenu",
+        "~/Library/Application Scripts/com.hegenberg.BetterTouchTool.BetterTouchTool-Widgets",
+        "~/Library/Application Support/BetterTouchTool",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.hegenberg.bettertouchtool.sfl*",
+        "~/Library/Caches/com.hegenberg.BetterTouchTool",
+        "~/Library/Containers/com.hegenberg.BetterTouchTool.BTTFinderContextMenu",
+        "~/Library/Containers/com.hegenberg.BetterTouchTool.BetterTouchTool-Widgets",
+        "~/Library/HTTPStorages/com.hegenberg.BetterTouchTool",
+        "~/Library/Preferences/com.hegenberg.BetterTouchTool.plist"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "bitwarden",
+      "bundleIDs": [
+        "com.bitwarden.desktop",
+        "com.bitwarden.desktop.helper"
+      ],
+      "appNames": [
+        "Bitwarden.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/LTZ2PFU5D6.com.bitwarden.desktop",
+        "~/Library/Application Scripts/com.bitwarden.desktop.autofill-extension",
+        "~/Library/Application Support/Bitwarden",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.bitwarden.desktop.sfl*",
+        "~/Library/Caches/com.bitwarden.desktop",
+        "~/Library/Caches/com.bitwarden.desktop.ShipIt",
+        "~/Library/Containers/com.bitwarden.desktop.autofill-extension",
+        "~/Library/Group Containers/LTZ2PFU5D6.com.bitwarden.desktop",
+        "~/Library/Logs/Bitwarden",
+        "~/Library/Preferences/ByHost/com.bitwarden.desktop.ShipIt.*.plist",
+        "~/Library/Preferences/com.bitwarden.desktop.helper.plist",
+        "~/Library/Preferences/com.bitwarden.desktop.plist",
+        "~/Library/Saved Application State/com.bitwarden.desktop.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "blender",
+      "bundleIDs": [],
+      "appNames": [
+        "Blender.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Blender",
+        "~/Library/Caches/Blender",
+        "~/Library/Saved Application State/org.blenderfoundation.blender.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "brave-browser",
+      "bundleIDs": [
+        "com.brave.Browser"
+      ],
+      "appNames": [
+        "Brave Browser.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/BraveSoftware/Brave-Browser",
+        "~/Library/Caches/BraveSoftware/Brave-Browser",
+        "~/Library/Caches/com.brave.Browser",
+        "~/Library/HTTPStorages/com.brave.Browser",
+        "~/Library/Preferences/com.brave.Browser.plist",
+        "~/Library/Saved Application State/com.brave.Browser.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "caffeine",
+      "bundleIDs": [
+        "com.intelliscapesolutions.caffeine"
+      ],
+      "appNames": [
+        "Caffeine.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/com.intelliscapesolutions.caffeine",
+        "~/Library/Caches/com.intelliscapesolutions.caffeine",
+        "~/Library/HTTPStorages/com.intelliscapesolutions.caffeine.binarycookies",
+        "~/Library/Preferences/com.intelliscapesolutions.caffeine.plist"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "calibre",
+      "bundleIDs": [
+        "com.calibre-ebook.ebook-viewer",
+        "net.kovidgoyal.calibre"
+      ],
+      "appNames": [
+        "calibre.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/calibre-ebook.com",
+        "~/Library/Caches/calibre",
+        "~/Library/Preferences/calibre",
+        "~/Library/Preferences/com.calibre-ebook.ebook-viewer.plist",
+        "~/Library/Preferences/net.kovidgoyal.calibre.plist",
+        "~/Library/Saved Application State/com.calibre-ebook.ebook-viewer.savedState",
+        "~/Library/Saved Application State/net.kovidgoyal.calibre.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "charles",
+      "bundleIDs": [
+        "com.xk72.Charles"
+      ],
+      "appNames": [
+        "Charles.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Charles",
+        "~/Library/Preferences/com.xk72.Charles.plist",
+        "~/Library/Preferences/com.xk72.charles.config",
+        "~/Library/Saved Application State/com.xk72.Charles.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "clash-verge-rev",
+      "bundleIDs": [
+        "io.github.clash-verge-rev.clash-verge-rev"
+      ],
+      "appNames": [
+        "Clash Verge.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/io.github.clash-verge-rev.clash-verge-rev",
+        "~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev",
+        "~/Library/Caches/io.github.clash-verge-rev.clash-verge-rev",
+        "~/Library/Group Containers/io.github.clash-verge-rev.clash-verge-rev",
+        "~/Library/WebKit/io.github.clash-verge-rev.clash-verge-rev"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "cleanshot",
+      "bundleIDs": [
+        "com.getcleanshot.app",
+        "pl.maketheweb.cleanshotx"
+      ],
+      "appNames": [
+        "CleanShot X.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/pl.maketheweb.cleanshotx.*",
+        "~/Library/Application Support/CleanShot",
+        "~/Library/Caches/SentryCrash/CleanShot X",
+        "~/Library/Caches/pl.maketheweb.cleanshotx",
+        "~/Library/Containers/pl.maketheweb.cleanshotx.*",
+        "~/Library/HTTPStorages/pl.maketheweb.cleanshotx",
+        "~/Library/Preferences/com.getcleanshot.app.plist",
+        "~/Library/Preferences/pl.maketheweb.cleanshotx.plist",
+        "~/Library/WebKit/pl.maketheweb.cleanshotx"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "crossdesk",
+      "bundleIDs": [
+        "cn.crossdesk.app"
+      ],
+      "appNames": [
+        "CrossDesk.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/cn.crossdesk.app",
+        "~/Library/Caches/cn.crossdesk.app",
+        "~/Library/Preferences/cn.crossdesk.app.plist",
+        "~/Library/Saved Application State/cn.crossdesk.app.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "cursor",
+      "bundleIDs": [
+        "com.todesktop.230313mzl4w4u92"
+      ],
+      "appNames": [
+        "Cursor.app"
+      ],
+      "trash": [
+        "~/.cursor",
+        "~/.cursor-tutor",
+        "~/Library/Application Support/Caches/cursor-updater",
+        "~/Library/Application Support/Cursor",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.todesktop.230313mzl4w4u92.sfl*",
+        "~/Library/Caches/com.todesktop.230313mzl4w4u92",
+        "~/Library/Caches/com.todesktop.230313mzl4w4u92.ShipIt",
+        "~/Library/HTTPStorages/com.todesktop.230313mzl4w4u92",
+        "~/Library/Logs/Cursor",
+        "~/Library/Preferences/ByHost/com.todesktop.230313mzl4w4u92.ShipIt.*.plist",
+        "~/Library/Preferences/com.todesktop.230313mzl4w4u92.plist",
+        "~/Library/Saved Application State/com.todesktop.230313mzl4w4u92.savedState",
+        "~/Library/Saved Application State/todesktop.com.ToDesktop-Installer.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "dbeaver-community",
+      "bundleIDs": [
+        "org.jkiss.dbeaver.core.product"
+      ],
+      "appNames": [
+        "DBeaver.app"
+      ],
+      "trash": [
+        "~/Library/Caches/org.jkiss.dbeaver.core.product",
+        "~/Library/DBeaverData",
+        "~/Library/HTTPStorages/org.jkiss.dbeaver.core.product",
+        "~/Library/Preferences/org.jkiss.dbeaver.core.product.plist",
+        "~/Library/Saved Application State/org.jkiss.dbeaver.core.product.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "discord",
+      "bundleIDs": [
+        "com.hnc.Discord",
+        "com.hnc.Discord.helper.Plugin",
+        "com.hnc.Discord.helper.Renderer"
+      ],
+      "appNames": [
+        "Discord.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.hnc.discord.sfl*",
+        "~/Library/Application Support/discord",
+        "~/Library/Caches/com.hnc.Discord",
+        "~/Library/Caches/com.hnc.Discord.ShipIt",
+        "~/Library/Cookies/com.hnc.Discord.binarycookies",
+        "~/Library/HTTPStorages/com.hnc.Discord",
+        "~/Library/HTTPStorages/com.hnc.Discord.binarycookies",
+        "~/Library/Preferences/ByHost/com.discord.discord.ShipIt.*.plist",
+        "~/Library/Preferences/com.hnc.Discord.helper.plist",
+        "~/Library/Preferences/com.hnc.Discord.plist",
+        "~/Library/Saved Application State/com.hnc.Discord.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "docker-desktop",
+      "appNames": [
+        "Docker.app"
+      ],
+      "bundleIDs": [
+        "com.docker.docker"
+      ],
+      "trash": [
+        "/usr/local/bin/docker-compose.backup",
+        "/usr/local/bin/docker.backup",
+        "~/.docker",
+        "~/Library/Application Scripts/com.docker.helper",
+        "~/Library/Application Scripts/group.com.docker",
+        "~/Library/Application Support/Docker Desktop",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.docker.helper.sfl*",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.electron.dockerdesktop.sfl*",
+        "~/Library/Application Support/com.bugsnag.Bugsnag/com.docker.docker",
+        "~/Library/Application Support/docker-secrets-engine",
+        "~/Library/Caches/Docker Desktop",
+        "~/Library/Caches/KSCrashReports/Docker",
+        "~/Library/Caches/com.docker.docker",
+        "~/Library/Caches/com.plausiblelabs.crashreporter.data/com.docker.docker",
+        "~/Library/Caches/docker-secrets-engine",
+        "~/Library/Containers/com.docker.docker",
+        "~/Library/Containers/com.docker.helper",
+        "~/Library/Group Containers/group.com.docker",
+        "~/Library/HTTPStorages/com.docker.docker",
+        "~/Library/HTTPStorages/com.docker.docker.binarycookies",
+        "~/Library/Logs/Docker Desktop",
+        "~/Library/Preferences/com.docker.docker.plist",
+        "~/Library/Preferences/com.electron.docker-frontend.plist",
+        "~/Library/Preferences/com.electron.dockerdesktop.plist",
+        "~/Library/Saved Application State/com.electron.docker-frontend.savedState",
+        "~/Library/Saved Application State/com.electron.dockerdesktop.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "dropbox",
+      "bundleIDs": [
+        "com.dropbox.DropboxMacUpdate",
+        "com.dropbox.DropboxMonitor",
+        "com.getdropbox.dropbox"
+      ],
+      "appNames": [
+        "Dropbox.app"
+      ],
+      "trash": [
+        "~/.dropbox",
+        "~/Library/Application Scripts/*.com.getdropbox.dropbox.sync",
+        "~/Library/Application Scripts/com.dropbox.alternatenotificationservice",
+        "~/Library/Application Scripts/com.dropbox.client.crashpad",
+        "~/Library/Application Scripts/com.dropbox.foldertagger",
+        "~/Library/Application Scripts/com.getdropbox.dropbox.TransferExtension",
+        "~/Library/Application Scripts/com.getdropbox.dropbox.fileprovider",
+        "~/Library/Application Scripts/com.getdropbox.dropbox.garcon",
+        "~/Library/Application Support/Dropbox",
+        "~/Library/Application Support/DropboxElectron",
+        "~/Library/Application Support/FileProvider/com.getdropbox.dropbox.fileprovider",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.getdropbox.dropbox.sfl*",
+        "~/Library/Caches/CloudKit/com.apple.bird/iCloud.com.getdropbox.Dropbox",
+        "~/Library/Caches/com.dropbox.DropboxMacUpdate",
+        "~/Library/Caches/com.dropbox.DropboxUpdater",
+        "~/Library/Caches/com.getdropbox.DropboxMetaInstaller",
+        "~/Library/Caches/com.getdropbox.dropbox",
+        "~/Library/Caches/com.plausiblelabs.crashreporter.data/com.dropbox.DropboxMacUpdate",
+        "~/Library/CloudStorage/Dropbox",
+        "~/Library/Containers/com.dropbox.activityprovider",
+        "~/Library/Containers/com.dropbox.alternatenotificationservice",
+        "~/Library/Containers/com.dropbox.foldertagger",
+        "~/Library/Containers/com.getdropbox.dropbox.TransferExtension",
+        "~/Library/Containers/com.getdropbox.dropbox.fileprovider",
+        "~/Library/Containers/com.getdropbox.dropbox.garcon",
+        "~/Library/Dropbox",
+        "~/Library/Dropbox/DropboxMacUpdate.app/Contents/MacOS/DropboxMacUpdate",
+        "~/Library/Group Containers/*.com.getdropbox.dropbox.sync",
+        "~/Library/Group Containers/com.dropbox.client.crashpad",
+        "~/Library/Group Containers/com.getdropbox.dropbox.garcon",
+        "~/Library/HTTPStorages/com.dropbox.DropboxMacUpdate",
+        "~/Library/HTTPStorages/com.getdropbox.dropbox",
+        "~/Library/LaunchAgents/com.dropbox.DropboxMacUpdate.agent.plist",
+        "~/Library/Logs/Dropbox_debug.log",
+        "~/Library/Preferences/com.apple.FileProvider/com.getdropbox.dropbox.fileprovider",
+        "~/Library/Preferences/com.dropbox.DropboxMacUpdate.plist",
+        "~/Library/Preferences/com.dropbox.DropboxMonitor.plist",
+        "~/Library/Preferences/com.dropbox.tungsten.helper.plist",
+        "~/Library/Preferences/com.getdropbox.dropbox.plist"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "element",
+      "bundleIDs": [
+        "im.riot.app"
+      ],
+      "appNames": [
+        "Element.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Element",
+        "~/Library/Application Support/Riot",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/im.riot.app.sfl*",
+        "~/Library/Caches/im.riot.app",
+        "~/Library/Caches/im.riot.app.ShipIt",
+        "~/Library/HTTPStorages/im.riot.app",
+        "~/Library/Logs/Riot",
+        "~/Library/Preferences/ByHost/im.riot.app.ShipIt.*.plist",
+        "~/Library/Preferences/im.riot.app.helper.plist",
+        "~/Library/Preferences/im.riot.app.plist",
+        "~/Library/Saved Application State/im.riot.app.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "figma",
+      "bundleIDs": [
+        "com.figma.Desktop",
+        "com.figma.agent"
+      ],
+      "appNames": [
+        "Figma.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Figma",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.figma.desktop.sfl*",
+        "~/Library/Application Support/figma-desktop",
+        "~/Library/Caches/com.figma.Desktop",
+        "~/Library/Caches/com.figma.agent",
+        "~/Library/HTTPStorages/com.figma.Desktop",
+        "~/Library/HTTPStorages/com.figma.agent",
+        "~/Library/Preferences/ByHost/com.figma.Desktop.ShipIt.*.plist",
+        "~/Library/Preferences/com.figma.Desktop.plist",
+        "~/Library/Saved Application State/com.figma.Desktop.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "firefox",
+      "bundleIDs": [
+        "org.mozilla.crashreporter",
+        "org.mozilla.firefox"
+      ],
+      "appNames": [
+        "Firefox.app"
+      ],
+      "trash": [
+        "/Library/Logs/DiagnosticReports/firefox_*",
+        "~/Library/Application Support/CrashReporter/firefox_*",
+        "~/Library/Application Support/Firefox",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/org.mozilla.firefox.sfl*",
+        "~/Library/Caches/Firefox",
+        "~/Library/Caches/Mozilla/updates/Applications/Firefox",
+        "~/Library/Caches/org.mozilla.crashreporter",
+        "~/Library/Caches/org.mozilla.firefox",
+        "~/Library/Preferences/org.mozilla.crashreporter.plist",
+        "~/Library/Preferences/org.mozilla.firefox.plist",
+        "~/Library/Saved Application State/org.mozilla.firefox.savedState",
+        "~/Library/WebKit/org.mozilla.firefox"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "fork",
+      "bundleIDs": [
+        "com.DanPristupov.Fork"
+      ],
+      "appNames": [
+        "Fork.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Fork",
+        "~/Library/Application Support/com.DanPristupov.Fork",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.danpristupov.fork.sfl*",
+        "~/Library/Caches/com.DanPristupov.Fork",
+        "~/Library/Caches/com.plausiblelabs.crashreporter.data/com.DanPristupov.Fork",
+        "~/Library/Cookies/com.DanPristupov.Fork.binarycookies",
+        "~/Library/HTTPStorages/com.DanPristupov.Fork",
+        "~/Library/HTTPStorages/com.DanPristupov.Fork.binarycookies",
+        "~/Library/Logs/Fork.log",
+        "~/Library/Preferences/com.DanPristupov.Fork.plist",
+        "~/Library/Saved Application State/com.DanPristupov.Fork.savedState",
+        "~/Library/WebKit/com.DanPristupov.Fork"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "ghostty",
+      "bundleIDs": [
+        "com.mitchellh.ghostty"
+      ],
+      "appNames": [
+        "Ghostty.app"
+      ],
+      "trash": [
+        "~/.cache/ghostty",
+        "~/.config/ghostty",
+        "~/Library/Application Support/com.mitchellh.ghostty",
+        "~/Library/Caches/com.mitchellh.ghostty",
+        "~/Library/HTTPStorages/com.mitchellh.ghostty",
+        "~/Library/Preferences/com.mitchellh.ghostty.plist",
+        "~/Library/Saved Application State/com.mitchellh.ghostty.savedState",
+        "~/Library/WebKit/com.mitchellh.ghostty"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "github",
+      "bundleIDs": [
+        "com.github.GitHubClient"
+      ],
+      "appNames": [
+        "GitHub Desktop.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/GitHub Desktop",
+        "~/Library/Application Support/ShipIt_stderr.log",
+        "~/Library/Application Support/ShipIt_stdout.log",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.github.GitHubClient.sfl*",
+        "~/Library/Application Support/com.github.GitHubClient",
+        "~/Library/Application Support/com.github.GitHubClient.ShipIt",
+        "~/Library/Caches/com.github.GitHubClient",
+        "~/Library/Caches/com.github.GitHubClient.ShipIt",
+        "~/Library/HTTPStorages/com.github.GitHubClient",
+        "~/Library/Logs/GitHub Desktop",
+        "~/Library/Preferences/ByHost/com.github.GitHubClient.ShipIt.*.plist",
+        "~/Library/Preferences/com.github.GitHubClient.helper.plist",
+        "~/Library/Preferences/com.github.GitHubClient.plist",
+        "~/Library/Saved Application State/com.github.GitHubClient.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "google-chrome",
+      "bundleIDs": [
+        "com.google.Chrome",
+        "com.google.Keystone.Agent"
+      ],
+      "appNames": [
+        "Google Chrome.app"
+      ],
+      "trash": [
+        "/Library/Caches/com.google.SoftwareUpdate.*",
+        "/Library/Google/Google Chrome Brand.plist",
+        "/Library/Google/GoogleSoftwareUpdate",
+        "~/Library/Application Support/Google/Chrome",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.google.chrome.app.*.sfl*",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.google.chrome.sfl*",
+        "~/Library/Caches/Google/Chrome",
+        "~/Library/Caches/com.google.Chrome",
+        "~/Library/Caches/com.google.Chrome.helper.*",
+        "~/Library/Caches/com.google.Keystone",
+        "~/Library/Caches/com.google.Keystone.Agent",
+        "~/Library/Caches/com.google.SoftwareUpdate",
+        "~/Library/Google/Google Chrome Brand.plist",
+        "~/Library/Google/GoogleSoftwareUpdate",
+        "~/Library/LaunchAgents/com.google.keystone.agent.plist",
+        "~/Library/LaunchAgents/com.google.keystone.xpcservice.plist",
+        "~/Library/Logs/GoogleSoftwareUpdateAgent.log",
+        "~/Library/Preferences/com.google.Chrome.plist",
+        "~/Library/Preferences/com.google.Keystone.Agent.plist",
+        "~/Library/Saved Application State/com.google.Chrome.app.*.savedState",
+        "~/Library/Saved Application State/com.google.Chrome.savedState",
+        "~/Library/WebKit/com.google.Chrome"
+      ],
+      "pkgutil": [],
+      "launchctl": [
+        "com.google.keystone.agent",
+        "com.google.keystone.daemon"
+      ]
+    },
+    {
+      "token": "google-drive",
+      "bundleIDs": [
+        "com.google.drivefs",
+        "com.google.drivefs.finderhelper.findersync"
+      ],
+      "appNames": [
+        "Google Drive.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/EQHXZ8M8AV.group.com.google.drivefs",
+        "~/Library/Application Scripts/com.google.drivefs*",
+        "~/Library/Application Support/FileProvider/com.google.drivefs.fpext",
+        "~/Library/Application Support/Google/DriveFS",
+        "~/Library/Caches/com.google.drivefs",
+        "~/Library/Containers/com.google.drivefs*",
+        "~/Library/Group Containers/*group.com.google.drivefs",
+        "~/Library/Preferences/Google Drive File Stream Helper.plist",
+        "~/Library/Preferences/com.google.drivefs*.plist"
+      ],
+      "pkgutil": [
+        "com.google.pkg.Keystone"
+      ],
+      "launchctl": [
+        "com.google.GoogleUpdater.wake.system",
+        "com.google.keystone.agent",
+        "com.google.keystone.daemon",
+        "com.google.keystone.system.agent",
+        "com.google.keystone.system.xpcservice",
+        "com.google.keystone.xpcservice"
+      ]
+    },
+    {
+      "token": "handbrake-app",
+      "appNames": [
+        "HandBrake.app"
+      ],
+      "bundleIDs": [
+        "fr.handbrake.HandBrake"
+      ],
+      "trash": [
+        "~/Library/Application Support/HandBrake",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/fr.handbrake.handbrake.sfl*",
+        "~/Library/Caches/fr.handbrake.HandBrake",
+        "~/Library/Preferences/fr.handbrake.HandBrake.plist",
+        "~/Library/Saved Application State/fr.handbrake.HandBrake.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "iina",
+      "bundleIDs": [
+        "com.colliderli.iina"
+      ],
+      "appNames": [
+        "IINA.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/com.colliderli.iina.OpenInIINA",
+        "~/Library/Application Support/CrashReporter/IINA*.plist",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.colliderli.iina.sfl*",
+        "~/Library/Application Support/com.colliderli.iina",
+        "~/Library/Caches/com.colliderli.iina",
+        "~/Library/Containers/com.colliderli.iina.OpenInIINA",
+        "~/Library/Cookies/com.colliderli.iina.binarycookies",
+        "~/Library/HTTPStorages/com.colliderli.iina",
+        "~/Library/Logs/DiagnosticReports/IINA*.crash",
+        "~/Library/Logs/com.colliderli.iina",
+        "~/Library/Preferences/com.colliderli.iina.plist",
+        "~/Library/Safari/Extensions/Open in IINA*.safariextz",
+        "~/Library/Saved Application State/com.colliderli.iina.savedState",
+        "~/Library/WebKit/com.colliderli.iina"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "insomnia",
+      "bundleIDs": [
+        "com.insomnia.app"
+      ],
+      "appNames": [
+        "Insomnia.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Insomnia",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.insomnia.app.sfl*",
+        "~/Library/Caches/com.insomnia.app",
+        "~/Library/Caches/com.insomnia.app.ShipIt",
+        "~/Library/Cookies/com.insomnia.app.binarycookies",
+        "~/Library/HTTPStorages/com.insomnia.app",
+        "~/Library/Logs/Insomnia",
+        "~/Library/Preferences/ByHost/com.insomnia.app.ShipIt.*.plist",
+        "~/Library/Preferences/com.insomnia.app.helper.plist",
+        "~/Library/Preferences/com.insomnia.app.plist",
+        "~/Library/Saved Application State/com.insomnia.app.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "intellij-idea",
+      "bundleIDs": [
+        "com.jetbrains.intellij"
+      ],
+      "appNames": [
+        "IntelliJ IDEA.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/JetBrains/IntelliJIdea2026.3",
+        "~/Library/Caches/JetBrains/IntelliJIdea2026.3",
+        "~/Library/Logs/JetBrains/IntelliJIdea2026.3",
+        "~/Library/Preferences/IntelliJIdea2026.3",
+        "~/Library/Preferences/com.jetbrains.intellij.plist",
+        "~/Library/Preferences/jetbrains.idea.*.plist",
+        "~/Library/Saved Application State/com.jetbrains.intellij.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "iterm2",
+      "bundleIDs": [
+        "com.googlecode.iterm2",
+        "com.googlecode.iterm2.private"
+      ],
+      "appNames": [
+        "iTerm.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/com.googlecode.iterm2.iTermFileProvider",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.googlecode.iterm2.itermai.sfl*",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.googlecode.iterm2.sfl*",
+        "~/Library/Application Support/iTerm",
+        "~/Library/Application Support/iTerm2",
+        "~/Library/Caches/com.googlecode.iterm2",
+        "~/Library/Containers/com.googlecode.iterm2.iTermFileProvider",
+        "~/Library/Containers/iTermAI",
+        "~/Library/Cookies/com.googlecode.iterm2.binarycookies",
+        "~/Library/HTTPStorages/com.googlecode.iterm2",
+        "~/Library/HTTPStorages/com.googlecode.iterm2.binarycookies",
+        "~/Library/Preferences/com.googlecode.iterm2.plist",
+        "~/Library/Preferences/com.googlecode.iterm2.private.plist",
+        "~/Library/Saved Application State/com.googlecode.iterm2*.savedState",
+        "~/Library/WebKit/com.googlecode.iterm2"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "jetbrains-toolbox",
+      "bundleIDs": [
+        "com.jetbrains.toolbox",
+        "com.jetbrains.toolbox.renderer"
+      ],
+      "appNames": [
+        "JetBrains Toolbox.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/JetBrains/Toolbox",
+        "~/Library/Caches/JetBrains/Toolbox",
+        "~/Library/Logs/JetBrains/Toolbox",
+        "~/Library/Preferences/com.jetbrains.toolbox.plist",
+        "~/Library/Preferences/com.jetbrains.toolbox.renderer.plist",
+        "~/Library/Saved Application State/com.jetbrains.toolbox.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "jordanbaird-ice",
+      "appNames": [
+        "Ice.app"
+      ],
+      "bundleIDs": [
+        "com.jordanbaird.Ice"
+      ],
+      "trash": [
+        "~/Library/Caches/com.jordanbaird.Ice",
+        "~/Library/HTTPStorages/com.jordanbaird.Ice",
+        "~/Library/Preferences/com.jordanbaird.Ice.plist",
+        "~/Library/WebKit/com.jordanbaird.Ice"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "karabiner-elements",
+      "bundleIDs": [
+        "org.pqrs.Karabiner-Elements",
+        "org.pqrs.Karabiner-Elements.Settings",
+        "org.pqrs.Karabiner-Elements.Updater",
+        "org.pqrs.Karabiner-EventViewer"
+      ],
+      "appNames": [
+        "Karabiner-Elements.app",
+        "Karabiner-EventViewer.app"
+      ],
+      "trash": [
+        "~/.config/karabiner",
+        "~/.local/share/karabiner",
+        "~/Library/Application Scripts/org.pqrs.Karabiner-VirtualHIDDevice-Manager",
+        "~/Library/Application Support/Karabiner-Elements",
+        "~/Library/Caches/org.pqrs.Karabiner-Elements.Updater",
+        "~/Library/Containers/org.pqrs.Karabiner-VirtualHIDDevice-Manager",
+        "~/Library/HTTPStorages/org.pqrs.Karabiner-Elements.Settings",
+        "~/Library/Preferences/org.pqrs.Karabiner-Elements.Settings.plist",
+        "~/Library/Preferences/org.pqrs.Karabiner-Elements.Updater.plist"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "keka",
+      "bundleIDs": [
+        "com.aone.keka"
+      ],
+      "appNames": [
+        "Keka.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/*.group.com.aone.keka",
+        "~/Library/Application Scripts/com.aone.keka",
+        "~/Library/Application Scripts/com.aone.keka.KekaFinderIntegration",
+        "~/Library/Application Support/Keka",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.aone.keka.sfl*",
+        "~/Library/Caches/com.aone.keka",
+        "~/Library/Containers/com.aone.keka",
+        "~/Library/Containers/com.aone.keka.KekaFinderIntegration",
+        "~/Library/Group Containers/*.group.com.aone.keka",
+        "~/Library/Preferences/com.aone.keka.plist",
+        "~/Library/Saved Application State/com.aone.keka.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "linear",
+      "bundleIDs": [],
+      "appNames": [
+        "Linear.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Linear",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.linear.sfl*",
+        "~/Library/Caches/com.linear",
+        "~/Library/Caches/com.linear.ShipIt",
+        "~/Library/Preferences/com.linear.plist",
+        "~/Library/Saved Application State/com.linear.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "loom",
+      "bundleIDs": [
+        "com.loom.desktop"
+      ],
+      "appNames": [
+        "Loom.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Loom",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.loom.desktop.sfl*",
+        "~/Library/Logs/Loom",
+        "~/Library/Preferences/com.loom.desktop.plist",
+        "~/Library/Saved Application State/com.loom.desktop.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "monitorcontrol",
+      "bundleIDs": [
+        "me.guillaumeb.MonitorControl"
+      ],
+      "appNames": [
+        "MonitorControl.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/me.guillaumeb.MonitorControlHelper",
+        "~/Library/Containers/me.guillaumeb.MonitorControlHelper",
+        "~/Library/Preferences/me.guillaumeb.MonitorControl.plist"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "notion",
+      "bundleIDs": [],
+      "appNames": [
+        "Notion.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Caches/notion-updater",
+        "~/Library/Application Support/Notion",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/notion.id.sfl*",
+        "~/Library/Caches/notion.id*",
+        "~/Library/Logs/Notion",
+        "~/Library/Preferences/ByHost/notion.id.*",
+        "~/Library/Preferences/notion.id.*",
+        "~/Library/Saved Application State/notion.id.savedState",
+        "~/Library/WebKit/notion.id"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "obs",
+      "bundleIDs": [
+        "com.obsproject.obs-studio"
+      ],
+      "appNames": [
+        "OBS.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/obs-studio",
+        "~/Library/HTTPStorages/com.obsproject.obs-studio",
+        "~/Library/Preferences/com.obsproject.obs-studio.plist",
+        "~/Library/Saved Application State/com.obsproject.obs-studio.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "obsidian",
+      "bundleIDs": [],
+      "appNames": [
+        "Obsidian.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/md.obsidian.sfl*",
+        "~/Library/Application Support/obsidian",
+        "~/Library/Preferences/md.obsidian.plist",
+        "~/Library/Saved Application State/md.obsidian.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "onedrive",
+      "bundleIDs": [
+        "com.microsoft.OneDrive"
+      ],
+      "appNames": [
+        "OneDrive.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/*.OfficeOneDriveSyncIntegration",
+        "~/Library/Application Scripts/*.OneDriveStandaloneSuite",
+        "~/Library/Application Scripts/com.microsoft.OneDrive-mac",
+        "~/Library/Application Scripts/com.microsoft.OneDrive.FileProvider",
+        "~/Library/Application Scripts/com.microsoft.OneDrive.FinderSync",
+        "~/Library/Application Scripts/com.microsoft.OneDriveLauncher",
+        "~/Library/Application Support/FileProvider/com.microsoft.OneDrive.FileProvider",
+        "~/Library/Application Support/OneDrive",
+        "~/Library/Application Support/OneDriveUpdater",
+        "~/Library/Application Support/com.microsoft.OneDrive",
+        "~/Library/Application Support/com.microsoft.OneDriveUpdater",
+        "~/Library/Caches/OneDrive",
+        "~/Library/Caches/com.microsoft.OneDrive",
+        "~/Library/Caches/com.microsoft.OneDriveStandaloneUpdater",
+        "~/Library/Caches/com.microsoft.OneDriveUpdater",
+        "~/Library/Caches/com.plausiblelabs.crashreporter.data/com.microsoft.OneDrive",
+        "~/Library/Caches/com.plausiblelabs.crashreporter.data/com.microsoft.OneDriveStandaloneUpdater",
+        "~/Library/Caches/com.plausiblelabs.crashreporter.data/com.microsoft.OneDriveUpdater",
+        "~/Library/Containers/com.microsoft.OneDrive.FileProvider",
+        "~/Library/Containers/com.microsoft.OneDrive.FinderSync",
+        "~/Library/Containers/com.microsoft.OneDriveLauncher",
+        "~/Library/Cookies/com.microsoft.OneDrive.binarycookies",
+        "~/Library/Cookies/com.microsoft.OneDriveUpdater.binarycookies",
+        "~/Library/Group Containers/*.OfficeOneDriveSyncIntegration",
+        "~/Library/Group Containers/*.OneDriveStandaloneSuite",
+        "~/Library/Group Containers/*.OneDriveSyncClientSuite",
+        "~/Library/HTTPStorages/com.microsoft.OneDrive",
+        "~/Library/HTTPStorages/com.microsoft.OneDrive.binarycookies",
+        "~/Library/HTTPStorages/com.microsoft.OneDriveStandaloneUpdater",
+        "~/Library/HTTPStorages/com.microsoft.OneDriveStandaloneUpdater.binarycookies",
+        "~/Library/Logs/OneDrive",
+        "~/Library/Preferences/*.OneDriveStandaloneSuite.plist",
+        "~/Library/Preferences/com.microsoft.OneDrive.plist",
+        "~/Library/Preferences/com.microsoft.OneDriveStandaloneUpdater.plist",
+        "~/Library/Preferences/com.microsoft.OneDriveUpdater.plist",
+        "~/Library/WebKit/com.microsoft.OneDrive"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "orbstack",
+      "bundleIDs": [
+        "dev.kdrag0n.MacVirt"
+      ],
+      "appNames": [
+        "OrbStack.app"
+      ],
+      "trash": [
+        "~/.orbstack",
+        "~/Library/Application Scripts/*.dev.orbstack",
+        "~/Library/Caches/SentryCrash/OrbStack",
+        "~/Library/Caches/dev.kdrag0n.MacVirt",
+        "~/Library/Group Containers/*.dev.orbstack",
+        "~/Library/HTTPStorages/dev.kdrag0n.MacVirt",
+        "~/Library/HTTPStorages/dev.kdrag0n.MacVirt.binarycookies",
+        "~/Library/Preferences/dev.kdrag0n.MacVirt.plist",
+        "~/Library/Saved Application State/dev.kdrag0n.MacVirt.savedState",
+        "~/Library/WebKit/dev.kdrag0n.MacVirt"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "postman",
+      "bundleIDs": [
+        "com.postmanlabs.mac"
+      ],
+      "appNames": [
+        "Postman.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Postman",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.postmanlabs.mac.sfl*",
+        "~/Library/Application Support/com.postmanlabs.mac.ShipIt",
+        "~/Library/Caches/Postman",
+        "~/Library/Caches/com.postmanlabs.mac",
+        "~/Library/Caches/com.postmanlabs.mac.ShipIt",
+        "~/Library/HTTPStorages/com.postmanlabs.mac",
+        "~/Library/Preferences/ByHost/com.postmanlabs.mac.ShipIt.*.plist",
+        "~/Library/Preferences/com.postmanlabs.mac.plist",
+        "~/Library/Saved Application State/com.postmanlabs.mac.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "proxyman",
+      "bundleIDs": [
+        "com.proxyman.NSProxy",
+        "com.proxyman.iconappmanager.userdefaults"
+      ],
+      "appNames": [
+        "Proxyman.app"
+      ],
+      "trash": [
+        "~/.proxyman*",
+        "~/Library/Application Support/Proxyman",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.proxyman.nsproxy.sfl*",
+        "~/Library/Application Support/com.proxyman",
+        "~/Library/Application Support/com.proxyman.NSProxy",
+        "~/Library/Caches/Proxyman",
+        "~/Library/Caches/com.plausiblelabs.crashreporter.data/com.proxyman.NSProxy",
+        "~/Library/Caches/com.proxyman.NSProxy",
+        "~/Library/Cookies/com.proxyman.NSProxy.binarycookies",
+        "~/Library/Cookies/com.proxyman.binarycookies",
+        "~/Library/HTTPStorages/com.proxyman.NSProxy",
+        "~/Library/Preferences/com.proxyman.NSProxy.plist",
+        "~/Library/Preferences/com.proxyman.iconappmanager.userdefaults.plist",
+        "~/Library/Preferences/com.proxyman.plist",
+        "~/Library/Saved Application State/com.proxyman.NSProxy.savedState",
+        "~/Library/WebKit/com.proxyman.NSProxy"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "pycharm",
+      "bundleIDs": [
+        "com.jetbrains.pycharm"
+      ],
+      "appNames": [
+        "PyCharm.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/JetBrains/PyCharm2026.3",
+        "~/Library/Application Support/PyCharm2026.3",
+        "~/Library/Caches/JetBrains/PyCharm2026.3",
+        "~/Library/Logs/JetBrains/PyCharm2026.3",
+        "~/Library/Preferences/PyCharm2026.3",
+        "~/Library/Preferences/com.jetbrains.pycharm.plist",
+        "~/Library/Preferences/jetbrains.pc.*.plist",
+        "~/Library/Preferences/jetbrains.py.*.plist",
+        "~/Library/Preferences/jetbrains.pycharm.*.plist",
+        "~/Library/Saved Application State/com.jetbrains.pycharm.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "qq",
+      "bundleIDs": [
+        "com.tencent.qq"
+      ],
+      "appNames": [
+        "QQ.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/FN2V63AD2J.com.tencent.ScreenCapture2",
+        "~/Library/Application Scripts/FN2V63AD2J.com.tencent.localserver2",
+        "~/Library/Application Scripts/com.tencent.qq",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.tencent.qq.sfl*",
+        "~/Library/Caches/com.tencent.qq",
+        "~/Library/Containers/FN2V63AD2J.com.tencent.ScreenCapture2",
+        "~/Library/Containers/FN2V63AD2J.com.tencent.localserver2",
+        "~/Library/Containers/com.tencent.qq",
+        "~/Library/Containers/com.tencent.qq.share",
+        "~/Library/Group Containers/FN2V63AD2J.com.tencent",
+        "~/Library/Preferences/com.tencent.qq.plist",
+        "~/Library/Saved Application State/com.tencent.qq.savedState",
+        "~/Library/WebKit/com.tencent.qq"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "raycast",
+      "bundleIDs": [
+        "com.raycast.macos"
+      ],
+      "appNames": [
+        "Raycast.app"
+      ],
+      "trash": [
+        "~/.config/raycast",
+        "~/Library/Application Scripts/SY64MV22J9.com.raycast.macos.shared",
+        "~/Library/Application Scripts/com.raycast.macos.BrowserExtension",
+        "~/Library/Application Support/.com.raycast.macos.backups",
+        "~/Library/Application Support/com.raycast.macos",
+        "~/Library/Application Support/com.raycast.shared",
+        "~/Library/Caches/SentryCrash/Raycast",
+        "~/Library/Caches/SentryCrash/Raycast Accessibility",
+        "~/Library/Caches/com.raycast.macos",
+        "~/Library/Caches/com.raycast.macos.accessibility",
+        "~/Library/Caches/com.raycast.macos.pasteboard",
+        "~/Library/Containers/com.raycast.macos.BrowserExtension",
+        "~/Library/Cookies/com.raycast.macos.binarycookies",
+        "~/Library/Group Containers/SY64MV22J9.com.raycast.macos.shared",
+        "~/Library/HTTPStorages/com.raycast.macos",
+        "~/Library/Logs/com.raycast.macos",
+        "~/Library/Preferences/com.raycast.macos.plist",
+        "~/Library/WebKit/com.raycast.macos"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "rectangle",
+      "bundleIDs": [
+        "com.knollsoft.Rectangle"
+      ],
+      "appNames": [
+        "Rectangle.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/com.knollsoft.RectangleLauncher",
+        "~/Library/Application Support/Rectangle",
+        "~/Library/Caches/com.knollsoft.Rectangle",
+        "~/Library/Containers/com.knollsoft.RectangleLauncher",
+        "~/Library/HTTPStorages/com.knollsoft.Rectangle",
+        "~/Library/Preferences/com.knollsoft.Rectangle.plist",
+        "~/Library/WebKit/com.knollsoft.Rectangle"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "shottr",
+      "bundleIDs": [
+        "cc.ffitch.shottr"
+      ],
+      "appNames": [
+        "Shottr.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/cc.ffitch.shottr",
+        "~/Library/Application Scripts/cc.ffitch.shottr-LaunchAtLoginHelper",
+        "~/Library/Containers/cc.ffitch.shottr",
+        "~/Library/Containers/cc.ffitch.shottr-LaunchAtLoginHelper"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "signal",
+      "bundleIDs": [
+        "org.whispersystems.signal-desktop"
+      ],
+      "appNames": [
+        "Signal.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Signal",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/org.whispersystems.signal-desktop.sfl*",
+        "~/Library/Preferences/org.whispersystems.signal-desktop.helper.plist",
+        "~/Library/Preferences/org.whispersystems.signal-desktop.plist",
+        "~/Library/Saved Application State/org.whispersystems.signal-desktop.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "sketch",
+      "bundleIDs": [
+        "com.bohemiancoding.sketch3",
+        "com.bohemiancoding.sketch3.LSSharedFileList"
+      ],
+      "appNames": [
+        "Sketch.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/bugsnag-shared-com.bohemiancoding.sketch3",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.bohemiancoding.sketch3.sfl*",
+        "~/Library/Application Support/com.bohemiancoding.sketch3",
+        "~/Library/Autosave Information/com.bohemiancoding.sketch3.plist",
+        "~/Library/Caches/bugsnag-shared-com.bohemiancoding.sketch3",
+        "~/Library/Caches/com.bohemiancoding.sketch3",
+        "~/Library/Caches/com.plausiblelabs.crashreporter.data/com.bohemiancoding.sketch3",
+        "~/Library/Cookies/com.bohemiancoding.sketch3.binarycookies",
+        "~/Library/HTTPStorages/com.bohemiancoding.sketch3",
+        "~/Library/HTTPStorages/com.bohemiancoding.sketch3.binarycookies",
+        "~/Library/Logs/com.bohemiancoding.sketch3",
+        "~/Library/Preferences/com.bohemiancoding.sketch3.LSSharedFileList.plist",
+        "~/Library/Preferences/com.bohemiancoding.sketch3.plist",
+        "~/Library/Saved Application State/com.bohemiancoding.sketch3.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "slack",
+      "bundleIDs": [
+        "com.tinyspeck.slackmacgap"
+      ],
+      "appNames": [
+        "Slack.app"
+      ],
+      "trash": [
+        "/Library/Logs/DiagnosticReports/Slack_*",
+        "~/Library/Application Scripts/com.tinyspeck.slackmacgap",
+        "~/Library/Application Support/Slack",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.tinyspeck.slackmacgap.sfl*",
+        "~/Library/Caches/com.tinyspeck.slackmacgap*",
+        "~/Library/Containers/com.tinyspeck.slackmacgap*",
+        "~/Library/Cookies/com.tinyspeck.slackmacgap.binarycookies",
+        "~/Library/Group Containers/*.com.tinyspeck.slackmacgap",
+        "~/Library/Group Containers/*.slack",
+        "~/Library/HTTPStorages/com.tinyspeck.slackmacgap*",
+        "~/Library/Logs/Slack",
+        "~/Library/Preferences/ByHost/com.tinyspeck.slackmacgap.ShipIt.*.plist",
+        "~/Library/Preferences/com.tinyspeck.slackmacgap*",
+        "~/Library/Saved Application State/com.tinyspeck.slackmacgap.savedState",
+        "~/Library/WebKit/com.tinyspeck.slackmacgap"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "sourcetree",
+      "bundleIDs": [
+        "com.torusknot.SourceTreeNotMAS",
+        "com.torusknot.SourceTreeNotMAS.LSSharedFileList"
+      ],
+      "appNames": [
+        "Sourcetree.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/SourceTree",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.torusknot.sourcetreenotmas.sfl*",
+        "~/Library/Caches/com.torusknot.SourceTreeNotMAS",
+        "~/Library/Logs/Sourcetree",
+        "~/Library/Preferences/com.torusknot.SourceTreeNotMAS.LSSharedFileList.plist",
+        "~/Library/Preferences/com.torusknot.SourceTreeNotMAS.plist",
+        "~/Library/Saved Application State/com.torusknot.SourceTreeNotMAS.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "spotify",
+      "bundleIDs": [
+        "com.spotify.client"
+      ],
+      "appNames": [
+        "Spotify.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Spotify",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.spotify.client.startuphelper.sfl*",
+        "~/Library/Caches/com.spotify.client",
+        "~/Library/Caches/com.spotify.client.helper",
+        "~/Library/Cookies/com.spotify.client.binarycookies",
+        "~/Library/HTTPStorages/com.spotify.client",
+        "~/Library/HTTPStorages/com.spotify.client.helper",
+        "~/Library/Logs/Spotify",
+        "~/Library/Preferences/com.spotify.client.helper.plist",
+        "~/Library/Preferences/com.spotify.client.plist",
+        "~/Library/Saved Application State/com.spotify.client.savedState",
+        "~/Library/WebKit/com.spotify.client"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "stats",
+      "bundleIDs": [
+        "eu.exelban.Stats"
+      ],
+      "appNames": [
+        "Stats.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/RP2S87B72W.eu.exelban.Stats.widgets",
+        "~/Library/Application Scripts/eu.exelban.Stats.LaunchAtLogin",
+        "~/Library/Application Scripts/eu.exelban.Stats.Widgets",
+        "~/Library/Application Support/Stats",
+        "~/Library/Caches/eu.exelban.Stats",
+        "~/Library/Containers/eu.exelban.Stats.LaunchAtLogin",
+        "~/Library/Containers/eu.exelban.Stats.Widgets",
+        "~/Library/Cookies/eu.exelban.Stats.binarycookies",
+        "~/Library/Group Containers/RP2S87B72W.eu.exelban.Stats.widgets",
+        "~/Library/Group Containers/eu.exelban.Stats.widgets",
+        "~/Library/HTTPStorages/eu.exelban.Stats",
+        "~/Library/Preferences/eu.exelban.Stats.plist"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "steam",
+      "bundleIDs": [
+        "com.valvesoftware.steam",
+        "com.valvesoftware.steam.helper",
+        "com.valvesoftware.steam.helper.EH"
+      ],
+      "appNames": [
+        "Steam.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Steam",
+        "~/Library/LaunchAgents/com.valvesoftware.steamclean.plist",
+        "~/Library/Preferences/com.valvesoftware.steam.helper.plist",
+        "~/Library/Saved Application State/com.valvesoftware.steam.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "surge",
+      "bundleIDs": [],
+      "appNames": [
+        "Surge.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Surge",
+        "~/Library/Application Support/bugsnag-shared-com.nssurge.surge-mac",
+        "~/Library/Application Support/com.bugsnag.Bugsnag/com.nssurge.surge-mac",
+        "~/Library/Application Support/com.nssurge.surge-mac",
+        "~/Library/Caches/bugsnag-shared-com.nssurge.surge-mac",
+        "~/Library/Caches/com.nssurge.surge-mac*",
+        "~/Library/HTTPStorages/com.nssurge.surge-mac",
+        "~/Library/HTTPStorages/com.nssurge.surge-mac.binarycookies",
+        "~/Library/Logs/Surge",
+        "~/Library/Preferences/com.nssurge.surge*",
+        "~/Library/Saved Application State/com.nssurge.surge*"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "tableplus",
+      "bundleIDs": [
+        "com.tinyapp.TablePlus"
+      ],
+      "appNames": [
+        "TablePlus.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.tinyapp.tableplus.sfl*",
+        "~/Library/Application Support/com.tinyapp.TablePlus",
+        "~/Library/Caches/com.tinyapp.TablePlus",
+        "~/Library/Cookies/com.tinyapp.TablePlus.binarycookies",
+        "~/Library/HTTPStorages/com.tinyapp.TablePlus",
+        "~/Library/Preferences/com.tinyapp.TablePlus.plist",
+        "~/Library/Saved Application State/com.tinyapp.TablePlus.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "tailscale-app",
+      "appNames": [
+        "Tailscale.app"
+      ],
+      "bundleIDs": [
+        "io.tailscale.ipn.macsys"
+      ],
+      "trash": [
+        "/Library/Tailscale",
+        "~/Library/Application Scripts/*.io.tailscale.ipn.macsys",
+        "~/Library/Application Scripts/group.W5364U7YZB.io.tailscale.shared",
+        "~/Library/Application Scripts/io.tailscale.ipn.macsys",
+        "~/Library/Application Scripts/io.tailscale.ipn.macsys.login-item-helper",
+        "~/Library/Application Scripts/io.tailscale.ipn.macsys.share-extension",
+        "~/Library/Application Scripts/io.tailscale.ipn.macsys.widgets",
+        "~/Library/Caches/io.tailscale.ipn.macsys",
+        "~/Library/Containers/Tailscale",
+        "~/Library/Containers/io.tailscale.ipn.macos.network-extension",
+        "~/Library/Containers/io.tailscale.ipn.macsys",
+        "~/Library/Containers/io.tailscale.ipn.macsys.login-item-helper",
+        "~/Library/Containers/io.tailscale.ipn.macsys.share-extension",
+        "~/Library/Containers/io.tailscale.ipn.macsys.widgets",
+        "~/Library/Group Containers/*.io.tailscale.ipn.macsys",
+        "~/Library/Group Containers/group.W5364U7YZB.io.tailscale.shared",
+        "~/Library/HTTPStorages/io.tailscale.ipn.macsys",
+        "~/Library/HTTPStorages/io.tailscale.ipn.macsys.binarycookies",
+        "~/Library/Preferences/io.tailscale.ipn.macsys.plist"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "telegram",
+      "bundleIDs": [
+        "ru.keepcoder.Telegram"
+      ],
+      "appNames": [
+        "Telegram.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/*.ru.keepcoder.Telegram",
+        "~/Library/Application Scripts/*.ru.keepcoder.Telegram.TelegramShare",
+        "~/Library/Application Scripts/ru.keepcoder.Telegram",
+        "~/Library/Application Scripts/ru.keepcoder.Telegram.TelegramShare",
+        "~/Library/Application Support/ru.keepcoder.Telegram",
+        "~/Library/Caches/com.plausiblelabs.crashreporter.data/ru.keepcoder.Telegram",
+        "~/Library/Caches/ru.keepcoder.Telegram",
+        "~/Library/Containers/ru.keepcoder.Telegram",
+        "~/Library/Containers/ru.keepcoder.Telegram.TelegramShare",
+        "~/Library/Cookies/ru.keepcoder.Telegram.binarycookies",
+        "~/Library/Group Containers/*.ru.keepcoder.Telegram",
+        "~/Library/Group Containers/*.ru.keepcoder.Telegram.TelegramShare",
+        "~/Library/HTTPStorages/ru.keepcoder.Telegram",
+        "~/Library/Preferences/ru.keepcoder.Telegram.plist",
+        "~/Library/Saved Application State/ru.keepcoder.Telegram.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "transmission",
+      "bundleIDs": [
+        "org.m0k.transmission",
+        "org.m0k.transmission.LSSharedFileList"
+      ],
+      "appNames": [
+        "Transmission.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Transmission",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/org.m0k.transmission.sfl*",
+        "~/Library/Caches/com.apple.helpd/SDMHelpData/Other/English/HelpSDMIndexFile/Transmission Help*",
+        "~/Library/Caches/com.apple.helpd/SDMHelpData/Other/English/HelpSDMIndexFile/org.m0k.transmission.help",
+        "~/Library/Caches/org.m0k.transmission",
+        "~/Library/Cookies/org.m0k.transmission.binarycookies",
+        "~/Library/Preferences/org.m0k.transmission.LSSharedFileList.plist",
+        "~/Library/Preferences/org.m0k.transmission.plist",
+        "~/Library/Saved Application State/org.m0k.transmission.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "typora",
+      "bundleIDs": [],
+      "appNames": [
+        "Typora.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/Typora",
+        "~/Library/Application Support/abnerworks.Typora",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/abnerworks.typora.sfl*",
+        "~/Library/Caches/abnerworks.Typora",
+        "~/Library/Cookies/abnerworks.Typora.binarycookies",
+        "~/Library/HTTPStorages/abnerworks.Typora",
+        "~/Library/Preferences/abnerworks.Typora.plist",
+        "~/Library/Saved Application State/abnerworks.Typora.savedState",
+        "~/Library/WebKit/abnerworks.Typora"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "visual-studio-code",
+      "bundleIDs": [
+        "com.microsoft.VSCode"
+      ],
+      "appNames": [
+        "Visual Studio Code.app"
+      ],
+      "trash": [
+        "~/.vscode",
+        "~/Library/Application Support/Code",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.microsoft.vscode.sfl*",
+        "~/Library/Caches/com.microsoft.VSCode",
+        "~/Library/Caches/com.microsoft.VSCode.ShipIt",
+        "~/Library/HTTPStorages/com.microsoft.VSCode",
+        "~/Library/Preferences/ByHost/com.microsoft.VSCode.ShipIt.*.plist",
+        "~/Library/Preferences/com.microsoft.VSCode.helper.plist",
+        "~/Library/Preferences/com.microsoft.VSCode.plist",
+        "~/Library/Saved Application State/com.microsoft.VSCode.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "vlc",
+      "bundleIDs": [
+        "org.videolan.vlc"
+      ],
+      "appNames": [
+        "VLC.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/VLC",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/org.videolan.vlc.sfl*",
+        "~/Library/Application Support/org.videolan.vlc",
+        "~/Library/Caches/org.videolan.vlc",
+        "~/Library/HTTPStorages/org.videolan.vlc",
+        "~/Library/Preferences/org.videolan.vlc",
+        "~/Library/Preferences/org.videolan.vlc.plist",
+        "~/Library/Saved Application State/org.videolan.vlc.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "warp",
+      "bundleIDs": [
+        "dev.warp.Warp-Stable"
+      ],
+      "appNames": [
+        "Warp.app"
+      ],
+      "trash": [
+        "~/.warp",
+        "~/Library/Application Scripts/2BBY89MBSN.dev.warp",
+        "~/Library/Application Support/dev.warp.Warp-Stable",
+        "~/Library/Caches/dev.warp.Warp-Stable",
+        "~/Library/Group Containers/2BBY89MBSN.dev.warp",
+        "~/Library/Logs/warp.log*",
+        "~/Library/Preferences/dev.warp.Warp-Stable.plist",
+        "~/Library/Saved Application State/dev.warp.Warp-Stable.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "webstorm",
+      "bundleIDs": [
+        "com.jetbrains.WebStorm"
+      ],
+      "appNames": [
+        "WebStorm.app"
+      ],
+      "trash": [
+        "~/Library/Application Support/JetBrains/WebStorm2026.3",
+        "~/Library/Caches/JetBrains/WebStorm2026.3",
+        "~/Library/Caches/com.apple.nsurlsessiond/Downloads/com.jetbrains.WebStorm",
+        "~/Library/Logs/JetBrains/WebStorm2026.3",
+        "~/Library/Preferences/WebStorm2026.3",
+        "~/Library/Preferences/com.jetbrains.WebStorm.plist",
+        "~/Library/Preferences/jetbrains.webstorm.*.plist",
+        "~/Library/Preferences/webstorm.plist",
+        "~/Library/Saved Application State/com.jetbrains.WebStorm.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "wechat",
+      "bundleIDs": [
+        "com.tencent.xinWeChat"
+      ],
+      "appNames": [
+        "WeChat.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/$(TeamIdentifierPrefix)com.tencent.xinWeChat",
+        "~/Library/Application Scripts/$(TeamIdentifierPrefix)com.tencent.xinWeChat.IPCHelper",
+        "~/Library/Application Scripts/5A4RE8SF68.com.tencent.xinWeChat",
+        "~/Library/Application Scripts/com.tencent.xinWeChat",
+        "~/Library/Application Scripts/com.tencent.xinWeChat.MiniProgram",
+        "~/Library/Application Scripts/com.tencent.xinWeChat.WeChatMacShare",
+        "~/Library/Caches/com.tencent.xinWeChat",
+        "~/Library/Containers/$(TeamIdentifierPrefix)com.tencent.xinWeChat.IPCHelper",
+        "~/Library/Containers/com.tencent.xinWeChat",
+        "~/Library/Containers/com.tencent.xinWeChat.MiniProgram",
+        "~/Library/Containers/com.tencent.xinWeChat.WeChatMacShare",
+        "~/Library/Cookies/com.tencent.xinWeChat.binarycookies",
+        "~/Library/Group Containers/$(TeamIdentifierPrefix)com.tencent.xinWeChat",
+        "~/Library/Group Containers/5A4RE8SF68.com.tencent.xinWeChat",
+        "~/Library/Preferences/com.tencent.xinWeChat.plist",
+        "~/Library/Saved Application State/com.tencent.xinWeChat.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "whatsapp",
+      "bundleIDs": [
+        "net.whatsapp.WhatsApp"
+      ],
+      "appNames": [
+        "WhatsApp.app"
+      ],
+      "trash": [
+        "~/Library/Application Scripts/group.net.whatsapp.WhatsApp.private",
+        "~/Library/Application Scripts/group.net.whatsapp.WhatsApp.shared",
+        "~/Library/Application Scripts/group.net.whatsapp.WhatsAppSMB.shared",
+        "~/Library/Application Scripts/group.net.whatsapp.family",
+        "~/Library/Application Scripts/net.whatsapp.WhatsApp*",
+        "~/Library/Caches/net.whatsapp.WhatsApp",
+        "~/Library/Containers/net.whatsapp.WhatsApp*",
+        "~/Library/Group Containers/group.com.facebook.family",
+        "~/Library/Group Containers/group.net.whatsapp*",
+        "~/Library/Saved Application State/net.whatsapp.WhatsApp.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "wireshark-app",
+      "appNames": [
+        "Wireshark.app"
+      ],
+      "bundleIDs": [
+        "org.wireshark.Wireshark"
+      ],
+      "trash": [
+        "/Library/Application Support/Wireshark",
+        "~/.config/wireshark",
+        "~/Library/Caches/org.wireshark.Wireshark",
+        "~/Library/Cookies/org.wireshark.Wireshark.binarycookies",
+        "~/Library/HTTPStorages/org.wireshark.Wireshark",
+        "~/Library/HTTPStorages/org.wireshark.Wireshark.binarycookies",
+        "~/Library/Preferences/org.wireshark.Wireshark.plist",
+        "~/Library/Saved Application State/org.wireshark.Wireshark.savedState",
+        "~/Library/WebKit/org.wireshark.Wireshark"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "zed",
+      "bundleIDs": [
+        "dev.zed.Zed"
+      ],
+      "appNames": [
+        "Zed.app"
+      ],
+      "trash": [
+        "~/.config/zed",
+        "~/Library/Application Support/Zed",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/dev.zed.zed.sfl*",
+        "~/Library/Caches/Zed",
+        "~/Library/Caches/dev.zed.Zed",
+        "~/Library/HTTPStorages/dev.zed.Zed",
+        "~/Library/Logs/Zed",
+        "~/Library/Preferences/dev.zed.Zed.plist",
+        "~/Library/Saved Application State/dev.zed.Zed.savedState"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    },
+    {
+      "token": "zoom",
+      "bundleIDs": [
+        "us.zoom.xos"
+      ],
+      "appNames": [
+        "zoom.us.app"
+      ],
+      "trash": [
+        "~/.zoomus",
+        "~/Desktop/Zoom",
+        "~/Documents/Zoom",
+        "~/Library/Application Scripts/*.ZoomClient3rd",
+        "~/Library/Application Support/CloudDocs/session/containers/iCloud.us.zoom.videomeetings",
+        "~/Library/Application Support/CloudDocs/session/containers/iCloud.us.zoom.videomeetings.plist",
+        "~/Library/Application Support/CrashReporter/zoom.us*",
+        "~/Library/Application Support/ZoomUpdater",
+        "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/us.zoom*.sfl*",
+        "~/Library/Application Support/zoom.us",
+        "~/Library/Caches/us.zoom.xos",
+        "~/Library/Cookies/us.zoom.xos.binarycookies",
+        "~/Library/Group Containers/*.ZoomClient3rd",
+        "~/Library/HTTPStorages/us.zoom.xos",
+        "~/Library/HTTPStorages/us.zoom.xos.binarycookies",
+        "~/Library/Internet Plug-Ins/ZoomUsPlugIn.plugin",
+        "~/Library/Logs/ZoomPhone",
+        "~/Library/Logs/zoom.us",
+        "~/Library/Logs/zoominstall.log",
+        "~/Library/Preferences/ZoomChat.plist",
+        "~/Library/Preferences/us.zoom.*.plist",
+        "~/Library/Saved Application State/us.zoom.xos.savedState",
+        "~/Library/WebKit/us.zoom.xos"
+      ],
+      "pkgutil": [],
+      "launchctl": []
+    }
+  ]
+}

@@ -87,6 +87,14 @@ struct AppsView: View {
             .toggleStyle(.checkbox)
             .controlSize(.small)
 
+            Toggle(
+                L10n.string("apps.filter.largeUnused"),
+                isOn: Binding(get: { apps.query.largeAndUnusedOnly }, set: { apps.query.largeAndUnusedOnly = $0 })
+            )
+            .toggleStyle(.checkbox)
+            .controlSize(.small)
+            .help(L10n.string("apps.filter.largeUnusedHelp"))
+
             Spacer(minLength: 8)
 
             Button {
@@ -171,7 +179,7 @@ struct AppsView: View {
             Text(L10n.format("apps.status.homebrew", Format.count(all.homebrew)))
             Text(L10n.format("apps.status.unsigned", Format.count(all.unsigned)))
                 .foregroundStyle(all.unsigned > 0 ? Color.orange : Color.secondary)
-            if apps.isLoading && !apps.records.isEmpty {
+            if (apps.isLoading || apps.isEnrichingFootprint) && !apps.records.isEmpty {
                 ProgressView().controlSize(.mini)
             }
         }
@@ -218,7 +226,15 @@ struct AppInspectorView: View {
                     }
                 }
                 .padding(.vertical, 4)
-                row("apps.column.size", Format.bytes(record.sizeBytes), mono: true)
+                row("apps.inspector.footprint", Format.bytes(record.totalSizeBytes), mono: true)
+                row("apps.inspector.bundleSize", Format.bytes(record.sizeBytes), mono: true)
+                if record.associatedCount > 0 {
+                    row(
+                        "apps.inspector.associatedData",
+                        "\(Format.bytes(record.associatedBytes)) · \(L10n.format("apps.inspector.associatedCountValue", Format.count(record.associatedCount)))",
+                        mono: true
+                    )
+                }
                 row("apps.column.publisher", Format.orDash(record.publisher))
             }
             Section(L10n.string("apps.inspector.signing")) {
@@ -231,6 +247,15 @@ struct AppInspectorView: View {
                 row("apps.column.architecture", record.architecture.title)
                 row("apps.column.minOS", Format.orDash(record.minOS), mono: true)
                 row("apps.column.installSource", record.installSource.title)
+                if let token = record.caskToken {
+                    row("apps.inspector.caskToken", token, mono: true)
+                }
+                if !record.pkgReceiptIDs.isEmpty {
+                    row("apps.inspector.pkgReceipts", Format.count(record.pkgReceiptIDs.count), mono: true)
+                }
+                if let uninstaller = record.bundledUninstallerPath {
+                    row("apps.inspector.bundledUninstaller", (uninstaller as NSString).lastPathComponent)
+                }
             }
             Section(L10n.string("apps.inspector.dates")) {
                 row("apps.column.installDate", Format.dateTime(record.installDate), mono: true)
@@ -247,6 +272,21 @@ struct AppInspectorView: View {
                     Button(L10n.string("action.showInSpace")) { model.showInSpace(path: record.path) }
                 }
                 .controlSize(.small)
+                if model.apps.canCheck(record) {
+                    HStack {
+                        Button(role: .destructive) {
+                            model.apps.beginUninstall(for: record)
+                        } label: {
+                            Label(L10n.string("apps.action.uninstall"), systemImage: "trash")
+                        }
+                        if let uninstaller = record.bundledUninstallerPath {
+                            Button(L10n.string("apps.action.openUninstaller")) {
+                                _ = model.apps.uninstallService.launchBundledUninstaller(at: uninstaller)
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                }
             }
         }
         .formStyle(.grouped)

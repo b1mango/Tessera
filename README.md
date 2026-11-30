@@ -51,11 +51,11 @@ just bench ~/code     # 运行扫描基准测试
 | `core/crates/tessera-bench` | 命令行扫描与布局基准工具 |
 | `mac/Sources/CTesseraCore` | Rust 静态库与 C FFI 桥接模块 |
 | `mac/Sources/Tessera` | SwiftUI + AppKit + Metal 原生界面；所有破坏性操作统一收口于 `Services/TrashService.swift` |
-| `rules/` | TOML 格式「值得一看」清理建议规则 |
+| `rules/` | TOML「值得一看」规则、Homebrew Cask `zap` 规则快照与更新脚本（BSD-2-Clause） |
 | `scripts/` | 本地签名证书与 `.app` 组装脚本 |
 
 ## License
 
-本项目采用 [MIT License](LICENSE) 开源。
+本项目采用 [MIT License](LICENSE) 开源；内置的 Homebrew Cask `zap` 规则快照遵循 [BSD-2-Clause](rules/THIRD_PARTY_LICENSES.md)。
 
 参考项目：[tobi/disktree](https://github.com/tobi/disktree)（MIT）、[Bulk Crap Uninstaller](https://github.com/BCUninstaller/Bulk-Crap-Uninstaller)（Apache-2.0）、[Homebrew/homebrew-cask](https://github.com/Homebrew/homebrew-cask)（BSD-2-Clause）。

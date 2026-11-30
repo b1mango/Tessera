@@ -264,6 +264,7 @@ final class AppsTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDe
             add(L10n.string("action.copyPath"), #selector(copyPath(_:)), record, to: menu)
             if model.canCheck(record) {
                 menu.addItem(.separator())
+                add(L10n.string("apps.action.uninstall"), #selector(uninstallApp(_:)), record, to: menu)
                 add(
                     L10n.string(model.isChecked(record) ? "apps.check.menu.off" : "apps.check.menu.on"),
                     #selector(toggleCheck(_:)), record, to: menu)
@@ -317,6 +318,10 @@ final class AppsTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDe
 
     @objc private func toggleCheck(_ sender: NSMenuItem) {
         if let record = record(from: sender) { model.toggleChecked(record) }
+    }
+
+    @objc private func uninstallApp(_ sender: NSMenuItem) {
+        if let record = record(from: sender) { model.beginUninstall(for: record) }
     }
 
     @objc private func doubleClicked(_ sender: Any?) {

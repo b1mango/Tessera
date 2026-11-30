@@ -3,7 +3,7 @@ import Foundation
 /// Every column of the applications table. `name` cannot be hidden.
 enum AppColumn: String, CaseIterable, Sendable, Identifiable {
     case name, size, version, publisher, certificate, installDate, installPath
-    case lastUsed, installSource, teamID, bundleID, architecture, modifiedDate, minOS
+    case associatedSize, associatedCount, lastUsed, installSource, teamID, bundleID, architecture, modifiedDate, minOS
 
     var id: String { rawValue }
     var title: String { L10n.string("apps.column.\(rawValue)") }
@@ -17,7 +17,9 @@ enum AppColumn: String, CaseIterable, Sendable, Identifiable {
     var defaultWidth: CGFloat {
         switch self {
         case .name: 230
-        case .size: 84
+        case .size: 88
+        case .associatedSize: 88
+        case .associatedCount: 74
         case .version: 110
         case .publisher: 160
         case .certificate: 110
@@ -36,18 +38,25 @@ enum AppColumn: String, CaseIterable, Sendable, Identifiable {
     /// First click sorts sizes and dates descending, text ascending.
     var prefersDescending: Bool {
         switch self {
-        case .size, .installDate, .modifiedDate, .lastUsed: true
+        case .size, .associatedSize, .associatedCount, .installDate, .modifiedDate, .lastUsed: true
         default: false
         }
     }
 
-    var isNumeric: Bool { self == .size }
+    var isNumeric: Bool {
+        switch self {
+        case .size, .associatedSize, .associatedCount: true
+        default: false
+        }
+    }
 
     /// Text shown in a cell.
     func text(for record: AppRecord) -> String {
         switch self {
         case .name: record.name
-        case .size: Format.bytes(record.sizeBytes)
+        case .size: Format.bytes(record.totalSizeBytes)
+        case .associatedSize: record.associatedBytes > 0 ? Format.bytes(record.associatedBytes) : "—"
+        case .associatedCount: record.associatedCount > 0 ? Format.count(record.associatedCount) : "—"
         case .version: Format.orDash(record.version)
         case .publisher: Format.orDash(record.publisher)
         case .certificate: record.certificateSummary
@@ -75,7 +84,9 @@ enum AppColumn: String, CaseIterable, Sendable, Identifiable {
         let primary: ComparisonResult =
             switch self {
             case .name: text(a.name, b.name)
-            case .size: value(a.sizeBytes, b.sizeBytes)
+            case .size: value(a.totalSizeBytes, b.totalSizeBytes)
+            case .associatedSize: value(a.associatedBytes, b.associatedBytes)
+            case .associatedCount: value(a.associatedCount, b.associatedCount)
             case .version: text(a.version, b.version)
             case .publisher: text(a.publisher, b.publisher)
             case .certificate: value(a.signingKind, b.signingKind)
@@ -127,7 +138,7 @@ struct AppColumnSettings: Equatable, Sendable {
 
 /// Quick filters in the applications header.
 enum AppSourceFilter: String, CaseIterable, Sendable, Identifiable {
-    case all, thirdParty, apple, appStore, homebrew, unsigned
+    case all, thirdParty, apple, appStore, homebrew, pkg, unsigned
 
     var id: String { rawValue }
     var title: String { L10n.string("apps.filter.\(rawValue)") }
@@ -139,6 +150,7 @@ enum AppSourceFilter: String, CaseIterable, Sendable, Identifiable {
         case .apple: record.isApple
         case .appStore: record.installSource == .appStore
         case .homebrew: record.installSource == .homebrew
+        case .pkg: record.installSource == .pkg
         case .unsigned: record.signingKind == .unsigned || record.signingKind == .adHoc
         }
     }
@@ -150,14 +162,50 @@ struct AppQuery: Equatable, Sendable {
     var source: AppSourceFilter = .all
     var sortColumn: AppColumn = .size
     var ascending = false
+    /// When enabled, keeps third-party apps not used in 30+ days (or never used)
+    /// and ranks large, long-unused apps first.
+    var largeAndUnusedOnly = false
 
-    func apply(_ records: [AppRecord]) -> [AppRecord] {
+    static let unusedThresholdSeconds: TimeInterval = 30 * 24 * 60 * 60
+
+    func apply(_ records: [AppRecord], now: Date = Date()) -> [AppRecord] {
         let tokens = Self.tokens(searchText)
-        let filtered = records.filter { source.includes($0) && Self.matches(tokens, $0) }
+        let cutoff = now.addingTimeInterval(-Self.unusedThresholdSeconds)
+        let filtered = records.filter { record in
+            guard source.includes(record), Self.matches(tokens, record) else { return false }
+            if largeAndUnusedOnly {
+                guard !record.isApple else { return false }
+                if let lastUsed = record.lastUsedDate, lastUsed > cutoff { return false }
+            }
+            return true
+        }
+        if largeAndUnusedOnly {
+            return filtered.sorted { a, b in
+                let scoreA = Self.largeUnusedScore(a, now: now)
+                let scoreB = Self.largeUnusedScore(b, now: now)
+                if scoreA != scoreB { return scoreA > scoreB }
+                if a.totalSizeBytes != b.totalSizeBytes { return a.totalSizeBytes > b.totalSizeBytes }
+                return a.name.localizedStandardCompare(b.name) == .orderedAscending
+            }
+        }
         return filtered.sorted { a, b in
             let order = sortColumn.compare(a, b)
             return ascending ? order == .orderedAscending : order == .orderedDescending
         }
+    }
+
+    /// Combines real disk footprint with dormancy age (unused days, capped at 365;
+    /// never-used apps receive a slight dormancy multiplier) so «large & unused»
+    /// apps naturally surface at the top.
+    static func largeUnusedScore(_ record: AppRecord, now: Date) -> Double {
+        let sizeMB = Double(record.totalSizeBytes) / 1_000_000.0
+        let ageDays: Double
+        if let lastUsed = record.lastUsedDate {
+            ageDays = min(365.0, max(30.0, now.timeIntervalSince(lastUsed) / 86_400.0))
+        } else {
+            ageDays = 400.0
+        }
+        return sizeMB * (1.0 + ageDays / 90.0)
     }
 
     static func tokens(_ text: String) -> [String] {
@@ -171,7 +219,7 @@ struct AppQuery: Equatable, Sendable {
         let name = normalize(record.name)
         let fields = [
             name, normalize(record.publisher), normalize(record.certificate), normalize(record.signingKind.title),
-            normalize(record.bundleID), normalize(record.path),
+            normalize(record.bundleID), normalize(record.path), normalize(record.caskToken ?? ""),
         ]
         return tokens.allSatisfy { token in
             fields.contains { $0.contains(token) } || (token.count >= 2 && isSubsequence(token, of: name))
@@ -197,6 +245,7 @@ struct AppQuery: Equatable, Sendable {
 struct AppInventorySummary: Equatable, Sendable {
     var count = 0
     var totalBytes: UInt64 = 0
+    var associatedBytes: UInt64 = 0
     var thirdParty = 0
     var unsigned = 0
     var homebrew = 0
@@ -204,7 +253,8 @@ struct AppInventorySummary: Equatable, Sendable {
     init(_ records: [AppRecord] = []) {
         count = records.count
         for record in records {
-            totalBytes &+= record.sizeBytes
+            totalBytes &+= record.totalSizeBytes
+            associatedBytes &+= record.associatedBytes
             if !record.isApple { thirdParty += 1 }
             if record.signingKind == .unsigned || record.signingKind == .adHoc { unsigned += 1 }
             if record.installSource == .homebrew { homebrew += 1 }

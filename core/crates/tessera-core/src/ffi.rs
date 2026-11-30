@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    Layout, LayoutOptions, Tree, cache,
+    Layout, LayoutOptions, NodeKind, Tree, TreeBuilder, cache,
     scan::{self, ScanOptions, ScanSession},
     watch::{ChangeSet, Watcher},
 };
@@ -40,6 +40,7 @@ struct ViewKey(u32, u32, u32, u16, u32);
 
 pub struct TsTree(Arc<Tree>, Mutex<Option<(ViewKey, Arc<Layout>)>>);
 pub struct TsLayout(Arc<Layout>);
+pub struct TsTreeBuilder(TreeBuilder);
 
 // This module is private to Rust consumers. The C API requires live handles
 // from this library and uses the ts_ prefix for its exported symbols.
@@ -52,6 +53,98 @@ pub extern "C" fn ts_abi_version() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_tree_demo_create() -> *mut TsTree {
     tree_handle(Arc::new(Tree::demo()))
+}
+
+/// Starts building a custom tree with root node 0. Consume with
+/// `ts_tree_builder_finish` or release with `ts_tree_builder_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_tree_builder_new(
+    root_path: *const c_char,
+    root_name: *const c_char,
+) -> *mut TsTreeBuilder {
+    // SAFETY: Non-null pointers are NUL-terminated UTF-8 strings valid for this call.
+    let Some(path) = (unsafe { c_path(root_path) }) else {
+        return ptr::null_mut();
+    };
+    if root_name.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: Caller guarantees NUL-terminated UTF-8 string valid for this call.
+    let Ok(name) = (unsafe { CStr::from_ptr(root_name) }).to_str() else {
+        return ptr::null_mut();
+    };
+    match TreeBuilder::new(path.to_path_buf(), name) {
+        Ok(builder) => Box::into_raw(Box::new(TsTreeBuilder(builder))),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Appends one child node to `parent` and returns its node ID, or `UINT32_MAX`
+/// on invalid arguments.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_tree_builder_add_node(
+    builder: *mut TsTreeBuilder,
+    parent: u32,
+    name: *const c_char,
+    alloc_size: u64,
+    logical_size: u64,
+    file_count: u32,
+    mtime: u32,
+    is_dir: bool,
+    category: u8,
+    cleanable: bool,
+) -> u32 {
+    // SAFETY: A non-null builder is a live handle with exclusive caller access.
+    let Some(builder) = (unsafe { builder.as_mut() }) else {
+        return u32::MAX;
+    };
+    if name.is_null() {
+        return u32::MAX;
+    }
+    // SAFETY: Caller guarantees NUL-terminated UTF-8 string valid for this call.
+    let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+        return u32::MAX;
+    };
+    let kind = if is_dir {
+        NodeKind::Directory
+    } else {
+        NodeKind::File
+    };
+    builder
+        .0
+        .add_node(
+            parent,
+            name,
+            alloc_size,
+            logical_size,
+            file_count,
+            mtime,
+            kind,
+            category,
+            cleanable,
+        )
+        .unwrap_or(u32::MAX)
+}
+
+/// Finalizes and consumes the builder, returning an immutable `TsTree` (release
+/// with `ts_tree_free`). Do not call `ts_tree_builder_free` afterwards.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_tree_builder_finish(builder: *mut TsTreeBuilder) -> *mut TsTree {
+    if builder.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: The caller transfers ownership of the Box pointer exactly once.
+    let builder = unsafe { Box::from_raw(builder) };
+    tree_handle(Arc::new(builder.0.finish()))
+}
+
+/// Releases an unfinished builder, once. NULL is allowed.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_tree_builder_free(builder: *mut TsTreeBuilder) {
+    if !builder.is_null() {
+        // SAFETY: The caller transfers ownership of the Box pointer exactly once.
+        unsafe { drop(Box::from_raw(builder)) };
+    }
 }
 
 /// Returns the number of nodes, or 0 for NULL. A non-NULL tree must be live.
@@ -831,6 +924,78 @@ mod tests {
             assert!(ts_layout_compute(tree, 0, invalid, 600.0).is_null());
             assert!(ts_layout_compute(tree, 0, 800.0, invalid).is_null());
         }
+        ts_tree_free(tree);
+    }
+
+    #[test]
+    fn ffi_tree_builder_constructs_and_rejects_invalid_inputs() {
+        assert!(ts_tree_builder_new(ptr::null(), c"Apps".as_ptr()).is_null());
+        assert!(ts_tree_builder_new(c"/Applications".as_ptr(), ptr::null()).is_null());
+        assert!(ts_tree_builder_finish(ptr::null_mut()).is_null());
+        ts_tree_builder_free(ptr::null_mut());
+
+        let aborted = ts_tree_builder_new(c"/Applications".as_ptr(), c"Apps".as_ptr());
+        assert!(!aborted.is_null());
+        ts_tree_builder_free(aborted);
+
+        let builder = ts_tree_builder_new(c"/Applications".as_ptr(), c"Apps".as_ptr());
+        assert!(!builder.is_null());
+        assert_eq!(
+            ts_tree_builder_add_node(builder, 0, ptr::null(), 10, 10, 1, 0, false, 4, false),
+            u32::MAX
+        );
+        let app =
+            ts_tree_builder_add_node(builder, 0, c"Code".as_ptr(), 0, 0, 0, 0, true, 4, false);
+        assert_eq!(app, 1);
+        let bundle = ts_tree_builder_add_node(
+            builder,
+            app,
+            c"Code.app".as_ptr(),
+            2048,
+            2048,
+            1,
+            0,
+            false,
+            4,
+            false,
+        );
+        assert_eq!(bundle, 2);
+        let cache = ts_tree_builder_add_node(
+            builder,
+            app,
+            c"Caches".as_ptr(),
+            1024,
+            1024,
+            1,
+            0,
+            false,
+            2,
+            true,
+        );
+        assert_eq!(cache, 3);
+        // Adding a child to a non-directory fails cleanly.
+        assert_eq!(
+            ts_tree_builder_add_node(
+                builder,
+                bundle,
+                c"Bad".as_ptr(),
+                1,
+                1,
+                1,
+                0,
+                false,
+                0,
+                false
+            ),
+            u32::MAX
+        );
+
+        let tree = ts_tree_builder_finish(builder);
+        assert!(!tree.is_null());
+        assert_eq!(ts_tree_node_count(tree), 4);
+        let layout = ts_layout_compute(tree, 0, 800.0, 600.0);
+        assert!(!layout.is_null());
+        ts_layout_free(layout);
         ts_tree_free(tree);
     }
 }

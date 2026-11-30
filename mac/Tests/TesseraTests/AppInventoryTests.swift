@@ -197,7 +197,7 @@ struct AppQueryTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        #expect(AppColumn.allCases.count == 14)
+        #expect(AppColumn.allCases.count == 16)
         #expect(AppColumn.defaultVisible.count == 7)
         var settings = AppColumnSettings.load(from: defaults)
         #expect(settings.visible == AppColumn.defaultVisible)

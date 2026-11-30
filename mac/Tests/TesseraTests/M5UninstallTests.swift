@@ -1,0 +1,491 @@
+import Foundation
+import Testing
+
+@testable import Tessera
+
+@Suite("M5 inventory, leftovers and audited uninstall")
+struct M5UninstallTests {
+    private func record(_ url: URL, name: String = "Example", bundleID: String = "com.vendor.example",
+        teamID: String = "EXAMPLE123", receipts: [String] = []) -> AppRecord
+    {
+        AppRecord(path: url.path, name: name, sizeBytes: 1_024, version: "1", bundleID: bundleID,
+            minOS: "", publisher: "Vendor Ltd", certificate: "", signingKind: .unsigned, teamID: teamID,
+            installDate: nil, modifiedDate: nil, lastUsedDate: nil, installSource: .manual,
+            architecture: .unknown, isSystemLocation: false, pkgReceiptIDs: receipts)
+    }
+
+    private func writePlist(_ plist: [String: Any], to url: URL) throws {
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0).write(to: url)
+    }
+
+    @Test func bundledSnapshotAndSafeGlobs() throws {
+        let catalog = ZapRuleCatalog.bundled
+        #expect(catalog.schemaVersion == 1)
+        #expect(catalog.rules.count >= 60)
+        #expect(Set(catalog.rules.map(\.token)).count == catalog.rules.count)
+        #expect(catalog.rules.contains { $0.token == "visual-studio-code" && $0.trash.contains("~/Library/Application Support/Code") })
+        #expect(throws: DecodingError.self) {
+            try ZapRuleCatalog(data: Data(#"{"schemaVersion":2,"source":"Homebrew/homebrew-cask","license":"BSD-2-Clause","rules":[]}"#.utf8))
+        }
+        let tree = try TemporaryTree()
+        let home = tree.canonicalPath
+        let result = try tree.file("Library/Preferences/ByHost/com.vendor.example.abc.plist", bytes: 24)
+        let outside = try tree.file("Private/com.vendor.example.plist", bytes: 100)
+        let fm = FileManager.default
+        try fm.createSymbolicLink(at: tree.url.appendingPathComponent("Library/Preferences/Outbound"),
+            withDestinationURL: outside.deletingLastPathComponent())
+        func expand(_ raw: String) -> [String] { ZapRuleCatalog.expandedPaths(for: raw, home: home) }
+        #expect(expand("~/Library/Preferences/ByHost/com.vendor.example.*.plist") == [result.resolvingSymlinksInPath().path])
+        #expect(expand("~/Library/Preferences/ByHost/com.vendor.example.???.plist").count == 1)
+        #expect(expand("~/Library/Preferences/../Preferences/ByHost/com.vendor.example.abc.plist").isEmpty)
+        #expect(expand("~/Library/Preferences/ByHost").isEmpty)
+        #expect(expand("~/Library/Preferences/Outbound/*.plist").isEmpty)
+        #expect(expand("~/Library/Preferences/*").isEmpty)
+        try fm.createSymbolicLink(at: tree.url.appendingPathComponent("Library/Caches"),
+            withDestinationURL: outside.deletingLastPathComponent())
+        #expect(expand("~/Library/Caches/com.vendor.*.plist").isEmpty)
+        #expect(expand("~/Library/Caches/com.vendor.example.plist").isEmpty)
+        #expect(expand("~/Library/Preferences/**/com.vendor.example.abc.plist").isEmpty)
+        #expect(expand("~/Private/*.plist").isEmpty)
+        #expect(expand("/System/Applications/Safari.app").isEmpty)
+    }
+
+    @Test func protectsLibraryAndReceiptRoots() throws {
+        let tree = try TemporaryTree()
+        let home = tree.canonicalPath
+        let app = URL(fileURLWithPath: "/Applications/ExampleTessera.app")
+        for path in [home + "/Library/Application Support", home + "/Library/Caches", home + "/Library/Preferences/ByHost",
+            home + "/Library/Group Containers", "/Library/LaunchAgents", "/Library/PrivilegedHelperTools", "/var/db/receipts",
+            "/private/var/db/receipts", "/var/db", "/private/var/db"]
+        {
+            #expect(TrashService.rejection(for: URL(fileURLWithPath: path), home: home, selfBundle: app) != nil, "\(path)")
+            #expect(TrashService.rejection(for: URL(fileURLWithPath: path + "/com.vendor.example.plist"),
+                home: home, selfBundle: app) == nil, "\(path)")
+        }
+        let file = try tree.file("Library/Application Support/com.vendor.example/config.json", bytes: 8)
+        let alias = tree.url.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: file.deletingLastPathComponent().deletingLastPathComponent())
+        let viaAlias = alias.appendingPathComponent("com.vendor.example/config.json")
+        #expect(TrashService.rejection(for: viaAlias, home: home, selfBundle: app) == nil)
+    }
+
+    @Test func receiptIndexMatchesBinaryPlistsAndBOMsInInventory() async throws {
+        let tree = try TemporaryTree()
+        let receipts = tree.url.appendingPathComponent("receipts")
+        let apps = tree.url.appendingPathComponent("Applications")
+        let mainPlist = try tree.file("Applications/Example.app/Contents/Info.plist", bytes: 0)
+        try writePlist(["CFBundleIdentifier": "com.vendor.example"], to: mainPlist)
+        let app = mainPlist.deletingLastPathComponent().deletingLastPathComponent()
+        let receipt = try tree.file("receipts/com.vendor.example.plist", bytes: 0)
+        try writePlist(["PackageIdentifier": "com.vendor.example", "PackageFileName": "Other.pkg",
+            "InstallPrefixPath": apps.path], to: receipt)
+        let nameReceipt = try tree.file("receipts/com.vendor.name.plist", bytes: 0)
+        try writePlist(["PackageIdentifier": "com.vendor.name", "PackageFileName": "Example.pkg",
+            "InstallPrefixPath": String(apps.path.dropFirst())], to: nameReceipt)
+        let falseReceipt = try tree.file("receipts/com.vendor.elsewhere.plist", bytes: 0)
+        try writePlist(["PackageIdentifier": "com.vendor.elsewhere", "PackageFileName": "Example.pkg",
+            "InstallPrefixPath": "/tmp/Applications"], to: falseReceipt)
+        let bomReceipt = try tree.file("receipts/com.vendor.payload.plist", bytes: 0)
+        try writePlist(["PackageIdentifier": "com.vendor.payload", "PackageFileName": "Installer.pkg",
+            "InstallPrefixPath": apps.path], to: bomReceipt)
+        try tree.file("payload/Example.app/Contents/Info.plist", bytes: 32)
+        let bom = try AppReceiptService.run("/usr/bin/mkbom", [tree.url.appendingPathComponent("payload").path,
+            receipts.appendingPathComponent("com.vendor.payload.bom").path])
+        try #require(bom.status == 0, "\(bom.error)")
+        let expected = ["com.vendor.example", "com.vendor.name", "com.vendor.payload"]
+        let index = PkgReceiptIndex(directory: receipts, appURLs: [app])
+        #expect(index.receiptIDs(for: app, bundleID: "com.vendor.example") == expected)
+        let scanned = await AppInventoryService().scan(options: .init(roots: [apps], caskrooms: [], receiptsRoot: receipts,
+            hasFullDiskAccess: true))
+        let scannedApp = try #require(scanned.first)
+        #expect(scannedApp.installSource == .pkg)
+        #expect(scannedApp.pkgReceiptIDs == expected)
+    }
+
+    @Test func caskMetadataMapsTargetsAndCanonicalPaths() throws {
+        let tree = try TemporaryTree()
+        let json = try tree.file("Caskroom/firefox/.metadata/123/abc/Casks/firefox.json", bytes: 0)
+        try Data(#"{"artifacts":[{"app":["Mozilla Firefox.app"],"target":"/Applications/Firefox.app"},{"uninstall":[{"delete":"Unrelated.app"}]}]}"#.utf8).write(to: json)
+        let rb = try tree.file("Caskroom/old-cask/.metadata/123/abc/Casks/old-cask.rb", bytes: 0)
+        try Data("  app 'Old Name.app', target: 'Renamed.app'\n".utf8).write(to: rb)
+        let staged = try tree.file("Caskroom/orbstack/1/OrbStack.app/Contents/Info.plist", bytes: 0)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let link = tree.url.appendingPathComponent("Different Name.app")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: staged)
+        let room = tree.url.appendingPathComponent("Caskroom")
+        let casks = HomebrewCaskInfo(caskrooms: [room])
+        #expect(casks.token(for: URL(fileURLWithPath: "/Applications/Firefox.app")) == "firefox")
+        #expect(casks.token(for: URL(fileURLWithPath: "/Applications/Renamed.app")) == "old-cask")
+        #expect(casks.token(for: link) == "orbstack")
+        #expect(casks.token(for: URL(fileURLWithPath: "/Applications/Unrelated.app")) == nil)
+        #expect(AppInventoryService.homebrewCaskApps(caskrooms: [room]) == ["Firefox.app", "OrbStack.app", "Renamed.app"])
+    }
+
+    @Test func detectsOnlyBundledOrVendorSiblingUninstallers() throws {
+        let tree = try TemporaryTree()
+        let root = tree.url.appendingPathComponent("Applications")
+        let bundled = try tree.file("Applications/Example.app/Contents/Resources/Example Uninstall.command", bytes: 10)
+        let app = root.appendingPathComponent("Example.app")
+        #expect(AppReceiptService.bundledUninstaller(for: app, applicationsRoot: root) == bundled.resolvingSymlinksInPath().path)
+        let sibling = try tree.file("Applications/Vendor/Uninstall Example.app/Contents/Info.plist", bytes: 10)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let other = try tree.file("Applications/Vendor/Other.app/Contents/Info.plist", bytes: 10)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        #expect(AppReceiptService.bundledUninstaller(for: other, applicationsRoot: root) == sibling.resolvingSymlinksInPath().path)
+        try tree.file("Applications/Uninstall Someone Else.app/Contents/Info.plist", bytes: 10)
+        let direct = root.appendingPathComponent("Direct.app")
+        let contents = direct.appendingPathComponent("Contents/MacOS")
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: contents.appendingPathComponent("Uninstall Fake.app"), withDestinationURL: sibling)
+        #expect(AppReceiptService.bundledUninstaller(for: direct, applicationsRoot: root) == nil)
+    }
+
+    @Test func detectsAllConfidenceLevelsAndDowngradesTeamAndVendorZapPaths() throws {
+        let tree = try TemporaryTree()
+        let catalog = ZapRuleCatalog(rules: [.init(token: "example", bundleIDs: ["com.vendor.example"], appNames: ["Example.app"],
+            trash: ["~/Library/WebKit/zap-only", "~/Library/Group Containers/EXAMPLE123.*", "~/Library/Application Support/Vendor"],
+            pkgutil: [], launchctl: [])])
+        let service = AppLeftoverService(home: tree.canonicalPath, systemLibraryRoot: tree.canonicalPath + "/SystemLibrary",
+            zapCatalog: catalog, auditLogURL: nil)
+        let app = record(tree.url.appendingPathComponent("Example.app"))
+        for path in ["Preferences/com.vendor.example.plist", "Saved Application State/com.vendor.example.savedState",
+            "Cookies/com.vendor.example.binarycookies", "Preferences/ByHost/com.vendor.example.84E7A722-2B52-4FFE-8270-8F5D7E95534B.plist",
+            "Group Containers/group.com.vendor.example/prefs", "Application Support/EX-AM-ple/preferences",
+            "Caches/Example Helper/cache", "WebKit/zap-only/data", "Group Containers/EXAMPLE123.shared/prefs",
+            "Application Support/Vendor/data"] { try tree.file("Library/" + path, bytes: 16_384) }
+        try tree.file("SystemLibrary/LaunchDaemons/com.vendor.example.plist", bytes: 1)
+        let footprint = service.scanFootprint(for: app, allApps: [app])
+        let plan = service.buildUninstallPlan(for: app, allApps: [app], includeReceiptFiles: false)
+        #expect(plan.matchedZapRule)
+        #expect(footprint.items == plan.leftovers)
+        #expect(footprint.associatedCount == plan.leftovers.count)
+        #expect(footprint.associatedBytes == plan.leftovers.reduce(0) { $0 + $1.sizeBytes })
+        #expect(footprint.highConfidenceCount == plan.leftovers.filter(\.defaultSelected).count)
+        #expect(footprint.highConfidenceBytes > 0)
+        #expect(catalog.rule(for: record(app.url, bundleID: "com.unrelated.example")) == nil)
+        let same = try #require(plan.leftovers.first { $0.name == "com.vendor.example.plist" && $0.kind == .preferences })
+        #expect(same.confidence == .high && same.defaultSelected && same.sizeBytes > 0)
+        #expect(plan.leftovers.filter { $0.kind == .preferences && $0.defaultSelected }.count == 2)
+        #expect(plan.leftovers.contains { $0.name == "EX-AM-ple" && $0.confidence == .medium && !$0.defaultSelected })
+        #expect(plan.leftovers.contains { $0.name == "Example Helper" && $0.confidence == .low })
+        #expect(plan.leftovers.contains { $0.name == "zap-only" && $0.kind == .zapRule && $0.defaultSelected })
+        #expect(plan.leftovers.contains { $0.name == "EXAMPLE123.shared" && $0.reasonKey == "leftover.reason.teamID" && $0.defaultSelected })
+        #expect(plan.leftovers.contains { $0.kind == .launchDaemon && $0.defaultSelected })
+        let teammate = record(tree.url.appendingPathComponent("Sibling.app"), name: "Teammate", bundleID: "com.vendor.sibling")
+        let shared = service.scanFootprint(for: app, allApps: [app, teammate])
+        for name in ["EXAMPLE123.shared", "Vendor"] {
+            let item = try #require(shared.items.first { $0.name == name })
+            #expect(item.confidence == .low && !item.defaultSelected)
+            #expect(item.reasonKey == "leftover.reason.sharedTeam")
+            #expect(item.reasonDetail == "Teammate")
+        }
+        #expect(shared.items.first { $0.name == "zap-only" }?.confidence == .high)
+    }
+
+    @Test func filtersOwnBundleAuditLogContainersAndNestedZapEntries() throws {
+        let tree = try TemporaryTree()
+        let ownBundle = try tree.file("Library/Application Support/Tessera.app/Contents/Info.plist", bytes: 16)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let auditLog = try tree.file("Library/Logs/Tessera/operations.jsonl", bytes: 64)
+        let keep = try tree.file("Library/Caches/example/nested/data", bytes: 32)
+        try FileManager.default.createSymbolicLink(at: keep.deletingLastPathComponent().appendingPathComponent("outside"),
+            withDestinationURL: auditLog)
+        let systemRoot = tree.url.appendingPathComponent("SystemLibrary")
+        try tree.file("SystemLibrary/LaunchAgents/other.plist", bytes: 16)
+        let catalog = ZapRuleCatalog(rules: [.init(token: "example", bundleIDs: ["com.vendor.example"], appNames: [],
+            trash: ["~/Library/Application Support", "~/Library/Application Support/Tessera.app",
+                "~/Library/Application Support/Tessera.app/Contents/Info.plist", "~/Library/Logs/Tessera",
+                "~/Library/Logs/Tessera/operations.jsonl", "~/Library/Caches/example", "~/Library/Caches/example/nested/data",
+                "/Library/LaunchAgents"], pkgutil: [], launchctl: [])])
+        let service = AppLeftoverService(home: tree.canonicalPath, systemLibraryRoot: systemRoot.path, zapCatalog: catalog,
+            selfBundle: ownBundle, auditLogURL: auditLog)
+        let app = record(tree.url.appendingPathComponent("Example.app"))
+        let items = service.scanFootprint(for: app, allApps: [app]).items
+        #expect(items.map(\.name) == ["example"])
+        #expect(items.first?.confidence == .high)
+        #expect(items.first?.sizeBytes == AppInventoryService.allocatedSize(of: keep) +
+            AppInventoryService.allocatedSize(of: keep.deletingLastPathComponent().appendingPathComponent("outside")))
+    }
+
+    @Test func packageFilesAreOnDemandAndSharedReceiptsAreExcludedFromForget() throws {
+        let tree = try TemporaryTree()
+        let receiptID = "com.vendor.example"
+        let receipt = try tree.file("receipts/\(receiptID).plist", bytes: 1)
+        try tree.file("receipts/\(receiptID).bom", bytes: 1)
+        let payload = try tree.file("Library/Application Support/Package/data.bin", bytes: 4096)
+        let audit = try tree.file("Library/Application Support/Package/operations.jsonl", bytes: 32)
+        let inventory = try PropertyListSerialization.data(fromPropertyList: ["pkgid": receiptID, "volume": "/",
+            "install-location": String(tree.canonicalPath.dropFirst())], format: .xml, options: 0)
+        let service = AppLeftoverService(home: tree.canonicalPath, systemLibraryRoot: tree.canonicalPath + "/SystemLibrary",
+            receiptsRoot: receipt.deletingLastPathComponent().path, zapCatalog: .init(rules: []), auditLogURL: audit,
+            receiptRunner: { executable, args in
+                #expect(executable == "/usr/sbin/pkgutil")
+                #expect(args.last == receiptID)
+                switch args.first {
+                case "--pkg-info-plist": return .init(status: 0, output: inventory, error: "")
+                case "--files":
+                    let paths = "Library/Application Support/Package\nLibrary/Application Support/Package/data.bin\n"
+                        + "Library/Application Support/Package/operations.jsonl\n../../etc/passwd\n/etc/passwd\n"
+                    return .init(status: 0, output: Data(paths.utf8), error: "")
+                default:
+                    Issue.record("Unexpected arguments: \(args)")
+                    return .init(status: 1, output: Data(), error: "")
+                }
+            })
+        let app = record(tree.url.appendingPathComponent("Example.app"), receipts: [receiptID, "../receipt"])
+        var footprintOnly = service
+        footprintOnly.receiptRunner = { _, _ in
+            Issue.record("Footprint scan called pkgutil")
+            return .init(status: 1, output: Data(), error: "")
+        }
+        #expect(footprintOnly.scanFootprint(for: app, allApps: [app]).items.allSatisfy { $0.kind == .pkgReceipt && $0.defaultSelected })
+        let plan = service.buildUninstallPlan(for: app, allApps: [app])
+        #expect(plan.pkgReceiptIDs == [receiptID])
+        #expect(plan.leftovers.filter { $0.kind != .pkgReceipt }.map(\.path) == [payload.resolvingSymlinksInPath().path])
+        let sibling = record(tree.url.appendingPathComponent("Other.app"), name: "Other", receipts: [receiptID])
+        let shared = footprintOnly.buildUninstallPlan(for: app, allApps: [app, sibling])
+        #expect(shared.pkgReceiptIDs.isEmpty)
+        #expect(shared.leftovers.count == 2)
+        #expect(shared.leftovers.allSatisfy { !$0.defaultSelected && $0.reasonDetail == "Other" })
+    }
+
+    @MainActor @Test func trashUsesFrozenIdentitiesAndAuditsEveryTarget() async throws {
+        let tree = try TemporaryTree()
+        let appURL = try tree.file("Example.app/Contents/Info.plist", bytes: 16).deletingLastPathComponent().deletingLastPathComponent()
+        let support = try tree.file("Library/Caches/com.vendor.example/cache", bytes: 16).deletingLastPathComponent()
+        let changed = try tree.file("Library/Preferences/com.vendor.example.plist", bytes: 16)
+        let log = OperationLog(directory: tree.url.appendingPathComponent("audit"))
+        var recycled: [String] = []
+        let trash = TrashService(log: log, home: tree.canonicalPath, recycle: { url in
+            let intents = try log.entries().filter { $0.phase == "intent" }
+            #expect(intents.contains { $0.path == url.path })
+            recycled.append(url.path)
+        })
+        let service = AppUninstallService(trashService: trash)
+        let app = record(appURL)
+        let leftovers = AppLeftoverService(home: tree.canonicalPath, systemLibraryRoot: tree.canonicalPath + "/SystemLibrary",
+            receiptsRoot: tree.canonicalPath + "/receipts", zapCatalog: .init(rules: []), auditLogURL: log.fileURL)
+            .scanFootprint(for: app, allApps: [app]).items
+        let frozen = AppUninstallService.freezeTargets(apps: [app], selectedLeftovers: leftovers)
+        #expect(frozen.count == 3)
+        #expect(frozen.allSatisfy { $0.expectedIdentity != nil })
+        try FileManager.default.moveItem(at: changed, to: changed.appendingPathExtension("old"))
+        try Data().write(to: changed)
+        let report = await service.trash(frozenTargets: frozen)
+        #expect(report.trashReport.succeeded.count == 2)
+        #expect(report.trashReport.failed.count == 1)
+        #expect(report.auditLogError == nil)
+        #expect(Set(recycled) == [appURL.path, support.resolvingSymlinksInPath().path])
+        let entries = try log.entries()
+        for path in recycled {
+            let events = entries.filter { $0.path == path }
+            #expect(events.map(\.phase) == ["intent", "result"])
+            #expect(events[0].operationID == events[1].operationID)
+            #expect(events[1].result == "success")
+        }
+        #expect(entries.filter { $0.result == "rejected" }.count == 1)
+    }
+
+    @MainActor @Test func commandValidationWriteAheadAndPermissionFallback() async throws {
+        let tree = try TemporaryTree()
+        let log = OperationLog(directory: tree.url.appendingPathComponent("audit"))
+        let service = AppUninstallService(trashService: TrashService(log: log), runner: { executable, arguments in
+            let preceding = try #require(log.entries().last)
+            #expect(preceding.phase == "intent" && preceding.path == arguments.last)
+            switch executable {
+            case "/opt/homebrew/bin/brew":
+                #expect(arguments == ["uninstall", "--zap", "--cask", "example@beta+"])
+                #expect(preceding.action == "brew_uninstall_cask")
+            case "/usr/sbin/pkgutil":
+                #expect(arguments == ["--forget", "com.vendor.example"])
+                #expect(preceding.action == "pkgutil_forget")
+                return .init(status: 1, output: Data(), error: "Permission denied")
+            case "/usr/bin/osascript":
+                #expect(arguments.count == 3 && arguments[0] == "-e" && arguments[2] == "com.vendor.example")
+                #expect(arguments[1].contains("quoted form of (item 1 of argv)"))
+                #expect(!arguments[1].contains("com.vendor.example"))
+            default: Issue.record("Unexpected executable \(executable)")
+            }
+            return .init(status: 0, output: Data(), error: "")
+        }, brewExecutable: { "/opt/homebrew/bin/brew" })
+        for token in ["--all", "a;true", "example\n", "example/other"] {
+            let report = await service.uninstallHomebrewCask(token: token)
+            #expect(report.caskResults?.first?.succeeded == false)
+        }
+        let invalid = await service.forgetPackages(["../pkg", "--all", "bad id", "com.vendor.example\n"])
+        #expect(invalid.pkgForgetResults?.count == 4)
+        #expect(invalid.pkgForgetResults?.allSatisfy { !$0.succeeded } == true)
+        #expect(try log.entries().allSatisfy { $0.result == "rejected" })
+        let cask = await service.uninstallHomebrewCask(token: "example@beta+")
+        let pkg = await service.forgetPackages(["com.vendor.example", "com.vendor.example"])
+        #expect(cask.caskResults?.first?.succeeded == true && cask.auditLogError == nil)
+        #expect(pkg.pkgForgetResults?.count == 1 && pkg.pkgForgetResults?.first?.succeeded == true && pkg.auditLogError == nil)
+        let entries = try log.entries().filter { $0.result != "rejected" }
+        #expect(entries.map(\.result) == ["pending", "success", "pending", "failed", "pending", "success"])
+        for i in stride(from: 0, to: entries.count, by: 2) {
+            #expect(entries[i].operationID == entries[i + 1].operationID)
+        }
+    }
+
+    @MainActor @Test func commandsFailClosedWhenAuditIntentCannotBeWritten() async throws {
+        let tree = try TemporaryTree()
+        let blocked = try tree.file("audit", bytes: 4)
+        let service = AppUninstallService(trashService: TrashService(log: OperationLog(directory: blocked)),
+            runner: { _, _ in
+                Issue.record("Mutation ran without durable audit intent")
+                return .init(status: 0, output: Data(), error: "")
+            }, brewExecutable: { "/opt/homebrew/bin/brew" })
+        let cask = await service.uninstallHomebrewCask(token: "example")
+        let pkg = await service.forgetPackages(["com.vendor.example"])
+        #expect(cask.caskResults?.first?.succeeded == false && cask.auditLogError != nil)
+        #expect(pkg.pkgForgetResults?.first?.succeeded == false && pkg.auditLogError != nil)
+    }
+
+    @Test func largeAndUnusedFilterRanksDormantHeavyAppsFirst() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var recentBig = record(URL(fileURLWithPath: "/Applications/RecentBig.app"), name: "RecentBig")
+        recentBig.sizeBytes = 5_000_000_000
+        recentBig.lastUsedDate = now.addingTimeInterval(-3 * 86_400)
+
+        var dormantHuge = record(URL(fileURLWithPath: "/Applications/DormantHuge.app"), name: "DormantHuge")
+        dormantHuge.sizeBytes = 2_000_000_000
+        dormantHuge.associatedBytes = 1_500_000_000
+        dormantHuge.associatedCount = 4
+        dormantHuge.lastUsedDate = now.addingTimeInterval(-180 * 86_400)
+
+        var dormantSmall = record(URL(fileURLWithPath: "/Applications/DormantSmall.app"), name: "DormantSmall")
+        dormantSmall.sizeBytes = 50_000_000
+        dormantSmall.lastUsedDate = nil
+
+        var appleDormant = record(URL(fileURLWithPath: "/System/Applications/AppleDormant.app"), name: "AppleDormant")
+        appleDormant.installSource = .apple
+        appleDormant.signingKind = .apple
+        appleDormant.sizeBytes = 8_000_000_000
+        appleDormant.lastUsedDate = nil
+
+        var query = AppQuery()
+        query.largeAndUnusedOnly = true
+        let result = query.apply([recentBig, dormantSmall, dormantHuge, appleDormant], now: now)
+        #expect(result.map(\.name) == ["DormantHuge", "DormantSmall"])
+        #expect(AppColumn.size.text(for: dormantHuge) == Format.bytes(UInt64(3_500_000_000)))
+        #expect(AppColumn.associatedSize.text(for: dormantHuge) == Format.bytes(UInt64(1_500_000_000)))
+        #expect(AppColumn.associatedCount.text(for: dormantHuge) == Format.count(4))
+    }
+
+    @Test func byAppTreemapAggregatesBundleAndHighConfidenceDataOnly() {
+        var alpha = record(URL(fileURLWithPath: "/Applications/Alpha.app"), name: "Alpha")
+        alpha.sizeBytes = 200_000
+        alpha.associatedBytes = 100_000
+        var beta = record(URL(fileURLWithPath: "/Applications/Beta.app"), name: "Beta")
+        beta.sizeBytes = 500_000
+
+        let cacheItem = AppLeftoverItem(
+            path: "/Users/test/Library/Caches/com.vendor.alpha",
+            name: "com.vendor.alpha",
+            sizeBytes: 100_000,
+            confidence: .high,
+            kind: .caches,
+            reasonKey: "leftover.reason.bundleID",
+            reasonDetail: "com.vendor.alpha",
+            requiresAdmin: false
+        )
+        let sharedLowItem = AppLeftoverItem(
+            path: "/Users/test/Library/Group Containers/TEAM.shared",
+            name: "TEAM.shared",
+            sizeBytes: 9_000_000,
+            confidence: .low,
+            kind: .groupContainers,
+            reasonKey: "leftover.reason.sharedTeam",
+            reasonDetail: "Beta",
+            requiresAdmin: false
+        )
+        let footprints: [String: AppFootprintSummary] = [
+            alpha.path: AppFootprintSummary(
+                associatedBytes: 9_100_000,
+                associatedCount: 2,
+                highConfidenceBytes: 100_000,
+                highConfidenceCount: 1,
+                items: [cacheItem, sharedLowItem]
+            )
+        ]
+
+        let tree = SpaceModel.buildByAppTree(apps: [alpha, beta], footprints: footprints)
+        #expect(tree != nil)
+        guard let tree else { return }
+        // Root (800_000) -> Beta (500_000) + Alpha (300_000); sharedLowItem must be excluded.
+        #expect(tree.nodeInfo(CoreTree.rootNode)?.allocSize == 800_000)
+        let top = tree.children(of: CoreTree.rootNode)
+        #expect(top.count == 2)
+        #expect(tree.nodeName(top[0]) == "Beta")
+        #expect(tree.nodeName(top[1]) == "Alpha")
+        #expect(tree.nodeInfo(top[1])?.allocSize == 300_000)
+        #expect(tree.nodePath(top[1]) == alpha.path)
+        #expect(tree.node(atPath: cacheItem.path) != nil)
+        #expect(tree.node(atPath: sharedLowItem.path) == nil)
+        let layout = tree.computeLayout(width: 800, height: 600)
+        #expect(layout != nil)
+    }
+
+    @MainActor @Test func appsModelExecutesSelectedLeftoversAndPkgForget() async throws {
+        let tree = try TemporaryTree()
+        let appURL = try tree.file("Example.app/Contents/Info.plist", bytes: 32)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let highCache = try tree.file("Library/Caches/com.vendor.example/data", bytes: 64).deletingLastPathComponent()
+        let medDir = try tree.file("Library/Application Support/Example/note", bytes: 16).deletingLastPathComponent()
+        let log = OperationLog(directory: tree.url.appendingPathComponent("audit"))
+
+        var trashedPaths: [String] = []
+        let lock = NSLock()
+        let forgotten = LockedStrings()
+        let trash = TrashService(log: log, home: tree.canonicalPath, recycle: { url in
+            trashedPaths.append(url.path)
+        })
+        let uninstall = AppUninstallService(
+            trashService: trash,
+            runner: { executable, args in
+                if executable == AppReceiptService.pkgutil, args.first == "--forget", let id = args.last {
+                    lock.withLock { forgotten.append(id) }
+                }
+                return .init(status: 0, output: Data(), error: "")
+            }
+        )
+        let leftover = AppLeftoverService(
+            home: tree.canonicalPath,
+            systemLibraryRoot: tree.canonicalPath + "/SystemLibrary",
+            receiptsRoot: tree.canonicalPath + "/receipts",
+            zapCatalog: .init(rules: []),
+            auditLogURL: log.fileURL
+        )
+        let defaults = UserDefaults(suiteName: "tessera.test.m5.\(UUID().uuidString)")!
+        let model = AppsModel(
+            defaults: defaults,
+            trashService: trash,
+            leftoverService: leftover,
+            uninstallService: uninstall
+        )
+        let app = record(appURL, receipts: ["com.vendor.example.pkg"])
+        model.install([app])
+        model.beginUninstall(for: app)
+
+        let plan = leftover.buildUninstallPlan(for: app, allApps: [app], includeReceiptFiles: false)
+        model.applyUninstallPlans([plan])
+        // Only high confidence cache is selected by default; medium dir is unchecked.
+        #expect(model.selectedLeftoverPaths.contains(highCache.resolvingSymlinksInPath().path))
+        #expect(!model.selectedLeftoverPaths.contains(medDir.resolvingSymlinksInPath().path))
+
+        await model.performTrash()
+        guard case .finished(let report) = model.trashPhase else {
+            Issue.record("Expected finished phase")
+            return
+        }
+        #expect(report.failed.isEmpty)
+        #expect(Set(trashedPaths) == [appURL.path, highCache.resolvingSymlinksInPath().path])
+        #expect(lock.withLock { forgotten.values } == ["com.vendor.example.pkg"])
+        #expect(model.lastPkgForgetResults.count == 1 && model.lastPkgForgetResults[0].succeeded)
+    }
+}
+
+private final class LockedStrings: @unchecked Sendable {
+    var values: [String] = []
+    func append(_ value: String) { values.append(value) }
+}

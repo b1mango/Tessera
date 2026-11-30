@@ -103,7 +103,15 @@ final class AppModel {
         self.space = SpaceModel(defaults: defaults)
         self.appearance = AppearanceMode(rawValue: defaults.string(forKey: Self.appearanceKey) ?? "") ?? .system
         let space = self.space
+        let apps = self.apps
         system.onFullDiskAccessChange = { space.updateFullDiskAccess($0) }
+        space.appSnapshotProvider = { (apps.records, apps.footprintsByAppPath) }
+        space.onRequestAppsReload = { apps.reload() }
+        apps.onFootprintsUpdated = {
+            if space.viewMode == .byApp {
+                space.refreshByApp()
+            }
+        }
     }
 
     /// Called once the window appears.

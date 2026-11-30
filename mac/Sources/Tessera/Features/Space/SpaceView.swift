@@ -72,7 +72,10 @@ struct SpaceView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            locationMenu
+            viewModeControl
+            if space.viewMode == .folders {
+                locationMenu
+            }
             navigationButtons
             breadcrumb
             Spacer(minLength: 8)
@@ -91,11 +94,27 @@ struct SpaceView: View {
                 Image(systemName: "arrow.clockwise")
             }
             .buttonStyle(.borderless)
-            .disabled(space.location == .demo || space.isScanning)
+            .disabled((space.viewMode == .folders && space.location == .demo) || space.isScanning)
             .help(L10n.string("action.rescan"))
         }
         .padding(.horizontal, 12)
         .frame(height: 40)
+    }
+
+    private var viewModeControl: some View {
+        Picker(
+            L10n.string("space.viewMode.title"),
+            selection: Binding(get: { space.viewMode }, set: { space.setViewMode($0) })
+        ) {
+            ForEach(SpaceViewMode.allCases) { mode in
+                Text(mode.title).tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .controlSize(.small)
+        .frame(width: 112)
+        .help(L10n.string("space.viewMode.title"))
     }
 
     private var locationMenu: some View {

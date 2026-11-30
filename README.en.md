@@ -51,11 +51,11 @@ just bench ~/code     # Run scanner benchmark
 | `core/crates/tessera-bench` | CLI scanner and layout benchmark tool |
 | `mac/Sources/CTesseraCore` | Rust staticlib and C FFI bridge target |
 | `mac/Sources/Tessera` | SwiftUI + AppKit + Metal app; all destructive operations isolated in `Services/TrashService.swift` |
-| `rules/` | TOML rules for "Worth a Look" cleanup suggestions |
+| `rules/` | TOML "Worth a Look" rules, Homebrew Cask `zap` snapshot & updater script (BSD-2-Clause) |
 | `scripts/` | Local signing certificate and `.app` assembly scripts |
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE). Bundled Homebrew Cask `zap` snapshot data is licensed under [BSD-2-Clause](rules/THIRD_PARTY_LICENSES.md).
 
 Acknowledgments: [tobi/disktree](https://github.com/tobi/disktree) (MIT), [Bulk Crap Uninstaller](https://github.com/BCUninstaller/Bulk-Crap-Uninstaller) (Apache-2.0), [Homebrew/homebrew-cask](https://github.com/Homebrew/homebrew-cask) (BSD-2-Clause).

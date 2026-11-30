@@ -16,4 +16,4 @@ pub use ffi::{
     TS_RECT_FLAG_DIR, TS_RECT_FLAG_NO_PERMISSION, TS_RECT_FLAG_SELECTED, TsRect,
 };
 pub use layout::{Aggregate, Layout, LayoutOptions};
-pub use tree::{Node, NodeKind, Tree};
+pub use tree::{Node, NodeKind, Tree, TreeBuilder};

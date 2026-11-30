@@ -68,6 +68,7 @@ let package = Package(
                 .copy("Treemap/Shaders.metal"),
                 .copy("Resources/zh-Hans.lproj"),
                 .copy("Resources/en.lproj"),
+                .copy("Resources/zap-rules.json"),
             ],
             swiftSettings: coreHeaderSwiftSettings,
             linkerSettings: [

@@ -583,10 +583,16 @@ struct TrashService {
     nonisolated static let protectedFolders = [
         "/Applications", "/Library", "/Users", "/Volumes", "/private", "/var", "/private/var", "/tmp",
         "/private/tmp", "/opt",
+        "/Library/Application Support", "/Library/Caches", "/Library/Preferences", "/Library/LaunchAgents",
+        "/Library/LaunchDaemons", "/Library/PrivilegedHelperTools", "/var/db", "/private/var/db",
+        "/var/db/receipts", "/private/var/db/receipts",
     ]
 
     nonisolated static let protectedHomeFolders = [
         "Applications", "Library", "Desktop", "Documents", "Downloads", "Pictures", "Movies", "Music",
+        "Library/Application Support", "Library/Caches", "Library/Preferences", "Library/Preferences/ByHost",
+        "Library/Containers", "Library/Group Containers", "Library/Saved Application State", "Library/LaunchAgents",
+        "Library/Logs", "Library/WebKit", "Library/HTTPStorages", "Library/Cookies", "Library/Application Scripts",
     ]
 
     private struct DevIno: Hashable {
@@ -896,7 +902,7 @@ struct TrashService {
     /// graceful termination (`terminate()` / `SIGTERM`) first; only escalates to
     /// `forceTerminate()` / `SIGKILL` when `forceStop == true` (after explicit
     /// user confirmation).
-    private func stopRunningProcesses(for target: TrashTarget, forceStop: Bool) async -> Bool {
+    func stopRunningProcesses(for target: TrashTarget, forceStop: Bool) async -> Bool {
         let initialApps = Self.runningApplications(for: target)
         let initialPIDs = Self.runningPIDsInsideBundle(of: target)
         guard !initialApps.isEmpty || !initialPIDs.isEmpty else { return true }

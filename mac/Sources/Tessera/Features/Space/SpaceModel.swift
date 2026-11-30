@@ -2,6 +2,15 @@ import AppKit
 import Foundation
 import Observation
 
+/// Folder hierarchy view vs «Aggregated by App» view combining `.app` bundles
+/// with their scattered Library data into unified blocks.
+enum SpaceViewMode: String, CaseIterable, Identifiable, Sendable {
+    case folders, byApp
+
+    var id: String { rawValue }
+    var title: String { L10n.string("space.viewMode.\(rawValue)") }
+}
+
 /// Where the «Space» section scans.
 enum SpaceLocation: Equatable, Hashable, Sendable {
     case home, startupDisk, code, folder(String), demo
@@ -153,6 +162,7 @@ final class SpaceModel {
     static let depthKey = "space.depthLimit"
     static let visualStyleKey = "space.visualStyle"
 
+    private(set) var viewMode: SpaceViewMode = .folders
     private(set) var location: SpaceLocation
     private(set) var phase: Phase = .idle
     private(set) var progress: CoreScanProgress?
@@ -210,6 +220,8 @@ final class SpaceModel {
     private(set) var fullDiskAccess: Bool?
 
     @ObservationIgnored var trashService: TrashService
+    @ObservationIgnored var appSnapshotProvider: (@MainActor () -> (apps: [AppRecord], footprints: [String: AppFootprintSummary]))?
+    @ObservationIgnored var onRequestAppsReload: (@MainActor () -> Void)?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var focusRef = SpaceNodeRef.root
     @ObservationIgnored private var selectedRef: SpaceNodeRef?
@@ -284,13 +296,132 @@ final class SpaceModel {
     /// of per-folder or Photos consent dialogs.
     func updateFullDiskAccess(_ granted: Bool?) {
         if fullDiskAccess != granted { fullDiskAccess = granted }
-        if granted == true, phase == .awaitingAccess {
+        if granted == true, phase == .awaitingAccess, viewMode == .folders {
             load(location)
-        } else if granted == false, phase != .awaitingAccess, phase != .idle,
+        } else if granted == false, viewMode == .folders, phase != .awaitingAccess, phase != .idle,
             Self.requiresFullDiskAccess(location, userInitiated: false)
         {
             stopWork()
             phase = .awaitingAccess
+        }
+    }
+
+    // MARK: View Mode & By-App Aggregation
+
+    func setViewMode(_ mode: SpaceViewMode) {
+        guard viewMode != mode else { return }
+        viewMode = mode
+        switch mode {
+        case .folders:
+            load(location, userInitiated: true)
+        case .byApp:
+            refreshByApp()
+        }
+    }
+
+    func refreshByApp() {
+        activated = true
+        stopWork()
+        viewMode = .byApp
+        resetNavigation()
+        QuickLookService.shared.updateIfVisible(path: nil)
+        suggestions = []
+        check = nil
+        progress = nil
+        isFromCache = false
+        cacheDate = nil
+
+        guard let snapshot = appSnapshotProvider?() else {
+            tree = nil
+            treeVersion += 1
+            phase = .failed(L10n.string("space.byApp.empty"))
+            return
+        }
+        guard let built = Self.buildByAppTree(apps: snapshot.apps, footprints: snapshot.footprints) else {
+            tree = nil
+            treeVersion += 1
+            phase = .failed(L10n.string("space.byApp.empty"))
+            return
+        }
+        install(built)
+        phase = .ready
+    }
+
+    /// Builds a genuine Rust `CoreTree` where each top-level block represents
+    /// one installed application combining its `.app` bundle and its high-confidence
+    /// associated data directories. Shared/low-confidence items are excluded so
+    /// shared directories are never double-counted across apps.
+    nonisolated static func buildByAppTree(
+        apps: [AppRecord],
+        footprints: [String: AppFootprintSummary]
+    ) -> CoreTree? {
+        let nonSystem = apps.filter { !$0.isSystemLocation && $0.totalSizeBytes > 0 }
+        guard !nonSystem.isEmpty,
+            let builder = CoreTreeBuilder(rootPath: "/Applications", rootName: L10n.string("space.byApp.rootName"))
+        else { return nil }
+
+        var claimedPaths = Set<String>()
+        var addedApps = 0
+        for app in nonSystem.sorted(by: { $0.totalSizeBytes > $1.totalSizeBytes }) {
+            let mtime = UInt32(max(0, Int64(app.modifiedDate?.timeIntervalSince1970 ?? 0)))
+            guard let appNode = builder.addNode(
+                parent: CoreTree.rootNode,
+                name: app.name,
+                allocSize: 0,
+                logicalSize: 0,
+                fileCount: 0,
+                mtime: mtime,
+                isDirectory: true,
+                category: .application,
+                cleanable: false,
+                realPath: app.path
+            ) else { continue }
+
+            let bundleName = app.url.lastPathComponent
+            builder.addNode(
+                parent: appNode,
+                name: bundleName,
+                allocSize: app.sizeBytes,
+                logicalSize: app.sizeBytes,
+                fileCount: 1,
+                mtime: mtime,
+                isDirectory: false,
+                category: .application,
+                cleanable: false,
+                realPath: app.path
+            )
+
+            if let summary = footprints[app.path] {
+                for item in summary.items where item.confidence == .high && item.sizeBytes > 0 {
+                    let canonical = CoreTree.canonicalPath(item.path).lowercased()
+                    guard claimedPaths.insert(canonical).inserted else { continue }
+                    let (category, cleanable) = Self.category(for: item.kind)
+                    builder.addNode(
+                        parent: appNode,
+                        name: "\(item.kind.title) · \(item.name)",
+                        allocSize: item.sizeBytes,
+                        logicalSize: item.sizeBytes,
+                        fileCount: 1,
+                        mtime: mtime,
+                        isDirectory: false,
+                        category: category,
+                        cleanable: cleanable,
+                        realPath: item.path
+                    )
+                }
+            }
+            addedApps += 1
+        }
+        guard addedApps > 0 else { return nil }
+        return builder.finish()
+    }
+
+    private nonisolated static func category(for kind: LeftoverKind) -> (CoreCategory, Bool) {
+        switch kind {
+        case .caches, .logs, .httpStorages, .webKit, .cookies, .savedState:
+            return (.cache, true)
+        default:
+            return (.application, false)
         }
     }
 
@@ -302,6 +433,7 @@ final class SpaceModel {
     func load(_ location: SpaceLocation, userInitiated: Bool = true) {
         activated = true
         stopWork()
+        viewMode = .folders
         self.location = location
         defaults.set(location.storageValue, forKey: Self.locationKey)
         resetNavigation()
@@ -364,6 +496,11 @@ final class SpaceModel {
 
     /// Discards the snapshot and scans the current location again.
     func rescan() {
+        if viewMode == .byApp {
+            onRequestAppsReload?()
+            refreshByApp()
+            return
+        }
         guard location != .demo else { return }
         if fullDiskAccess != true, Self.requiresFullDiskAccess(location, userInitiated: true) {
             load(location)
@@ -568,6 +705,7 @@ final class SpaceModel {
 
     func displayName(of id: UInt32, in tree: CoreTree) -> String {
         if id == CoreTree.rootNode {
+            if viewMode == .byApp { return L10n.string("space.byApp.rootName") }
             if location == .demo { return L10n.string("space.location.demo") }
             if let root = tree.rootPath {
                 if root == SpaceLocation.homePath { return "~" }

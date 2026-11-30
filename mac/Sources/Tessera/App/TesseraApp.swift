@@ -139,7 +139,9 @@ struct RootView: View {
                 ? L10n.string("apps.loading")
                 : L10n.format("apps.subtitle", Format.count(summary.count), Format.bytes(summary.totalBytes))
         case .space:
-            return model.space.location.title
+            return model.space.viewMode == .byApp
+                ? L10n.string("space.byApp.subtitle")
+                : model.space.location.title
         case .permissions:
             return L10n.string("permissions.subtitle")
         }

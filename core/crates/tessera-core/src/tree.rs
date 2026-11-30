@@ -518,6 +518,71 @@ impl Tree {
     }
 }
 
+/// Incremental builder for custom aggregated trees (for example, the Space
+/// "By App" view combining `.app` bundles with scattered Library data).
+pub struct TreeBuilder {
+    tree: Tree,
+}
+
+impl TreeBuilder {
+    pub fn new(root_path: PathBuf, root_name: &str) -> io::Result<Self> {
+        let mut tree = Tree {
+            root: root_path,
+            ..Tree::default()
+        };
+        let root = Node::leaf(NodeKind::Directory, Classification::DEFAULT);
+        tree.push_node(root_name, root, NONE)?;
+        Ok(Self { tree })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_node(
+        &mut self,
+        parent: u32,
+        name: &str,
+        alloc_size: u64,
+        logical_size: u64,
+        file_count: u32,
+        mtime: u32,
+        kind: NodeKind,
+        category: u8,
+        cleanable: bool,
+    ) -> io::Result<u32> {
+        let Some(parent_node) = self.tree.node(parent) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid parent node id",
+            ));
+        };
+        if parent_node.kind() != NodeKind::Directory {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "parent node is not a directory",
+            ));
+        }
+        let mut node = Node::leaf(kind, Classification::DEFAULT);
+        // Directory nodes receive their totals from children during finish();
+        // non-directory nodes (or leaf directory buckets with direct sizes) keep theirs.
+        node.alloc_size = alloc_size;
+        node.logical_size = logical_size;
+        node.file_count = file_count;
+        node.mtime = mtime;
+        node.category = category.min(9);
+        node.flags = u16::from(
+            (if kind == NodeKind::Directory { DIR } else { 0 })
+                | (if cleanable { CLEAN } else { 0 }),
+        );
+        let id = self.tree.node_count();
+        self.tree.push_node(name, node, parent)?;
+        Ok(id)
+    }
+
+    pub fn finish(mut self) -> Tree {
+        self.tree.finish();
+        self.tree
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,5 +672,56 @@ mod tests {
             );
         }
         assert_eq!(colors, [true; 10]);
+    }
+
+    #[test]
+    fn tree_builder_rolls_up_sizes_sorts_children_and_validates_parent() -> io::Result<()> {
+        let mut builder = TreeBuilder::new(PathBuf::from("/Applications"), "Applications")?;
+        let app_a = builder.add_node(0, "Alpha", 0, 0, 0, 100, NodeKind::Directory, 4, false)?;
+        let app_b = builder.add_node(0, "Beta", 0, 0, 0, 200, NodeKind::Directory, 4, false)?;
+        let bundle_a = builder.add_node(
+            app_a,
+            "Alpha.app",
+            100,
+            120,
+            1,
+            100,
+            NodeKind::File,
+            4,
+            false,
+        )?;
+        let _cache_a =
+            builder.add_node(app_a, "Caches", 50, 50, 1, 100, NodeKind::File, 2, true)?;
+        let _bundle_b = builder.add_node(
+            app_b,
+            "Beta.app",
+            400,
+            400,
+            1,
+            200,
+            NodeKind::File,
+            4,
+            false,
+        )?;
+        assert!(
+            builder
+                .add_node(bundle_a, "Bad", 1, 1, 1, 0, NodeKind::File, 0, false)
+                .is_err()
+        );
+        assert!(
+            builder
+                .add_node(999, "Bad", 1, 1, 1, 0, NodeKind::File, 0, false)
+                .is_err()
+        );
+
+        let tree = builder.finish();
+        assert_eq!(tree.node_count(), 6);
+        assert_eq!(tree.node(0).unwrap().alloc_size, 550);
+        assert_eq!(tree.node(0).unwrap().file_count, 3);
+        let top: Vec<_> = tree.children(0).map(|(id, _)| id).collect();
+        assert_eq!(top, [app_b, app_a]);
+        assert_eq!(tree.node(app_a).unwrap().alloc_size, 150);
+        assert_eq!(tree.node(app_b).unwrap().alloc_size, 400);
+        Ok(())
     }
 }

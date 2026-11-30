@@ -1,4 +1,5 @@
 import CoreServices
+import Darwin
 import Foundation
 import Security
 
@@ -15,7 +16,7 @@ enum AppSigningKind: String, Sendable, CaseIterable, Comparable {
 
 /// Where an application came from.
 enum AppInstallSource: String, Sendable, CaseIterable, Comparable {
-    case apple, appStore, homebrew, manual
+    case apple, appStore, homebrew, pkg, manual
 
     var title: String { L10n.string("apps.source.\(rawValue)") }
 
@@ -57,6 +58,13 @@ struct AppRecord: Sendable, Identifiable, Hashable {
     /// Lives under `/System/Applications`.
     var isSystemLocation: Bool
 
+    var caskToken: String? = nil
+    var pkgReceiptIDs: [String] = []
+    var bundledUninstallerPath: String? = nil
+    var associatedBytes: UInt64 = 0
+    var associatedCount: Int = 0
+
+    var totalSizeBytes: UInt64 { sizeBytes &+ associatedBytes }
     var url: URL { URL(fileURLWithPath: path) }
     var isApple: Bool { installSource == .apple || signingKind == .apple }
     /// Certificate column text: the signing kind, which the inspector expands.
@@ -80,6 +88,8 @@ struct AppInventoryService: Sendable {
         /// Overrides the standard folders (tests).
         var roots: [URL]?
         var maxConcurrency = 8
+        var caskrooms = HomebrewCaskInfo.defaultCaskrooms
+        var receiptsRoot = AppReceiptService.defaultReceiptsRoot
         /// Known Full Disk Access state; `nil` probes it before scanning.
         var hasFullDiskAccess: Bool?
     }
@@ -103,7 +113,8 @@ struct AppInventoryService: Sendable {
         let roots = options.roots ?? Self.defaultRoots(includeSystem: options.includeSystem)
         let hasFullDiskAccess = options.hasFullDiskAccess ?? SystemStatusService.hasFullDiskAccess()
         let bundles = Self.appBundles(in: roots, skippingProtectedLinks: !hasFullDiskAccess)
-        let casks = Self.homebrewCaskApps()
+        let casks = HomebrewCaskInfo(caskrooms: options.caskrooms)
+        let receipts = PkgReceiptIndex(directory: options.receiptsRoot, appURLs: bundles)
         let total = bundles.count
         progress(0, total)
         return await withTaskGroup(of: AppRecord?.self) { group in
@@ -112,7 +123,7 @@ struct AppInventoryService: Sendable {
             results.reserveCapacity(total)
             for _ in 0..<max(1, options.maxConcurrency) {
                 guard let url = iterator.next() else { break }
-                group.addTask { Self.record(for: url, caskApps: casks) }
+                group.addTask { Self.record(for: url, casks: casks, receipts: receipts) }
             }
             var done = 0
             for await record in group {
@@ -120,7 +131,7 @@ struct AppInventoryService: Sendable {
                 if let record { results.append(record) }
                 if done % 4 == 0 || done == total { progress(done, total) }
                 if let url = iterator.next() {
-                    group.addTask { Self.record(for: url, caskApps: casks) }
+                    group.addTask { Self.record(for: url, casks: casks, receipts: receipts) }
                 }
             }
             return results.sorted { $0.sizeBytes > $1.sizeBytes }
@@ -192,7 +203,9 @@ struct AppInventoryService: Sendable {
 
     // MARK: One bundle
 
-    static func record(for url: URL, caskApps: Set<String> = []) -> AppRecord? {
+    static func record(
+        for url: URL, caskApps: Set<String> = [], casks: HomebrewCaskInfo? = nil, receipts: PkgReceiptIndex? = nil
+    ) -> AppRecord? {
         let fm = FileManager.default
         let path = url.path
         var isDirectory: ObjCBool = false
@@ -234,12 +247,16 @@ struct AppInventoryService: Sendable {
             ? .unknown
             : self.architecture(ofExecutable: resolved.appendingPathComponent("Contents/MacOS/\(executableName)"))
 
+        let bundleID = string("CFBundleIdentifier")
+        let caskToken = casks?.token(for: url)
+        let pkgReceiptIDs = receipts?.receiptIDs(for: url, bundleID: bundleID) ?? []
+
         return AppRecord(
             path: path,
             name: displayName(for: url, info: info),
             sizeBytes: allocatedSize(of: resolved),
             version: version,
-            bundleID: string("CFBundleIdentifier"),
+            bundleID: bundleID,
             minOS: string("LSMinimumSystemVersion"),
             publisher: publisher,
             certificate: signing.certificate,
@@ -250,9 +267,12 @@ struct AppInventoryService: Sendable {
             lastUsedDate: lastUsedDate(of: url),
             installSource: installSource(
                 for: url, resolved: resolved, signing: signing, isSystemLocation: isSystemLocation,
-                caskApps: caskApps),
+                caskApps: caskApps, caskToken: caskToken, pkgReceiptIDs: pkgReceiptIDs),
             architecture: architecture,
-            isSystemLocation: isSystemLocation
+            isSystemLocation: isSystemLocation,
+            caskToken: caskToken,
+            pkgReceiptIDs: pkgReceiptIDs,
+            bundledUninstallerPath: AppReceiptService.bundledUninstaller(for: url)
         )
     }
 
@@ -267,16 +287,22 @@ struct AppInventoryService: Sendable {
         return name
     }
 
-    /// Allocated bytes of every file inside the bundle (not following links).
+    /// Allocated bytes, including a single file or link's own blocks.
+    /// The directory enumerator does not descend into symlinks.
     static func allocatedSize(of url: URL) -> UInt64 {
-        let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey]
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return 0 }
+        guard (info.st_mode & S_IFMT) == S_IFDIR else {
+            return UInt64(max(0, info.st_blocks)) &* 512
+        }
         guard let enumerator = FileManager.default.enumerator(
-            at: url, includingPropertiesForKeys: Array(keys), options: [], errorHandler: { _, _ in true })
+            at: url, includingPropertiesForKeys: nil, options: [], errorHandler: { _, _ in true })
         else { return 0 }
         var total: UInt64 = 0
         while let item = enumerator.nextObject() as? URL {
-            guard let values = try? item.resourceValues(forKeys: keys) else { continue }
-            total &+= UInt64(max(0, values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0))
+            if lstat(item.path, &info) == 0 {
+                total &+= UInt64(max(0, info.st_blocks)) &* 512
+            }
         }
         return total
     }
@@ -369,53 +395,25 @@ struct AppInventoryService: Sendable {
         resolved: URL,
         signing: AppSigningInfo,
         isSystemLocation: Bool,
-        caskApps: Set<String>
+        caskApps: Set<String>,
+        caskToken: String? = nil,
+        pkgReceiptIDs: [String] = []
     ) -> AppInstallSource {
         let fm = FileManager.default
         if fm.fileExists(atPath: resolved.appendingPathComponent("Contents/_MASReceipt/receipt").path) {
             return .appStore
         }
         if isSystemLocation || signing.kind == .apple { return .apple }
-        if resolved.path.contains("/Caskroom/") || caskApps.contains(url.lastPathComponent) {
+        if caskToken != nil || resolved.path.contains("/Caskroom/") || caskApps.contains(url.lastPathComponent) {
             return .homebrew
         }
+        if !pkgReceiptIDs.isEmpty { return .pkg }
         return .manual
     }
 
     /// App bundle names that Homebrew casks installed, read from cask metadata.
-    static func homebrewCaskApps(
-        caskrooms: [URL] = [
-            URL(fileURLWithPath: "/opt/homebrew/Caskroom"), URL(fileURLWithPath: "/usr/local/Caskroom"),
-        ]
-    ) -> Set<String> {
-        let fm = FileManager.default
-        var names = Set<String>()
-        let regex = try? NSRegularExpression(pattern: #""([^"/\\]+\.app)""#)
-        for room in caskrooms {
-            guard let tokens = try? fm.contentsOfDirectory(at: room, includingPropertiesForKeys: nil) else { continue }
-            for token in tokens {
-                guard let enumerator = fm.enumerator(
-                    at: token, includingPropertiesForKeys: nil, options: [], errorHandler: { _, _ in true })
-                else { continue }
-                var visited = 0
-                while let item = enumerator.nextObject() as? URL, visited < 400 {
-                    visited += 1
-                    if item.pathExtension == "app" {
-                        names.insert(item.lastPathComponent)
-                        enumerator.skipDescendants()
-                    } else if ["json", "rb"].contains(item.pathExtension),
-                        item.path.contains("/.metadata/"),
-                        let text = try? String(contentsOf: item, encoding: .utf8), let regex
-                    {
-                        let range = NSRange(text.startIndex..., in: text)
-                        for match in regex.matches(in: text, range: range) {
-                            if let r = Range(match.range(at: 1), in: text) { names.insert(String(text[r])) }
-                        }
-                    }
-                }
-            }
-        }
-        return names
+    static func homebrewCaskApps(caskrooms: [URL] = HomebrewCaskInfo.defaultCaskrooms) -> Set<String> {
+        HomebrewCaskInfo(caskrooms: caskrooms).appNames
     }
 
     static let cpuTypeARM64: UInt32 = 0x0100_000C
