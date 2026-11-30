@@ -922,5 +922,18 @@ struct M6OrphanStartupTests {
         grantModel.beginOrphanTrashReview(for: [cC])
         await grantModel.performTrash()
         #expect(grantModel.trashPhase == nil)
+
+        // Probe must distinguish absent (ENOENT) from inaccessible (EACCES) so permission
+        // errors after a batch/elevated throw are never falsely recorded as success.
+        let lockedDir = fixture.url("LockedDir")
+        let lockedFile = try fixture.file("LockedDir/secret.bin")
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedDir.path) }
+        if case .inaccessible(let err) = FileIdentity.probe(atPath: lockedFile.path) {
+            #expect(err == EACCES || err == EPERM)
+        } else {
+            Issue.record("Expected .inaccessible for unreadable parent directory")
+        }
+        #expect(FileIdentity.probe(atPath: fixture.url("DoesNotExist/file.bin").path) == .absent)
     }
 }

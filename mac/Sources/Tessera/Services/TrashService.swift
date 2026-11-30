@@ -47,22 +47,41 @@ struct FileIdentity: Equatable, Sendable {
     var parentDevice: dev_t
     var parentInode: ino_t
 
-    static func capture(atPath path: String) -> FileIdentity? {
-        let standardized = URL(fileURLWithPath: path).standardized.path
+    enum Presence: Equatable, Sendable {
+        case present(FileIdentity)
+        case absent
+        case inaccessible(Int32)
+    }
+
+    static func probe(atPath path: String) -> Presence {
+        let standardized = LibraryScanPaths.standardized(path)
         var st = stat()
-        guard lstat(standardized, &st) == 0 else { return nil }
-        let parentPath = URL(fileURLWithPath: standardized).deletingLastPathComponent().standardized.path
+        if lstat(standardized, &st) != 0 {
+            let err = errno
+            return (err == ENOENT || err == ENOTDIR) ? .absent : .inaccessible(err)
+        }
+        let parentPath = (standardized as NSString).deletingLastPathComponent
         var pst = stat()
-        guard stat(parentPath, &pst) == 0 else { return nil }
+        if stat(parentPath.isEmpty ? "/" : parentPath, &pst) != 0 {
+            let err = errno
+            return (err == ENOENT || err == ENOTDIR) ? .absent : .inaccessible(err)
+        }
         let kind = st.st_mode & S_IFMT
-        return FileIdentity(
-            device: st.st_dev,
-            inode: st.st_ino,
-            isDirectory: kind == S_IFDIR,
-            isSymlink: kind == S_IFLNK,
-            parentDevice: pst.st_dev,
-            parentInode: pst.st_ino
+        return .present(
+            FileIdentity(
+                device: st.st_dev,
+                inode: st.st_ino,
+                isDirectory: kind == S_IFDIR,
+                isSymlink: kind == S_IFLNK,
+                parentDevice: pst.st_dev,
+                parentInode: pst.st_ino
+            )
         )
+    }
+
+    static func capture(atPath path: String) -> FileIdentity? {
+        if case .present(let id) = probe(atPath: path) { return id }
+        return nil
     }
 }
 
@@ -1189,15 +1208,29 @@ struct TrashService {
                         } else {
                             for item in batchReady {
                                 let path = item.target.url.path
-                                let currentID = FileIdentity.capture(atPath: path)
-                                if currentID == nil {
-                                    // Already moved by Finder before the batch threw.
+                                let currentID: FileIdentity
+                                switch FileIdentity.probe(atPath: path) {
+                                case .absent:
+                                    // Confirmed absent (ENOENT): already moved by Finder before the batch threw.
                                     do {
                                         try writeLog(
                                             operationID: item.operationID, phase: "result", target: item.target,
                                             result: "success", error: nil)
                                     } catch { recordAuditError(error) }
                                     continue
+                                case .inaccessible(let err):
+                                    // Permission/access error (e.g. EACCES/EPERM after FDA revocation):
+                                    // NEVER assume deletion succeeded when the path cannot be verified.
+                                    let message = Self.describeError(NSError(domain: NSPOSIXErrorDomain, code: Int(err)))
+                                    outcomes[item.index].error = message
+                                    do {
+                                        try writeLog(
+                                            operationID: item.operationID, phase: "result", target: item.target,
+                                            result: "failed", error: message)
+                                    } catch { recordAuditError(error) }
+                                    continue
+                                case .present(let id):
+                                    currentID = id
                                 }
                                 if let shouldContinue, !shouldContinue() {
                                     let message = L10n.string("trash.error.permissionChanged")
@@ -1351,19 +1384,28 @@ struct TrashService {
                     } catch {
                         let message = Self.describeError(error)
                         for item in elevatedReady {
-                            let stillThere = FileIdentity.capture(atPath: item.target.url.path) != nil
-                            if !stillThere {
+                            switch FileIdentity.probe(atPath: item.target.url.path) {
+                            case .absent:
                                 do {
                                     try writeLog(
                                         operationID: item.operationID, phase: "result", target: item.target,
                                         result: "success", error: nil)
                                 } catch { recordAuditError(error) }
-                            } else {
+                            case .present:
                                 outcomes[item.index].error = message
                                 do {
                                     try writeLog(
                                         operationID: item.operationID, phase: "result", target: item.target,
                                         result: "failed", error: message)
+                                } catch { recordAuditError(error) }
+                            case .inaccessible(let err):
+                                let probeMessage = Self.describeError(
+                                    NSError(domain: NSPOSIXErrorDomain, code: Int(err)))
+                                outcomes[item.index].error = probeMessage
+                                do {
+                                    try writeLog(
+                                        operationID: item.operationID, phase: "result", target: item.target,
+                                        result: "failed", error: probeMessage)
                                 } catch { recordAuditError(error) }
                             }
                         }

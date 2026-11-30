@@ -123,6 +123,7 @@ final class AppsMaintenanceModel {
     @ObservationIgnored var installedAppsProvider: (@MainActor () -> (records: [AppRecord], ready: Bool, generation: UInt64))?
 
     @ObservationIgnored private var fdaEpoch: UInt64 = 0
+    @ObservationIgnored private var activeTrashBatchID: UInt64 = 0
     @ObservationIgnored private var orphanTask: Task<Void, Never>?
     @ObservationIgnored private var startupTask: Task<Void, Never>?
     @ObservationIgnored private var pendingOrphanScanWhenReady = false
@@ -230,7 +231,8 @@ final class AppsMaintenanceModel {
             selectedStartupID = nil
             // Scrub protected paths from UI regardless of review/running/finished phase.
             // Already-dispatched Finder calls still record their real audit entry on disk,
-            // and `batchEpoch` prevents them from backfilling or republishing protected paths.
+            // and `batchID` + `batchEpoch` prevent them from clobbering any newer batch.
+            activeTrashBatchID &+= 1
             trashCandidates = []
             reviewOrphansByPath = [:]
             reviewStartupByID = [:]
@@ -717,6 +719,8 @@ final class AppsMaintenanceModel {
     func performTrash() async {
         guard canConfirmTrash, !trashCandidates.isEmpty else { return }
         let batchEpoch = fdaEpoch
+        activeTrashBatchID &+= 1
+        let batchID = activeTrashBatchID
         let batchInventoryGeneration = reviewInventoryGeneration
         let batchScanVersion = reviewScanVersion
         let snapshot = trashCandidates
@@ -777,9 +781,9 @@ final class AppsMaintenanceModel {
         }
 
         // If FDA changed while revalidating, abort BEFORE handing anything to Finder
-        // and ensure the sheet never stalls in `.running` (even on false -> true).
-        guard self.fdaEpoch == batchEpoch else {
-            if self.trashPhase == .running {
+        // and only clear `.running` if this exact batch still owns the active sheet.
+        guard self.fdaEpoch == batchEpoch && self.activeTrashBatchID == batchID else {
+            if self.activeTrashBatchID == batchID && self.trashPhase == .running {
                 self.trashPhase = nil
                 self.trashKind = nil
                 self.trashCandidates = []
@@ -868,9 +872,9 @@ final class AppsMaintenanceModel {
             )
 
         // If FDA changed while Finder was running, do NOT backfill stale state or
-        // republish protected paths; clear `.running` if still active (e.g. false -> true).
-        guard self.fdaEpoch == batchEpoch else {
-            if self.trashPhase == .running {
+        // republish protected paths; only clear `.running` if this exact batch still owns it.
+        guard self.fdaEpoch == batchEpoch && self.activeTrashBatchID == batchID else {
+            if self.activeTrashBatchID == batchID && self.trashPhase == .running {
                 self.trashPhase = nil
                 self.trashKind = nil
                 self.trashCandidates = []

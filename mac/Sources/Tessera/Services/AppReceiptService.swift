@@ -52,7 +52,7 @@ struct HomebrewCaskInfo: Sendable {
                 else { continue }
 
                 var stagedApps: [URL] = []
-                var metadataApps: [(name: String, relativeTarget: String, verifiedPath: URL?)] = []
+                var metadataApps: [(name: String, relativeTarget: String, verifiedPath: String?)] = []
                 var distinctStagedKeys = Set<String>()
                 var distinctMetadataKeys = Set<String>()
 
@@ -75,7 +75,7 @@ struct HomebrewCaskInfo: Sendable {
                         let metadata = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                         let artifacts = metadata["artifacts"] as? [[String: Any]]
                     {
-                        let configuredAppdir = Self.configuredAppdir(from: metadata)
+                        let configuredAppdir = resolveTargetPaths ? Self.configuredAppdir(from: metadata) : nil
                         for artifact in artifacts {
                             guard let parsed = Self.parseJSONAppArtifact(artifact) else { continue }
                             let rawTarget = parsed.target ?? (parsed.source as NSString).lastPathComponent
@@ -84,27 +84,32 @@ struct HomebrewCaskInfo: Sendable {
                                 !rawTarget.split(separator: "/").contains(".."),
                                 !rawTarget.split(separator: "/").contains(".")
                             else { continue }
-                            let verifiedURL: URL?
+                            if !resolveTargetPaths {
+                                artifactNames.insert(name)
+                                continue
+                            }
+                            // Build pure standardized string paths without calling `URL(fileURLWithPath:)`
+                            // so Foundation never stats a protected target path on disk.
+                            let verifiedPath: String?
                             let targetKey: String
                             if rawTarget.hasPrefix("/") {
-                                let url = URL(fileURLWithPath: rawTarget).standardizedFileURL
-                                verifiedURL = url
-                                targetKey = url.path
+                                let std = LibraryScanPaths.standardized(rawTarget)
+                                verifiedPath = std
+                                targetKey = std
                             } else if let appdir = configuredAppdir {
                                 // Preserve relative subdirectories (e.g. `Vendor/Tool.app`
                                 // under `/Applications` -> `/Applications/Vendor/Tool.app`).
-                                let url = URL(fileURLWithPath: appdir)
-                                    .appendingPathComponent(rawTarget).standardizedFileURL
-                                verifiedURL = url
-                                targetKey = url.path
+                                let std = LibraryScanPaths.standardized(ZapRuleCatalog.joinPath(appdir, rawTarget))
+                                verifiedPath = std
+                                targetKey = std
                             } else {
                                 // Without explicit/default `config.appdir` or absolute target,
                                 // we cannot distinguish `/Applications` from a custom `--appdir`.
-                                verifiedURL = nil
+                                verifiedPath = nil
                                 targetKey = rawTarget
                             }
                             distinctMetadataKeys.insert(targetKey)
-                            metadataApps.append((name, rawTarget, verifiedURL))
+                            metadataApps.append((name, rawTarget, verifiedPath))
                         }
                     } else if isRegularFile, item.path.contains("/.metadata/"), item.pathExtension == "rb",
                         let text = try? String(contentsOf: item, encoding: .utf8)
@@ -121,10 +126,14 @@ struct HomebrewCaskInfo: Sendable {
                                 !raw.split(separator: "/").contains(".."),
                                 !raw.split(separator: "/").contains(".")
                             else { continue }
-                            let verifiedURL = raw.hasPrefix("/") ? URL(fileURLWithPath: raw).standardizedFileURL : nil
-                            let targetKey = verifiedURL?.path ?? raw
+                            if !resolveTargetPaths {
+                                artifactNames.insert(name)
+                                continue
+                            }
+                            let verifiedPath = raw.hasPrefix("/") ? LibraryScanPaths.standardized(raw) : nil
+                            let targetKey = verifiedPath ?? raw
                             distinctMetadataKeys.insert(targetKey)
-                            metadataApps.append((name, raw, verifiedURL))
+                            metadataApps.append((name, raw, verifiedPath))
                         }
                     }
                 }
@@ -139,7 +148,7 @@ struct HomebrewCaskInfo: Sendable {
                     )
                     add(
                         name: staged.lastPathComponent,
-                        paths: resolveTargetPaths ? [staged] : [],
+                        paths: resolveTargetPaths ? [staged.standardizedFileURL.path] : [],
                         entry: entry,
                         canInspectTarget: canInspectTarget
                     )
@@ -163,9 +172,12 @@ struct HomebrewCaskInfo: Sendable {
                     } else {
                         // Record for display/source classification under defaultAppsDir ONLY
                         // as `isVerifiedInstallPath: false` so `brew uninstall --cask` is NOT offered.
-                        let fallback = URL(fileURLWithPath: defaultAppsDir)
-                            .appendingPathComponent(item.relativeTarget.hasPrefix("/") ? item.name : item.relativeTarget)
-                            .standardizedFileURL
+                        let fallback = LibraryScanPaths.standardized(
+                            ZapRuleCatalog.joinPath(
+                                defaultAppsDir,
+                                item.relativeTarget.hasPrefix("/") ? item.name : item.relativeTarget
+                            )
+                        )
                         let entry = Entry(
                             token: token,
                             brewPrefix: brewPrefix,
@@ -214,17 +226,17 @@ struct HomebrewCaskInfo: Sendable {
 
     private mutating func add(
         name: String,
-        paths: [URL],
+        paths: [String],
         entry: Entry,
         canInspectTarget: (@Sendable (String) -> Bool)? = nil
     ) {
         guard name.lowercased().hasSuffix(".app") else { return }
         artifactNames.insert(name)
-        for path in paths {
-            let std = path.standardizedFileURL.path
+        for std in paths {
             entriesByPath[std, default: []].insert(entry)
             if canInspectTarget?(std) ?? true {
-                let resolved = path.resolvingSymlinksInPath().standardizedFileURL.path
+                let resolved = URL(fileURLWithPath: std, isDirectory: true)
+                    .resolvingSymlinksInPath().standardizedFileURL.path
                 entriesByPath[resolved, default: []].insert(entry)
                 let canonical = CoreTree.canonicalPath(std)
                 entriesByPath[canonical, default: []].insert(entry)
