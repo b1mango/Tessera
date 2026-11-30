@@ -9,6 +9,74 @@ struct AppsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            tabBar
+            Divider()
+            switch model.maintenance.activeTab {
+            case .installed:
+                installedBody
+            case .orphans:
+                OrphansTabView(model: model)
+            case .startup:
+                StartupItemsTabView(model: model)
+            }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { apps.trashPhase != nil },
+                set: { if !$0 { apps.dismissTrashFlow() } })
+        ) {
+            AppTrashReviewSheet(apps: apps)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { model.maintenance.trashPhase != nil },
+                set: { if !$0 { model.maintenance.dismissTrashFlow() } })
+        ) {
+            MaintenanceTrashSheet(maintenance: model.maintenance)
+        }
+    }
+
+    private var tabBar: some View {
+        HStack(spacing: 12) {
+            Picker(
+                L10n.string("apps.tab.title"),
+                selection: Binding(
+                    get: { model.maintenance.activeTab },
+                    set: { model.maintenance.activateTab($0) }
+                )
+            ) {
+                ForEach(AppsTab.allCases) { tab in
+                    Text(tabLabel(tab)).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 36)
+    }
+
+    private func tabLabel(_ tab: AppsTab) -> String {
+        switch tab {
+        case .installed:
+            return apps.records.isEmpty
+                ? tab.title
+                : "\(tab.title) (\(Format.count(apps.records.count)))"
+        case .orphans:
+            return model.maintenance.hasScannedOrphans
+                ? "\(tab.title) (\(Format.count(model.maintenance.orphanReport.items.count)))"
+                : tab.title
+        case .startup:
+            return model.maintenance.hasScannedStartup
+                ? "\(tab.title) (\(Format.count(model.maintenance.startupItems.count)))"
+                : tab.title
+        }
+    }
+
+    private var installedBody: some View {
+        VStack(spacing: 0) {
             header
             Divider()
             ZStack {
@@ -30,13 +98,6 @@ struct AppsView: View {
             }
             Divider()
             statusBar
-        }
-        .sheet(
-            isPresented: Binding(
-                get: { apps.trashPhase != nil },
-                set: { if !$0 { apps.dismissTrashFlow() } })
-        ) {
-            AppTrashReviewSheet(apps: apps)
         }
     }
 
@@ -197,14 +258,21 @@ struct AppInspectorView: View {
     let model: AppModel
 
     var body: some View {
-        if let record = model.apps.selectedRecord {
-            content(record)
-        } else {
-            ContentUnavailableView(
-                L10n.string("apps.inspector.empty"),
-                systemImage: "square.grid.2x2",
-                description: Text(L10n.string("apps.inspector.emptyHint"))
-            )
+        switch model.maintenance.activeTab {
+        case .installed:
+            if let record = model.apps.selectedRecord {
+                content(record)
+            } else {
+                ContentUnavailableView(
+                    L10n.string("apps.inspector.empty"),
+                    systemImage: "square.grid.2x2",
+                    description: Text(L10n.string("apps.inspector.emptyHint"))
+                )
+            }
+        case .orphans:
+            OrphanInspectorView(model: model)
+        case .startup:
+            StartupInspectorView(model: model)
         }
     }
 

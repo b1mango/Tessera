@@ -1,0 +1,526 @@
+import AppKit
+import Darwin
+import Foundation
+
+struct OrphanItem: Sendable, Identifiable, Hashable {
+    var id: String { path }
+    var path: String
+    var name: String
+    var identifier: String
+    var kind: LeftoverKind
+    var sizeBytes: UInt64
+    var modifiedDate: Date?
+    var reasonKey: String
+    var reasonDetail: String?
+    var requiresAdmin: Bool
+
+    var url: URL { URL(fileURLWithPath: path) }
+    var defaultSelected: Bool { false }
+    var reasonText: String {
+        if let reasonDetail { return L10n.format(reasonKey, reasonDetail) }
+        return L10n.string(reasonKey)
+    }
+}
+
+struct OrphanScanReport: Sendable, Equatable {
+    var items: [OrphanItem] = []
+    var totalBytes: UInt64 = 0
+    var skippedProtectedLocations = false
+}
+
+/// Shared read-only metadata and path checks for the two Library scanners.
+struct LibraryScanPaths: Sendable {
+    let home: String
+    let hasFullDiskAccess: Bool
+
+    static func standardized(_ path: String) -> String {
+        // Foundation's file-URL standardization can fold `/private/var` back
+        // to `/var` depending on existence, undoing POSIX link resolution.
+        var components: [Substring] = []
+        for component in path.split(separator: "/") {
+            switch component {
+            case ".": continue
+            case "..": if !components.isEmpty { components.removeLast() }
+            default: components.append(component)
+            }
+        }
+        return "/" + components.joined(separator: "/")
+    }
+
+    static func metadata(_ path: String) -> stat? {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return nil }
+        let type = info.st_mode & S_IFMT
+        return type == S_IFDIR || type == S_IFREG ? info : nil
+    }
+
+    /// For paths whose symlinks may be followed (e.g. a launchd executable),
+    /// inspect links component by component before touching their targets.
+    func canInspect(_ path: String, recursively: Bool = false) -> Bool {
+        guard path.hasPrefix("/"), !path.utf8.contains(0) else { return false }
+        guard !hasFullDiskAccess else { return true }
+        // A parent traversal after a symlink cannot safely be collapsed lexically.
+        guard !path.split(separator: "/").contains("..") else { return false }
+        // ProtectedLocations uses a non-root home when joining relative paths.
+        let compatibilityHome = home == "/" ? "" : home
+        var target = Self.standardized(path)
+        for _ in 0..<40 {
+            let protected = recursively
+                ? ProtectedLocations.intersects(target, home: compatibilityHome)
+                : ProtectedLocations.contains(target, home: compatibilityHome)
+            guard !protected else { return false }
+            let parts = target.split(separator: "/")
+            var current = "/"
+            var redirected = false
+            for (index, part) in parts.enumerated() {
+                let next = ZapRuleCatalog.joinPath(current, String(part))
+                guard !ProtectedLocations.contains(next, home: compatibilityHome) else { return false }
+                if let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: next) {
+                    guard !destination.split(separator: "/").contains("..") else { return false }
+                    let absolute = destination.hasPrefix("/") ? destination : ZapRuleCatalog.joinPath(current, destination)
+                    let suffix = parts.dropFirst(index + 1).joined(separator: "/")
+                    target = Self.standardized(suffix.isEmpty ? absolute : ZapRuleCatalog.joinPath(absolute, suffix))
+                    redirected = true
+                    break
+                }
+                current = next
+            }
+            if !redirected {
+                return !AppInventoryService.leadsIntoProtectedLocation(URL(fileURLWithPath: target), home: compatibilityHome)
+            }
+        }
+        return false
+    }
+
+    func isUnredirected(_ path: String, under root: String) -> Bool {
+        let foundationRoot = URL(fileURLWithPath: root).standardizedFileURL.path
+        // Use the same spelling for both arguments to the shared helper.
+        let expected = ZapRuleCatalog.expectedCanonicalPath(for: foundationRoot, under: foundationRoot)
+        guard canInspect(path), let rootInfo = Self.metadata(root), rootInfo.st_mode & S_IFMT == S_IFDIR,
+            CoreTree.canonicalPath(root) == expected
+        else { return false }
+        if path == root { return true }
+        guard path.hasPrefix(root + "/") else { return false }
+        var cursor = root
+        for component in path.dropFirst(root.count + 1).split(separator: "/") {
+            cursor = ZapRuleCatalog.joinPath(cursor, String(component))
+            guard Self.metadata(cursor) != nil else { return false }
+        }
+        return true
+    }
+
+    func children(of directory: String, under root: String) -> [String] {
+        guard !Task.isCancelled, isUnredirected(directory, under: root),
+            let info = Self.metadata(directory), info.st_mode & S_IFMT == S_IFDIR,
+            let names = try? FileManager.default.contentsOfDirectory(atPath: directory)
+        else { return [] }
+        return names.map { ZapRuleCatalog.joinPath(directory, $0) }
+    }
+
+    func plist(at path: String, under root: String) -> [String: Any]? {
+        guard !Task.isCancelled, isUnredirected(path, under: root),
+            let info = Self.metadata(path), info.st_mode & S_IFMT == S_IFREG,
+            let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+            let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        else { return nil }
+        return plist as? [String: Any]
+    }
+
+    func bundleInfo(at bundle: String) -> [String: Any]? {
+        plist(at: ZapRuleCatalog.joinPath(bundle, "Contents/Info.plist"), under: bundle)
+    }
+
+    /// The explicit walk allows cancellation and FDA filtering before descending.
+    func allocatedSize(of path: String) -> UInt64 {
+        guard canInspect(path, recursively: true) else { return 0 }
+        var pending = [path]
+        var total: UInt64 = 0
+        while let item = pending.popLast() {
+            if Task.isCancelled { return total }
+            guard canInspect(item, recursively: true), let info = Self.metadata(item) else { continue }
+            total &+= UInt64(max(0, info.st_blocks)) &* 512
+            if info.st_mode & S_IFMT == S_IFDIR,
+                let children = try? FileManager.default.contentsOfDirectory(atPath: item)
+            {
+                pending.append(contentsOf: children.map { ZapRuleCatalog.joinPath(item, $0) })
+            }
+        }
+        return total
+    }
+
+    func isExcludedData(_ path: String) -> Bool {
+        AppLeftoverService.isUserContentPath(path, home: home)
+            || AppLeftoverService.isNonAutoCleanUserDataPath(path, home: home)
+            || AppLeftoverService.isReceiptDatabasePath(path)
+    }
+}
+
+struct AppOrphanService: Sendable {
+    var home = FileManager.default.homeDirectoryForCurrentUser.path
+    var systemLibraryRoot = "/Library"
+    var zapCatalog = ZapRuleCatalog.bundled
+    var selfBundle = Bundle.main.bundleURL
+    var auditLogURL: URL? = OperationLog().fileURL
+    var hasFullDiskAccess = true
+    var extraBundleIDs: Set<String> = []
+    var runningBundleIDsProvider: (@Sendable () -> Set<String>)?
+    var isBundleIDRegistered: (@Sendable (String) -> Bool)?
+    var registeredApplicationURLsProvider: @Sendable (String) -> [URL] = Self.registeredApplicationURLs
+    var systemAppRoots = ["/System/Applications", "/System/Applications/Utilities", "/Applications/Utilities", "/System/Library/CoreServices"]
+    var caskrooms = HomebrewCaskInfo.defaultCaskrooms
+    var cellarRoots = ["/opt/homebrew/Cellar", "/usr/local/Cellar"]
+
+    private static let userKinds: [(String, LeftoverKind)] = [
+        ("Application Support", .applicationSupport), ("Caches", .caches), ("Preferences", .preferences),
+        ("Saved Application State", .savedState), ("Containers", .containers), ("HTTPStorages", .httpStorages),
+        ("WebKit", .webKit), ("Logs", .logs),
+    ]
+    private static func isIdentifier(_ id: String) -> Bool {
+        id.wholeMatch(of: #/[a-zA-Z0-9-]+\.[a-zA-Z0-9-]+(\.[a-zA-Z0-9_-]+)+/#) != nil
+    }
+    private static let embeddedRoots: [(String, String)] = [
+        ("Contents/Library/LoginItems", "app"), ("Contents/PlugIns", "appex"), ("Contents/XPCServices", "xpc"),
+        ("Contents/Helpers", "app"), ("Contents/Frameworks", "app"),
+    ]
+
+    private struct Candidate {
+        let kind: LeftoverKind
+        let identifier: String
+        let reasonKey: String
+        let requiresAdmin: Bool
+        let info: stat
+    }
+
+    func scan(installedApps: [AppRecord]) -> OrphanScanReport {
+        let home = LibraryScanPaths.standardized(home)
+        let paths = LibraryScanPaths(home: home, hasFullDiskAccess: hasFullDiskAccess)
+        let userLibrary = ZapRuleCatalog.joinPath(home, "Library")
+        let systemLibrary = LibraryScanPaths.standardized(systemLibraryRoot)
+        var report = OrphanScanReport()
+        guard !Task.isCancelled else { return report }
+        let owners = ownership(installedApps: installedApps, paths: paths)
+        var registrationCache: [String: Bool] = [:]
+        var candidates: [String: Candidate] = [:]
+        var installedZapPaths: Set<String> = []
+
+        func isLive(_ raw: String) -> Bool {
+            let id = raw.lowercased()
+            guard !id.isEmpty else { return false }
+            if Self.isExcludedIdentifier(id) || owners.matchesIdentifier(id) { return true }
+            let stem = id.hasPrefix("group.") ? String(id.dropFirst("group.".count)) : id
+            let parts = stem.split(separator: ".")
+            // An installed app also owns service, helper and shared-group domains
+            // under its registered identifier, even when absent from the Apps table.
+            let prefixes = parts.count >= 3 ? (3...parts.count).reversed().map { parts.prefix($0).joined(separator: ".") } : []
+            for id in [id] + prefixes {
+                if Task.isCancelled { return true }
+                let registered = registrationCache[id] ?? (isBundleIDRegistered?(id) ?? isRegistered(id, paths: paths))
+                registrationCache[id] = registered
+                if registered { return true }
+            }
+            return false
+        }
+
+        func add(_ path: String, kind: LeftoverKind, identifier: String, reason: String, admin: Bool) {
+            guard !Task.isCancelled, !paths.isExcludedData(path) else { return }
+            guard paths.canInspect(path, recursively: true) else {
+                report.skippedProtectedLocations = true
+                return
+            }
+            let url = URL(fileURLWithPath: path)
+            guard let info = LibraryScanPaths.metadata(path),
+                TrashService.rejection(for: url, home: home, selfBundle: selfBundle, auditLogURL: auditLogURL) == nil
+            else { return }
+            let canonical = CoreTree.canonicalPath(path)
+            guard !paths.isExcludedData(canonical), candidates[canonical] == nil else { return }
+            candidates[canonical] = Candidate(kind: kind, identifier: identifier, reasonKey: reason, requiresAdmin: admin, info: info)
+        }
+
+        for (library, kinds, admin) in [(userLibrary, Self.userKinds, false), (systemLibrary, Array(Self.userKinds.prefix(3)), true)] {
+            for (container, kind) in kinds {
+                if Task.isCancelled { return report }
+                let directory = ZapRuleCatalog.joinPath(library, container)
+                guard paths.canInspect(directory) else {
+                    report.skippedProtectedLocations = true
+                    continue
+                }
+                for path in paths.children(of: directory, under: library) {
+                    if Task.isCancelled { return report }
+                    let stem = Self.stem((path as NSString).lastPathComponent)
+                    guard Self.isIdentifier(stem), !isLive(stem), !owners.matchesNamedIdentifier(stem) else { continue }
+                    add(path, kind: kind, identifier: stem.lowercased(), reason: "orphan.reason.bundleID", admin: admin)
+                }
+            }
+        }
+
+        for rule in zapCatalog.rules {
+            if Task.isCancelled { return report }
+            let live = isLive(rule.token) || owners.matchesName(rule.token)
+                || rule.bundleIDs.contains(where: isLive)
+                || rule.appNames.contains { owners.matchesName($0) || isLive(Self.appNameStem($0)) }
+            for raw in rule.trash {
+                if Task.isCancelled { return report }
+                if !hasFullDiskAccess, raw.hasPrefix("~/") || raw.hasPrefix("/") {
+                    let location: String
+                    if raw.hasPrefix("~/") {
+                        location = ZapRuleCatalog.joinPath(home, String(raw.dropFirst(2)))
+                    } else if raw.hasPrefix("/Library/") {
+                        location = ZapRuleCatalog.joinPath(systemLibrary, String(raw.dropFirst("/Library/".count)))
+                    } else {
+                        location = raw
+                    }
+                    if !paths.canInspect(location, recursively: true) {
+                        report.skippedProtectedLocations = true
+                        continue
+                    }
+                }
+                for path in ZapRuleCatalog.expandedPaths(
+                    for: raw, home: home, systemLibraryRoot: systemLibrary, selfBundle: selfBundle,
+                    auditLogURL: auditLogURL, hasFullDiskAccess: hasFullDiskAccess
+                ) {
+                    if Task.isCancelled { return report }
+                    if live {
+                        installedZapPaths.insert(CoreTree.canonicalPath(path))
+                        continue
+                    }
+                    // Reject shared vendor/product containers and items inside them.
+                    let library = ProtectedLocations.isSameOrInside(path, userLibrary) ? userLibrary
+                        : (ProtectedLocations.isSameOrInside(path, systemLibrary) ? systemLibrary : home)
+                    let components = path.dropFirst(library.count).split(separator: "/")
+                    guard !components.contains(where: {
+                        let stem = Self.stem(String($0))
+                        return isLive(stem) || owners.matchesContainer(stem) || owners.matchesNamedIdentifier(stem)
+                    }) else { continue }
+                    add(path, kind: .zapRule, identifier: rule.token.lowercased(), reason: "orphan.reason.zapRule",
+                        admin: library == systemLibrary && library != userLibrary)
+                }
+            }
+        }
+
+        var selectedDirectories: Set<String> = []
+        for path in candidates.keys.sorted(by: { $0.count == $1.count ? $0 < $1 : $0.count < $1.count }) {
+            if Task.isCancelled { break }
+            guard let candidate = candidates[path],
+                !installedZapPaths.contains(where: { ProtectedLocations.isSameOrInside(path, $0) || ProtectedLocations.isSameOrInside($0, path) })
+            else { continue }
+            var ancestor = (path as NSString).deletingLastPathComponent
+            while ancestor != "/" && !selectedDirectories.contains(ancestor) {
+                ancestor = (ancestor as NSString).deletingLastPathComponent
+            }
+            guard !selectedDirectories.contains(ancestor) else { continue }
+            if candidate.info.st_mode & S_IFMT == S_IFDIR { selectedDirectories.insert(path) }
+            let bytes = paths.allocatedSize(of: path)
+            if Task.isCancelled { break }
+            report.totalBytes &+= bytes
+            report.items.append(OrphanItem(
+                path: path, name: (path as NSString).lastPathComponent, identifier: candidate.identifier,
+                kind: candidate.kind, sizeBytes: bytes,
+                modifiedDate: Date(timeIntervalSince1970: Double(candidate.info.st_mtimespec.tv_sec) + Double(candidate.info.st_mtimespec.tv_nsec) / 1e9),
+                reasonKey: candidate.reasonKey, reasonDetail: candidate.identifier, requiresAdmin: candidate.requiresAdmin))
+        }
+        report.items.sort { $0.sizeBytes == $1.sizeBytes ? $0.path < $1.path : $0.sizeBytes > $1.sizeBytes }
+        return report
+    }
+
+    private static func appNameStem(_ name: String) -> String {
+        name.lowercased().hasSuffix(".app") ? String(name.dropLast(4)) : name
+    }
+
+    private static func stem(_ name: String) -> String {
+        for suffix in [".plist", ".savedstate", ".binarycookies"] where name.lowercased().hasSuffix(suffix) {
+            return String(name.dropLast(suffix.count))
+        }
+        return name
+    }
+
+    static func isTesseraIdentifier(_ value: String) -> Bool {
+        let id = value.lowercased()
+        let stem = id.hasPrefix("group.") ? String(id.dropFirst("group.".count)) : id
+        return stem == "com.b1mango.tessera" || stem.hasPrefix("com.b1mango.tessera.")
+    }
+
+    private static func isExcludedIdentifier(_ id: String) -> Bool {
+        let stem = id.hasPrefix("group.") ? String(id.dropFirst("group.".count)) : id
+        return isTesseraIdentifier(id) || stem == "com.docker.docker" || stem.hasPrefix("com.docker.docker.")
+            || stem == "loginwindow" || stem == "pbs"
+            || ["com.apple.", "org.apple.", "net.apple.", "apple.", "system.", "com.macromates.", "org.freedesktop.", "com.openssh."].contains {
+                stem.hasPrefix($0)
+            }
+    }
+
+    private struct Ownership {
+        var bundleIDs: Set<String> = []
+        var teamIDs: Set<String> = []
+        var names: Set<String> = []
+        var vendors: Set<String> = []
+        var brewNames: Set<String> = []
+        var products: [String: Set<String>] = [:]
+
+        static func normalizedName(_ raw: String) -> String {
+            let name = AppOrphanService.appNameStem(raw)
+            return String(name.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+                .filter { $0.isLetter || $0.isNumber })
+        }
+
+        mutating func add(bundleID: String, appNames: [String] = []) {
+            let id = bundleID.lowercased()
+            let normalized = appNames.map(Self.normalizedName).filter { !$0.isEmpty }
+            names.formUnion(normalized)
+            guard !id.isEmpty else { return }
+            bundleIDs.insert(id)
+            let parts = id.split(separator: ".")
+            guard parts.count >= 3 else { return }
+            let vendor = parts.prefix(2).joined(separator: ".")
+            vendors.insert(Self.normalizedName(String(parts[1])))
+            products[vendor, default: []].formUnion(normalized + [Self.normalizedName(String(parts[2]))])
+        }
+
+        func matchesIdentifier(_ raw: String) -> Bool {
+            let id = raw.lowercased()
+            let stem = id.hasPrefix("group.") ? String(id.dropFirst("group.".count)) : id
+            for value in [id, stem] {
+                let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+                if let first = parts.first, teamIDs.contains(String(first)) { return true }
+                for count in parts.indices.map({ $0 + 1 }) where bundleIDs.contains(parts.prefix(count).joined(separator: ".")) {
+                    return true
+                }
+                if parts.count >= 3, let products = products[parts.prefix(2).joined(separator: ".")],
+                    products.contains(Self.normalizedName(String(parts[2]))) { return true }
+            }
+            return false
+        }
+
+        func matchesName(_ raw: String) -> Bool {
+            let name = Self.normalizedName(raw)
+            return names.contains(name) || brewNames.contains(name)
+        }
+
+        func matchesNamedIdentifier(_ raw: String) -> Bool {
+            let stem = raw.lowercased().hasPrefix("group.") ? String(raw.dropFirst("group.".count)) : raw
+            let parts = stem.split(separator: ".")
+            guard parts.count >= 3 else { return false }
+            return brewNames.contains(Self.normalizedName(String(parts[2])))
+        }
+
+        func matchesContainer(_ raw: String) -> Bool {
+            let stem = raw.lowercased().hasPrefix("group.") ? String(raw.dropFirst("group.".count)) : raw
+            let name = Self.normalizedName(stem)
+            return vendors.contains(name) || products[stem.lowercased()] != nil
+                || matchesName(stem)
+                || names.contains(where: { $0.count >= 3 && name.hasPrefix($0) })
+                || bundleIDs.contains(where: { $0.hasPrefix(stem.lowercased() + ".") })
+        }
+    }
+
+    private func ownership(installedApps: [AppRecord], paths: LibraryScanPaths) -> Ownership {
+        var owners = Ownership()
+        for id in extraBundleIDs {
+            if Task.isCancelled { return owners }
+            owners.add(bundleID: id)
+        }
+        if let runningBundleIDsProvider {
+            for id in runningBundleIDsProvider() {
+                if Task.isCancelled { return owners }
+                owners.add(bundleID: id)
+            }
+        } else {
+            for app in NSWorkspace.shared.runningApplications {
+                if Task.isCancelled { return owners }
+                let names = [app.localizedName, app.bundleURL?.lastPathComponent].compactMap { $0 }
+                owners.add(bundleID: app.bundleIdentifier ?? "", appNames: names)
+            }
+            for bundle in Self.runningProcessBundles() {
+                if Task.isCancelled { return owners }
+                let info = paths.bundleInfo(at: bundle)
+                owners.add(bundleID: info?["CFBundleIdentifier"] as? String ?? "", appNames: [(bundle as NSString).lastPathComponent])
+            }
+        }
+        func addEmbedded(in bundle: String) {
+            guard paths.canInspect(bundle) else { return }
+            let bundle = CoreTree.canonicalPath(bundle)
+            for (relative, ext) in Self.embeddedRoots {
+                if Task.isCancelled { return }
+                let directory = ZapRuleCatalog.joinPath(bundle, relative)
+                for item in paths.children(of: directory, under: bundle) where (item as NSString).pathExtension.lowercased() == ext {
+                    if Task.isCancelled { return }
+                    guard let info = paths.bundleInfo(at: item), let id = info["CFBundleIdentifier"] as? String else { continue }
+                    owners.add(bundleID: id)
+                }
+            }
+        }
+        for app in installedApps {
+            if Task.isCancelled { return owners }
+            owners.add(bundleID: app.bundleID, appNames: [app.name, app.url.lastPathComponent, app.caskToken ?? ""])
+            if !app.teamID.isEmpty { owners.teamIDs.insert(app.teamID.lowercased()) }
+            addEmbedded(in: app.path)
+        }
+        for rawRoot in systemAppRoots {
+            let root = LibraryScanPaths.standardized(rawRoot)
+            for item in paths.children(of: root, under: root) where (item as NSString).pathExtension.lowercased() == "app" {
+                if Task.isCancelled { return owners }
+                guard let info = paths.bundleInfo(at: item), let id = info["CFBundleIdentifier"] as? String else { continue }
+                owners.add(bundleID: id, appNames: [(item as NSString).lastPathComponent])
+                addEmbedded(in: item)
+            }
+        }
+        let readableCaskrooms = caskrooms.filter {
+            let root = $0.standardizedFileURL.path
+            return paths.canInspect(root, recursively: true) && paths.isUnredirected(root, under: root)
+        }
+        if !Task.isCancelled && !readableCaskrooms.isEmpty {
+            owners.brewNames.formUnion(HomebrewCaskInfo(caskrooms: readableCaskrooms).appNames.map(Ownership.normalizedName))
+        }
+        for rawRoot in readableCaskrooms.map(\.path) + cellarRoots {
+            let root = LibraryScanPaths.standardized(rawRoot)
+            for item in paths.children(of: root, under: root) {
+                if Task.isCancelled { return owners }
+                guard let info = LibraryScanPaths.metadata(item), info.st_mode & S_IFMT == S_IFDIR else { continue }
+                owners.brewNames.insert(Ownership.normalizedName((item as NSString).lastPathComponent))
+            }
+        }
+        return owners
+    }
+
+    static func registeredApplicationURLs(for id: String) -> [URL] {
+        let workspace = NSWorkspace.shared
+        let preferred = workspace.urlForApplication(withBundleIdentifier: id)
+        return [preferred].compactMap { $0 } + workspace.urlsForApplications(withBundleIdentifier: id)
+    }
+
+    private func isRegistered(_ id: String, paths: LibraryScanPaths) -> Bool {
+        guard Self.isIdentifier(id) else { return false }
+        func isInTrash(_ path: String) -> Bool {
+            path.split(separator: "/").contains { [".trash", ".trashes"].contains($0.lowercased()) }
+        }
+        return registeredApplicationURLsProvider(id).contains { url in
+            guard url.isFileURL, !isInTrash(url.standardizedFileURL.path) else { return false }
+            // Preserve data when consent prevents verification of the registered URL.
+            guard paths.canInspect(url.path) else { return true }
+            return FileManager.default.fileExists(atPath: url.path) && !isInTrash(CoreTree.canonicalPath(url.path))
+        }
+    }
+
+    private static func runningProcessBundles() -> Set<String> {
+        let estimated = proc_listallpids(nil, 0)
+        guard estimated > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(estimated) + 128)
+        let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+        guard count > 0 else { return [] }
+        var buffer = [CChar](repeating: 0, count: 4096) // PROC_PIDPATHINFO_MAXSIZE
+        var bundles: Set<String> = []
+        for pid in pids.prefix(Int(count)) where pid > 0 {
+            if Task.isCancelled { break }
+            let length = buffer.withUnsafeMutableBufferPointer { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
+            guard length > 0 else { continue }
+            let executable = buffer.withUnsafeBufferPointer { pointer in
+                pointer.baseAddress.map { String(cString: $0) } ?? ""
+            }
+            var current = (executable as NSString).deletingLastPathComponent
+            while !current.isEmpty && current != "/" {
+                if (current as NSString).pathExtension.lowercased() == "app" { bundles.insert(current) }
+                current = (current as NSString).deletingLastPathComponent
+            }
+        }
+        return bundles
+    }
+}

@@ -84,6 +84,7 @@ final class AppModel {
     private(set) var searchFocusRequest = 0
 
     let apps: AppsModel
+    let maintenance: AppsMaintenanceModel
     let space: SpaceModel
     let system = SystemStatusModel()
 
@@ -100,13 +101,20 @@ final class AppModel {
         self.abiVersion = ts_abi_version()
         self.deviceName = renderer?.device.name
         self.apps = AppsModel(defaults: defaults)
+        self.maintenance = AppsMaintenanceModel()
         self.space = SpaceModel(defaults: defaults)
         self.appearance = AppearanceMode(rawValue: defaults.string(forKey: Self.appearanceKey) ?? "") ?? .system
         let space = self.space
         let apps = self.apps
+        let maintenance = self.maintenance
         system.onFullDiskAccessChange = {
             space.updateFullDiskAccess($0)
             apps.updateFullDiskAccess($0)
+            maintenance.updateFullDiskAccess($0)
+        }
+        maintenance.installedAppsProvider = { (apps.records, apps.lastScan != nil && !apps.isLoading) }
+        apps.onRecordsUpdated = {
+            maintenance.onInstalledAppsUpdated(ready: apps.lastScan != nil && !apps.isLoading)
         }
         space.appSnapshotProvider = { (apps.records, apps.footprintsByAppPath) }
         space.onRequestAppsReload = { apps.reload() }
@@ -130,14 +138,24 @@ final class AppModel {
     var searchText: String {
         get {
             switch section {
-            case .apps: apps.query.searchText
+            case .apps:
+                switch maintenance.activeTab {
+                case .installed: apps.query.searchText
+                case .orphans: maintenance.orphanSearchText
+                case .startup: maintenance.startupSearchText
+                }
             case .space: space.searchText
             case .permissions: ""
             }
         }
         set {
             switch section {
-            case .apps: apps.query.searchText = newValue
+            case .apps:
+                switch maintenance.activeTab {
+                case .installed: apps.query.searchText = newValue
+                case .orphans: maintenance.orphanSearchText = newValue
+                case .startup: maintenance.startupSearchText = newValue
+                }
             case .space: space.searchText = newValue
             case .permissions: break
             }
@@ -145,7 +163,18 @@ final class AppModel {
     }
 
     var searchPlaceholder: String {
-        L10n.string(section == .space ? "search.placeholder.space" : "search.placeholder.apps")
+        switch section {
+        case .apps:
+            switch maintenance.activeTab {
+            case .installed: L10n.string("search.placeholder.apps")
+            case .orphans: L10n.string("search.placeholder.orphans")
+            case .startup: L10n.string("search.placeholder.startup")
+            }
+        case .space:
+            L10n.string("search.placeholder.space")
+        case .permissions:
+            L10n.string("search.placeholder.apps")
+        }
     }
 
     func requestSearchFocus() {

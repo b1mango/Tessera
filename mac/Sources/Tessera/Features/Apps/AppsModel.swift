@@ -79,6 +79,7 @@ final class AppsModel {
     }
 
     @ObservationIgnored var onFootprintsUpdated: (@MainActor () -> Void)?
+    @ObservationIgnored var onRecordsUpdated: (@MainActor () -> Void)?
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let service = AppInventoryService()
@@ -219,6 +220,7 @@ final class AppsModel {
             self.install(records)
             self.lastScan = Date()
             self.isLoading = false
+            self.onRecordsUpdated?()
             self.enrichFootprints(for: records)
         }
     }

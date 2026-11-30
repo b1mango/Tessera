@@ -134,10 +134,31 @@ struct RootView: View {
     private var subtitle: String {
         switch model.section {
         case .apps:
-            let summary = model.apps.summary
-            return model.apps.isLoading && summary.count == 0
-                ? L10n.string("apps.loading")
-                : L10n.format("apps.subtitle", Format.count(summary.count), Format.bytes(summary.totalBytes))
+            switch model.maintenance.activeTab {
+            case .installed:
+                let summary = model.apps.summary
+                return model.apps.isLoading && summary.count == 0
+                    ? L10n.string("apps.loading")
+                    : L10n.format("apps.subtitle", Format.count(summary.count), Format.bytes(summary.totalBytes))
+            case .orphans:
+                if model.maintenance.isScanningOrphans && !model.maintenance.hasScannedOrphans {
+                    return L10n.string("orphans.scanning")
+                }
+                return L10n.format(
+                    "orphans.subtitle",
+                    Format.count(model.maintenance.orphanReport.items.count),
+                    Format.bytes(model.maintenance.orphanReport.totalBytes)
+                )
+            case .startup:
+                if model.maintenance.isScanningStartup && !model.maintenance.hasScannedStartup {
+                    return L10n.string("startup.scanning")
+                }
+                return L10n.format(
+                    "startup.subtitle",
+                    Format.count(model.maintenance.startupItems.count),
+                    Format.count(model.maintenance.brokenStartupCount)
+                )
+            }
         case .space:
             return model.space.viewMode == .byApp
                 ? L10n.string("space.byApp.subtitle")
