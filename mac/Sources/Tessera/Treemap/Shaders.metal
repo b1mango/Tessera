@@ -150,9 +150,9 @@ fragment float4 treemap_fragment(VertexOut in [[stage_in]],
     float3 kAccent = t.accent.rgb;
     float px = 1.0 / max(u.scale, 1.0);  // one device pixel in points
 
-    float inset = is_root ? 0.0 : (glass ? (is_dir ? 0.85 : 0.60) : (is_dir ? 0.5 : 0.75));
+    float inset = is_root ? 0.0 : (glass ? (is_dir ? 1.5 : 1.0) : (is_dir ? 0.5 : 0.75));
     float2 half_size = max(in.size * 0.5 - inset, float2(0.0));
-    float radius = is_root ? 0.0 : min(glass ? (is_dir ? 2.5 : 1.5) : (is_dir ? 4.0 : 3.0), min(half_size.x, half_size.y));
+    float radius = is_root ? 0.0 : min(glass ? (is_dir ? 5.0 : 3.0) : (is_dir ? 4.0 : 3.0), min(half_size.x, half_size.y));
     float d = rounded_box(in.local - in.size * 0.5, half_size, radius);
     float coverage = clamp(0.5 - d / px, 0.0, 1.0);
     if (coverage <= 0.0) {
@@ -165,68 +165,78 @@ fragment float4 treemap_fragment(VertexOut in [[stage_in]],
         base = mix(base, float3(1.0), 0.22);
     }
     float3 rgb;
+    float alpha = 1.0;
     if (glass) {
         float2 uv = clamp((in.local - inset) / max(in.size - inset * 2.0, float2(1.0)), 0.0, 1.0);
         float top_dist = in.local.y - inset;
         float bottom_dist = (in.size.y - inset) - in.local.y;
         float left_dist = in.local.x - inset;
         float right_dist = (in.size.x - inset) - in.local.x;
-        float grain = glass_grain(in.position.xy) * (dark ? 0.012 : 0.008);
+        float grain = glass_grain(in.position.xy) * (dark ? 0.018 : 0.012);
+        // Soft diagonal studio reflection across each glass pane.
+        float diag_sheen = pow(clamp(1.0 - (uv.y * 0.78 + uv.x * 0.22), 0.0, 1.0), 2.1);
 
         if (is_root) {
-            rgb = kCanvas;
+            // Let the translucent canvas & behind-window vibrancy show cleanly.
+            discard_fragment();
         } else if (is_aggregate) {
-            // Frosted micro-grid glass tile for merged small items.
-            float3 fill = dark ? mix(kCanvas, base, 0.24) : mix(kCanvas, base, 0.16);
+            float3 fill = dark ? mix(kCanvas, base, 0.30) : mix(float3(1.0), base, 0.20);
             float cell = 4.5 * u.scale;
             float2 g = fract(in.position.xy / cell) - 0.5;
             float dots = clamp(1.35 - length(g) * cell, 0.0, 1.0);
-            rgb = mix(fill, dark ? float3(0.85, 0.90, 0.98) : float3(0.15, 0.20, 0.28), 0.10 * dots);
-            float edge = clamp((d + max(px, 0.6)) / px + 0.5, 0.0, 1.0);
-            float3 rim = dark ? mix(kCanvas, base, 0.42) : mix(kCanvas, base, 0.36);
-            rgb = mix(rgb, rim, edge * 0.65);
+            rgb = mix(fill, dark ? float3(0.88, 0.93, 1.0) : float3(0.14, 0.20, 0.30), 0.14 * dots);
+            float edge = clamp((d + max(px, 0.8)) / px + 0.5, 0.0, 1.0);
+            rgb = mix(rgb, dark ? float3(0.85, 0.91, 1.0) : float3(1.0), edge * (dark ? 0.18 : 0.55));
+            alpha = dark ? 0.52 : 0.48;
         } else if (is_dir) {
-            // Smoked-glass architectural container with overhead specular top rim.
-            float3 body = dark ? mix(kCanvas, base, 0.20) : mix(float3(1.0), base, 0.13);
-            float sheen = pow(1.0 - uv.y, 2.2) * (dark ? 0.038 : 0.045);
-            body = mix(body, dark ? float3(0.88, 0.93, 1.0) : float3(1.0), sheen);
+            // Translucent smoked-glass container with luminous top specular rim.
+            float3 body = dark ? mix(kCanvas, base, 0.26) : mix(float3(0.98, 0.99, 1.0), base, 0.16);
+            body = mix(body, dark ? float3(0.85, 0.92, 1.0) : float3(1.0), diag_sheen * (dark ? 0.11 : 0.30));
 
-            // Subtle frosted header pane strip at the top of directory panels.
-            float strip_h = min(18.0, in.size.y * 0.25);
+            // Frosted glass header strip on directory containers.
+            float strip_h = min(19.0, in.size.y * 0.25);
             if (in.size.y >= 26.0 && top_dist <= strip_h) {
-                body = mix(body, dark ? mix(base, float3(1.0), 0.25) : float3(1.0), dark ? 0.08 : 0.35);
+                body = mix(body, dark ? mix(base, float3(1.0), 0.38) : float3(1.0), dark ? 0.14 : 0.48);
+                // Crisp frosted divider hairline below the title strip.
+                if (abs(top_dist - strip_h) <= max(px, 0.6)) {
+                    body = mix(body, dark ? float3(1.0) : base, dark ? 0.12 : 0.22);
+                }
             }
 
-            // Crisp 1px perimeter frosted bevel.
-            float border_w = max(px, 0.75);
+            // Crisp frosted glass outer bevel (brighter top/left catchlight).
+            float border_w = max(px, 1.0);
             float edge = clamp((d + border_w) / px + 0.5, 0.0, 1.0);
-            float3 border_col = dark ? mix(kCanvas, base, 0.56) : mix(kCanvas, base, 0.46);
-            rgb = mix(body, border_col, edge);
+            float3 rim_col = dark ? mix(base, float3(0.92, 0.96, 1.0), 0.38) : mix(base, float3(1.0), 0.25);
+            rgb = mix(body, rim_col, edge * (dark ? 0.62 : 0.55));
 
-            // Signature luminous top-edge specular accent rim (stronger on depth 1 panels).
-            float top_rim_h = in.depth == 1u ? max(1.6, px * 2.0) : max(1.0, px * 1.3);
+            // Signature edge-lit top specular accent bar (prominent on depth 1 glass panels).
+            float top_rim_h = in.depth == 1u ? max(2.0, px * 2.5) : max(1.2, px * 1.5);
             float top_rim = clamp(1.0 - max(top_dist - (top_rim_h - px), 0.0) / px, 0.0, 1.0);
-            float3 specular = dark ? mix(base, float3(0.95, 0.98, 1.0), in.depth == 1u ? 0.32 : 0.18)
-                                   : mix(base, float3(0.10, 0.14, 0.22), 0.15);
-            rgb = mix(rgb, specular, top_rim * (in.depth == 1u ? 0.88 : 0.55));
-            rgb += grain * 0.6;
+            float3 specular = dark ? mix(base, float3(1.0), in.depth == 1u ? 0.48 : 0.28)
+                                   : mix(base, float3(0.15, 0.22, 0.32), 0.10);
+            rgb = mix(rgb, specular, top_rim * (in.depth == 1u ? 0.95 : 0.65));
+            rgb += grain * 0.5;
+            alpha = dark ? 0.46 : 0.44;
         } else {
-            // Leaf pane: translucent smoked glass with soft sheen + machined 1px bevel.
-            float3 pane = dark ? mix(kCanvas, base, 0.44) : mix(float3(0.98, 0.99, 1.0), base, 0.34);
-            float sheen = pow(1.0 - uv.y, 1.7) * (dark ? 0.055 : 0.085);
-            pane = mix(pane, float3(1.0), sheen);
+            // Leaf pane: translucent beveled smoked glass tile catching overhead studio light.
+            float3 pane = dark ? mix(kCanvas, base, 0.52) : mix(float3(0.97, 0.99, 1.0), base, 0.34);
+            // Pronounced upper-half glass sheen + subtle bottom depth tint.
+            pane = mix(pane, float3(1.0), diag_sheen * (dark ? 0.16 : 0.38));
+            pane = mix(pane, dark ? float3(0.03, 0.04, 0.07) : mix(base, float3(0.12, 0.18, 0.28), 0.35),
+                       uv.y * (dark ? 0.22 : 0.08));
 
-            // Top & left catchlight vs bottom & right subtle recessed glass groove.
-            float bevel_w = max(px, 0.75);
+            // Machined 1px glass edge bevel: bright top-left specular catchlight + dark bottom-right groove.
+            float bevel_w = max(px, 1.0);
             float top_catch = clamp(1.0 - max(top_dist - (bevel_w - px), 0.0) / px, 0.0, 1.0);
             float left_catch = clamp(1.0 - max(left_dist - (bevel_w - px), 0.0) / px, 0.0, 1.0);
             float bot_shade = clamp(1.0 - max(bottom_dist - (bevel_w - px), 0.0) / px, 0.0, 1.0);
             float right_shade = clamp(1.0 - max(right_dist - (bevel_w - px), 0.0) / px, 0.0, 1.0);
 
-            pane = mix(pane, float3(1.0), max(top_catch, left_catch * 0.55) * (dark ? 0.14 : 0.38));
-            pane = mix(pane, dark ? float3(0.02, 0.03, 0.05) : mix(base, float3(0.10, 0.14, 0.22), 0.45),
-                       max(bot_shade, right_shade * 0.75) * (dark ? 0.36 : 0.18));
+            pane = mix(pane, float3(1.0), max(top_catch, left_catch * 0.65) * (dark ? 0.28 : 0.68));
+            pane = mix(pane, dark ? float3(0.01, 0.02, 0.04) : mix(base, float3(0.08, 0.12, 0.20), 0.50),
+                       max(bot_shade, right_shade * 0.80) * (dark ? 0.48 : 0.24));
             rgb = pane + grain;
+            alpha = dark ? 0.74 : 0.70;
         }
     } else if (is_root) {
         rgb = dark ? mix(kCanvas, float3(1.0), 0.015) : mix(kCanvas, float3(0.0), 0.015);
@@ -280,7 +290,8 @@ fragment float4 treemap_fragment(VertexOut in [[stage_in]],
                     (!is_root && !is_aggregate && in.node == t.selectedNode);
     bool matched = (in.flags & kFlagMatch) != 0;
     if (hovered && !is_dir) {
-        rgb = mix(rgb, float3(1.0), glass ? (dark ? 0.11 : 0.22) : (dark ? 0.10 : 0.18));
+        rgb = mix(rgb, float3(1.0), glass ? (dark ? 0.20 : 0.34) : (dark ? 0.10 : 0.18));
+        if (glass) { alpha = min(1.0, alpha + 0.14); }
     }
     if (selected || hovered || matched) {
         // Inner stroke hugging the rounded edge, anti-aliased over one pixel.
@@ -290,7 +301,8 @@ fragment float4 treemap_fragment(VertexOut in [[stage_in]],
         float3 tint = (selected || matched) ? kAccent : hover_tint;
         float strength = selected ? 1.0 : (hovered ? 0.9 : 0.75);
         rgb = mix(rgb, tint, ring * strength);
+        if (glass) { alpha = mix(alpha, 1.0, ring * strength); }
     }
 
-    return float4(clamp(rgb, 0.0, 1.0), coverage);
+    return float4(clamp(rgb, 0.0, 1.0), alpha * coverage);
 }

@@ -245,19 +245,24 @@ struct SpaceView: View {
 
     @ViewBuilder private var canvas: some View {
         if let renderer = model.renderer {
-            TreemapView(
-                model: space,
-                renderer: renderer,
-                state: TreemapViewState(
-                    treeVersion: space.treeVersion,
-                    focus: space.focus,
-                    maxDepth: space.layoutMaxDepth,
-                    selected: space.selected,
-                    searchText: space.searchText,
-                    resetZoomRequest: space.resetZoomRequest,
-                    visualStyle: space.visualStyle
+            ZStack {
+                if space.visualStyle == .glass {
+                    GlassBackdropView()
+                }
+                TreemapView(
+                    model: space,
+                    renderer: renderer,
+                    state: TreemapViewState(
+                        treeVersion: space.treeVersion,
+                        focus: space.focus,
+                        maxDepth: space.layoutMaxDepth,
+                        selected: space.selected,
+                        searchText: space.searchText,
+                        resetZoomRequest: space.resetZoomRequest,
+                        visualStyle: space.visualStyle
+                    )
                 )
-            )
+            }
         } else {
             ContentUnavailableView(
                 L10n.string("status.noMetal"), systemImage: "exclamationmark.triangle",
@@ -405,6 +410,23 @@ struct SpaceView: View {
         .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
         .padding(.top, 10)
         .padding(.trailing, 12)
+    }
+}
+
+/// True behind-window macOS frosted glass vibrancy layer sitting underneath the
+/// translucent Metal canvas when `.glass` visual style is active.
+private struct GlassBackdropView: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .hudWindow
+        view.blendingMode = .behindWindow
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        let dark = nsView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        nsView.material = dark ? .hudWindow : .underWindowBackground
     }
 }
 

@@ -87,9 +87,9 @@ final class Renderer {
         nonisolated static let light = Theme(
             canvas: SIMD4(0.957, 0.961, 0.969, 0), accent: SIMD4(0.000, 0.478, 1.000, 1))
         nonisolated static let glassDark = Theme(
-            canvas: SIMD4(0.086, 0.098, 0.137, 1), accent: SIMD4(0.451, 0.729, 1.000, 1), options: glassOption)
+            canvas: SIMD4(0.075, 0.088, 0.128, 1), accent: SIMD4(0.480, 0.760, 1.000, 1), options: glassOption)
         nonisolated static let glassLight = Theme(
-            canvas: SIMD4(0.925, 0.941, 0.961, 0), accent: SIMD4(0.000, 0.478, 1.000, 1), options: glassOption)
+            canvas: SIMD4(0.910, 0.932, 0.960, 0), accent: SIMD4(0.000, 0.478, 1.000, 1), options: glassOption)
 
         nonisolated static func make(dark: Bool, style: TreemapVisualStyle) -> Theme {
             switch (dark, style) {
@@ -103,7 +103,17 @@ final class Renderer {
         var isDark: Bool { canvas.w > 0.5 }
         var isGlass: Bool { (options & Self.glassOption) != 0 }
         var clearColor: MTLClearColor {
-            MTLClearColor(red: Double(canvas.x), green: Double(canvas.y), blue: Double(canvas.z), alpha: 1)
+            if isGlass {
+                // Premultiplied translucent backdrop so behind-window vibrancy breathes through.
+                let alpha = isDark ? 0.66 : 0.56
+                return MTLClearColor(
+                    red: Double(canvas.x) * alpha,
+                    green: Double(canvas.y) * alpha,
+                    blue: Double(canvas.z) * alpha,
+                    alpha: alpha
+                )
+            }
+            return MTLClearColor(red: Double(canvas.x), green: Double(canvas.y), blue: Double(canvas.z), alpha: 1)
         }
     }
 

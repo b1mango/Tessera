@@ -91,7 +91,7 @@ final class TreemapNSView: NSView {
     }
 
     override func makeBackingLayer() -> CALayer { metalLayer }
-    override var isOpaque: Bool { true }
+    override var isOpaque: Bool { state.visualStyle == .classic }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
@@ -305,15 +305,20 @@ final class TreemapNSView: NSView {
 
     private func applyTheme() {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let glass = state.visualStyle == .glass
         var theme = Renderer.Theme.make(dark: dark, style: state.visualStyle)
         theme.selectedNode = state.selected ?? Renderer.noHoveredNode
+        metalLayer.isOpaque = !glass
         if renderer.theme != theme {
             renderer.theme = theme
-            metalLayer.backgroundColor = CGColor(
-                srgbRed: CGFloat(theme.canvas.x), green: CGFloat(theme.canvas.y), blue: CGFloat(theme.canvas.z),
-                alpha: 1)
+            metalLayer.backgroundColor =
+                glass
+                ? CGColor(red: 0, green: 0, blue: 0, alpha: 0)
+                : CGColor(
+                    srgbRed: CGFloat(theme.canvas.x), green: CGFloat(theme.canvas.y), blue: CGFloat(theme.canvas.z),
+                    alpha: 1)
         }
-        labels.updateAppearance(dark: dark, glass: state.visualStyle == .glass)
+        labels.updateAppearance(dark: dark, glass: glass)
     }
 
     private func render() {
