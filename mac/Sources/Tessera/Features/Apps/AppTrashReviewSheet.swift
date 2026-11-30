@@ -151,7 +151,8 @@ struct AppTrashReviewSheet: View {
         let uninstallers = apps.detectedBundledUninstallers
         let casks = apps.detectedHomebrewCasks
         let receipts = apps.detectedPkgReceiptIDs
-        if !uninstallers.isEmpty || !casks.isEmpty || !receipts.isEmpty {
+        let tccCandidates = apps.resettableTCCAppCandidates
+        if !uninstallers.isEmpty || !casks.isEmpty || !receipts.isEmpty || !tccCandidates.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(uninstallers, id: \.path) { entry in
                     HStack(spacing: 10) {
@@ -218,6 +219,26 @@ struct AppTrashReviewSheet: View {
                     .toggleStyle(.checkbox)
                     .font(.system(size: 12))
                     .disabled(running)
+                }
+                if !tccCandidates.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Toggle(
+                            L10n.format("uninstall.review.tccResetToggle", Format.count(tccCandidates.count)),
+                            isOn: Binding(
+                                get: { apps.resetTCCBeforeUninstall },
+                                set: { apps.resetTCCBeforeUninstall = $0 }
+                            )
+                        )
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 12))
+                        .disabled(running)
+                        if apps.resetTCCBeforeUninstall {
+                            Text(L10n.string("uninstall.review.tccResetHint"))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 18)
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 20)
@@ -363,7 +384,7 @@ struct AppTrashReviewSheet: View {
     // MARK: Result
 
     private func result(_ report: TrashBatchReport) -> some View {
-        let commandResults = apps.lastCaskResults + apps.lastPkgForgetResults
+        let commandResults = apps.lastTCCResetResults + apps.lastCaskResults + apps.lastPkgForgetResults
         let hasFailure = !report.failed.isEmpty || commandResults.contains(where: { !$0.succeeded })
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {

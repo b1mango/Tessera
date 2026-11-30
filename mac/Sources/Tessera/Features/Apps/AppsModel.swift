@@ -56,9 +56,14 @@ final class AppsModel {
     private(set) var brewCaskSelectedAppPaths: Set<String> = []
     /// Whether to run `pkgutil --forget` for trashed `.pkg` receipts.
     var forgetPkgReceipts = true
+    /// Whether to run `tccutil reset All <bundleID>` BEFORE trashing eligible apps
+    /// (opt-in so cancelled/failed app removals never silently wipe permissions of
+    /// a still-installed app; runs before Trash to avoid macOS `-10814`).
+    var resetTCCBeforeUninstall = false
     /// Optional status feedback after launching a bundled uninstaller.
     private(set) var bundledUninstallerResult: CommandActionResult?
     /// Additional command results from the most recent uninstall execution.
+    private(set) var lastTCCResetResults: [CommandActionResult] = []
     private(set) var lastCaskResults: [CommandActionResult] = []
     private(set) var lastPkgForgetResults: [CommandActionResult] = []
 
@@ -89,6 +94,7 @@ final class AppsModel {
     @ObservationIgnored let trashService: TrashService
     @ObservationIgnored let leftoverService: AppLeftoverService
     @ObservationIgnored let uninstallService: AppUninstallService
+    @ObservationIgnored let tccResetService: TCCResetService
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var footprintTask: Task<Void, Never>?
     @ObservationIgnored private var planTask: Task<Void, Never>?
@@ -109,13 +115,16 @@ final class AppsModel {
         trashService: TrashService = TrashService(),
         leftoverService: AppLeftoverService = AppLeftoverService(),
         uninstallService: AppUninstallService? = nil,
+        tccResetService: TCCResetService? = nil,
         fullDiskAccess: Bool? = nil
     ) {
         self.defaults = defaults
         self.inventoryRoots = inventoryRoots
         self.trashService = trashService
         self.leftoverService = leftoverService
-        self.uninstallService = uninstallService ?? AppUninstallService(trashService: trashService)
+        let resolvedUninstall = uninstallService ?? AppUninstallService(trashService: trashService)
+        self.uninstallService = resolvedUninstall
+        self.tccResetService = tccResetService ?? TCCResetService(log: trashService.log, runner: resolvedUninstall.runner)
         self.fullDiskAccess = fullDiskAccess
         self.columns = AppColumnSettings.load(from: defaults)
         self.includeSystemApps = defaults.bool(forKey: Self.includeSystemKey)
@@ -412,7 +421,9 @@ final class AppsModel {
         selectedLeftoverPaths = []
         brewCaskSelectedAppPaths = []
         forgetPkgReceipts = true
+        resetTCCBeforeUninstall = false
         bundledUninstallerResult = nil
+        lastTCCResetResults = []
         lastCaskResults = []
         lastPkgForgetResults = []
         runningCandidatePaths = TrashService.runningPaths(of: candidates.map { TrashTarget($0) })
@@ -616,6 +627,27 @@ final class AppsModel {
         Array(Set(uninstallPlans.flatMap(\.pkgReceiptIDs))).sorted()
     }
 
+    /// Real, non-symlink, non-Apple, non-Tessera apps in the review batch whose
+    /// bundle ID is NOT also used by another remaining installed app copy.
+    var resettableTCCAppCandidates: [AppRecord] {
+        let candidatePaths = Set(trashCandidates.map(\.path))
+        let remainingBundleIDs = Set(
+            records.filter { !candidatePaths.contains($0.path) }.map { $0.bundleID.lowercased() }
+        )
+        var seenBundleIDs = Set<String>()
+        return trashCandidates.filter { app in
+            guard let id = trashCandidateIdentities[app.path], !id.isSymlink else { return false }
+            let lower = app.bundleID.lowercased()
+            guard TCCAuditService.validBundleID(app.bundleID),
+                !TCCAuditService.isAppleClient(app.bundleID, appIsApple: app.isApple),
+                !TCCAuditService.isTesseraClient(app.bundleID),
+                !remainingBundleIDs.contains(lower),
+                seenBundleIDs.insert(lower).inserted
+            else { return false }
+            return true
+        }
+    }
+
     var selectedLeftovers: [AppLeftoverItem] {
         planLeftovers.filter { selectedLeftoverPaths.contains($0.path) }
     }
@@ -694,6 +726,7 @@ final class AppsModel {
     /// Immutable execution snapshot captured BEFORE any `await` so in-flight UI
     /// state cannot mutate the active batch.
     private struct ExecutionSnapshot {
+        let resetTCCApps: [(app: AppRecord, identity: FileIdentity)]
         let brewApps: [(app: AppRecord, token: String, prefix: String, identity: FileIdentity?)]
         let trashAppTargets: [TrashTarget]
         let symlinkAppPaths: Set<String>
@@ -716,6 +749,13 @@ final class AppsModel {
             trashCandidates.filter { trashCandidateIdentities[$0.path]?.isSymlink == true }.map(\.path)
         )
         // Capture immutable execution snapshot before any asynchronous mutation.
+        let tccResetEntries: [(app: AppRecord, identity: FileIdentity)] =
+            resetTCCBeforeUninstall
+            ? resettableTCCAppCandidates.compactMap { app in
+                guard let id = trashCandidateIdentities[app.path], !id.isSymlink else { return nil }
+                return (app, id)
+            }
+            : []
         let brewPaths = Set(
             trashCandidates
                 .filter {
@@ -727,6 +767,7 @@ final class AppsModel {
                 .map(\.path)
         )
         let snapshot = ExecutionSnapshot(
+            resetTCCApps: tccResetEntries,
             brewApps: trashCandidates.compactMap { app in
                 guard brewPaths.contains(app.path), let token = app.caskToken, let prefix = app.caskPrefix else {
                     return nil
@@ -753,9 +794,33 @@ final class AppsModel {
             )
         )
 
+        var tccResetResults: [CommandActionResult] = []
         var caskResults: [CommandActionResult] = []
         var brewRemovedPaths = Set<String>()
         var auditLogError: String?
+
+        // PHASE 0: Pre-uninstall TCC permission reset (`tccutil reset All <bundleID>`).
+        // MUST execute BEFORE `.app` removal so LaunchServices still resolves the bundle ID
+        // (macOS rejects `tccutil reset` with `-10814` once the bundle is in Trash).
+        // Re-verify the frozen app identity before resetting so a replaced bundle is never touched.
+        for entry in snapshot.resetTCCApps {
+            guard let currentID = FileIdentity.capture(atPath: entry.app.path), currentID == entry.identity else {
+                tccResetResults.append(
+                    CommandActionResult(
+                        title: L10n.format("tcc.reset.action", "All \(entry.app.bundleID)"),
+                        command: "/usr/bin/tccutil reset All \(entry.app.bundleID)",
+                        succeeded: false,
+                        error: TrashRejection.identityChanged.message
+                    )
+                )
+                continue
+            }
+            let results = await tccResetService.resetAppBeforeUninstall(bundleID: entry.app.bundleID, services: ["All"])
+            tccResetResults.append(contentsOf: results)
+            if auditLogError == nil {
+                auditLogError = results.compactMap(\.auditLogError).first
+            }
+        }
 
         // PHASE 1A: Homebrew Cask `.app` uninstalls (`brew uninstall --cask`, no `--zap`).
         // Verify frozen identity BEFORE stopping running processes, then re-verify inside uninstallHomebrewCask.
@@ -902,6 +967,7 @@ final class AppsModel {
             }
         }
 
+        lastTCCResetResults = tccResetResults
         lastCaskResults = caskResults
         lastPkgForgetResults = pkgForgetResults
 
@@ -935,6 +1001,7 @@ final class AppsModel {
         brewCaskSelectedAppPaths = []
         runningCandidatePaths = []
         bundledUninstallerResult = nil
+        lastTCCResetResults = []
         lastCaskResults = []
         lastPkgForgetResults = []
     }

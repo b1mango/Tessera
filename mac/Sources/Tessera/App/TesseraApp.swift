@@ -164,7 +164,18 @@ struct RootView: View {
                 ? L10n.string("space.byApp.subtitle")
                 : model.space.location.title
         case .permissions:
-            return L10n.string("permissions.subtitle")
+            if model.system.hasFullDiskAccess != true {
+                return L10n.string("permissions.subtitle")
+            }
+            if model.permissions.isScanning && !model.permissions.hasScanned {
+                return L10n.string("permissions.scanning")
+            }
+            return L10n.format(
+                "permissions.subtitle.counts",
+                Format.count(model.permissions.totalCount),
+                Format.count(model.permissions.orphanCount),
+                Format.count(model.permissions.highRiskDormantCount)
+            )
         }
     }
 
@@ -190,7 +201,7 @@ struct RootView: View {
                 focusRequest: model.searchFocusRequest
             )
             .frame(width: 240)
-            .disabled(model.section == .permissions)
+            .disabled(model.section == .permissions && model.system.hasFullDiskAccess != true)
         }
         ToolbarItem(placement: .primaryAction) {
             Button {

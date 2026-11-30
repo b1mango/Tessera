@@ -68,6 +68,7 @@ final class AppModel {
     var section: AppSection = .apps {
         didSet {
             if section == .space { space.activate() }
+            if section == .permissions { permissions.activate() }
         }
     }
 
@@ -86,6 +87,7 @@ final class AppModel {
     let apps: AppsModel
     let maintenance: AppsMaintenanceModel
     let space: SpaceModel
+    let permissions: PermissionsModel
     let system = SystemStatusModel()
 
     @ObservationIgnored let renderer: Renderer?
@@ -103,23 +105,27 @@ final class AppModel {
         self.apps = AppsModel(defaults: defaults)
         self.maintenance = AppsMaintenanceModel()
         self.space = SpaceModel(defaults: defaults)
+        self.permissions = PermissionsModel()
         self.appearance = AppearanceMode(rawValue: defaults.string(forKey: Self.appearanceKey) ?? "") ?? .system
         let space = self.space
         let apps = self.apps
         let maintenance = self.maintenance
+        let permissions = self.permissions
         system.onFullDiskAccessChange = {
             space.updateFullDiskAccess($0)
             apps.updateFullDiskAccess($0)
             maintenance.updateFullDiskAccess($0)
+            permissions.updateFullDiskAccess($0)
         }
-        maintenance.installedAppsProvider = {
+        let provider: @MainActor () -> (records: [AppRecord], ready: Bool, generation: UInt64) = {
             (records: apps.records, ready: apps.lastScan != nil && !apps.isLoading, generation: apps.inventoryGeneration)
         }
+        maintenance.installedAppsProvider = provider
+        permissions.installedAppsProvider = provider
         apps.onRecordsUpdated = {
-            maintenance.onInstalledAppsUpdated(
-                ready: apps.lastScan != nil && !apps.isLoading,
-                generation: apps.inventoryGeneration
-            )
+            let ready = apps.lastScan != nil && !apps.isLoading
+            maintenance.onInstalledAppsUpdated(ready: ready, generation: apps.inventoryGeneration)
+            permissions.onInstalledAppsUpdated(ready: ready)
         }
         space.appSnapshotProvider = { (apps.records, apps.footprintsByAppPath) }
         space.onRequestAppsReload = { apps.reload() }
@@ -150,7 +156,7 @@ final class AppModel {
                 case .startup: maintenance.startupSearchText
                 }
             case .space: space.searchText
-            case .permissions: ""
+            case .permissions: permissions.searchText
             }
         }
         set {
@@ -162,7 +168,7 @@ final class AppModel {
                 case .startup: maintenance.startupSearchText = newValue
                 }
             case .space: space.searchText = newValue
-            case .permissions: break
+            case .permissions: permissions.searchText = newValue
             }
         }
     }
@@ -178,12 +184,11 @@ final class AppModel {
         case .space:
             L10n.string("search.placeholder.space")
         case .permissions:
-            L10n.string("search.placeholder.apps")
+            L10n.string("search.placeholder.permissions")
         }
     }
 
     func requestSearchFocus() {
-        if section == .permissions { section = .apps }
         searchFocusRequest &+= 1
     }
 

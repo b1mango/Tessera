@@ -201,7 +201,7 @@ struct AppOrphanService: Sendable {
     private static func isIdentifier(_ id: String) -> Bool {
         id.wholeMatch(of: #/[a-zA-Z0-9-]+\.[a-zA-Z0-9-]+(\.[a-zA-Z0-9_-]+)+/#) != nil
     }
-    private static let embeddedRoots: [(String, String)] = [
+    static let embeddedRoots: [(String, String)] = [
         ("Contents/Library/LoginItems", "app"), ("Contents/PlugIns", "appex"), ("Contents/XPCServices", "xpc"),
         ("Contents/Helpers", "app"), ("Contents/Frameworks", "app"),
     ]
@@ -620,7 +620,7 @@ struct AppOrphanService: Sendable {
         }
     }
 
-    private static func runningProcessBundles() -> Set<String> {
+    static func runningProcessBundles(extensions: Set<String> = ["app"]) -> Set<String> {
         let estimated = proc_listallpids(nil, 0)
         guard estimated > 0 else { return [] }
         var pids = [pid_t](repeating: 0, count: Int(estimated) + 128)
@@ -637,7 +637,7 @@ struct AppOrphanService: Sendable {
             }
             var current = (executable as NSString).deletingLastPathComponent
             while !current.isEmpty && current != "/" {
-                if (current as NSString).pathExtension.lowercased() == "app" { bundles.insert(current) }
+                if extensions.contains((current as NSString).pathExtension.lowercased()) { bundles.insert(current) }
                 current = (current as NSString).deletingLastPathComponent
             }
         }
