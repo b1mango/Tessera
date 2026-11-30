@@ -13,12 +13,35 @@ struct OrphanItem: Sendable, Identifiable, Hashable {
     var reasonKey: String
     var reasonDetail: String?
     var requiresAdmin: Bool
+    /// Only explicitly rebuildable/transient locations (Caches, Saved Application State,
+    /// HTTPStorages, WebKit, Logs, CrashReporter, sharedfilelist, ~/.cache) are eligible
+    /// for Finder Trash from the orphan scanner. Persistent data roots (Application Support,
+    /// Preferences, Containers, Group Containers, ~/.dotdirs) and name-inferred configs
+    /// remain read-only so users never lose retained app data or standalone CLI settings.
+    var canTrash: Bool = false
+    /// Scan-time POSIX identity frozen when the orphan was validated (excluding symlinks).
+    var fileIdentity: FileIdentity?
 
     var url: URL { URL(fileURLWithPath: path) }
     var defaultSelected: Bool { false }
     var reasonText: String {
         if let reasonDetail { return L10n.format(reasonKey, reasonDetail) }
         return L10n.string(reasonKey)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.path == rhs.path && lhs.name == rhs.name && lhs.identifier == rhs.identifier
+            && lhs.kind == rhs.kind && lhs.sizeBytes == rhs.sizeBytes
+            && lhs.modifiedDate == rhs.modifiedDate && lhs.reasonKey == rhs.reasonKey
+            && lhs.reasonDetail == rhs.reasonDetail && lhs.requiresAdmin == rhs.requiresAdmin
+            && lhs.canTrash == rhs.canTrash && lhs.fileIdentity == rhs.fileIdentity
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(path)
+        hasher.combine(identifier)
+        hasher.combine(kind)
+        hasher.combine(canTrash)
     }
 }
 
@@ -188,7 +211,55 @@ struct AppOrphanService: Sendable {
         let identifier: String
         let reasonKey: String
         let requiresAdmin: Bool
+        let canTrash: Bool
         let info: stat
+        let identity: FileIdentity?
+    }
+
+    /// Determines whether an orphan path is strictly a rebuildable/transient
+    /// artifact safe for one-click Finder Trash from the orphan scanner.
+    /// Persistent user-data roots (`~/.orbstack`, `~/Library/Application Support/Steam`,
+    /// `~/Library/Group Containers/...`, `~/Library/Preferences/...`, `~/Library/Containers/...`)
+    /// stay read-only (`canTrash == false`) and are surfaced for manual inspection only.
+    static func isTrashableOrphanPath(
+        _ path: String,
+        kind: LeftoverKind,
+        home: String,
+        systemLibrary: String
+    ) -> Bool {
+        let canonical = CoreTree.canonicalPath(path)
+        let userLibrary = CoreTree.canonicalPath(ZapRuleCatalog.joinPath(home, "Library"))
+        let sysLibrary = CoreTree.canonicalPath(systemLibrary)
+        let canonicalHome = CoreTree.canonicalPath(home)
+
+        // Rebuildable transient directories under ~/Library or /Library.
+        let transientUserContainers = [
+            "Caches",
+            "Saved Application State",
+            "HTTPStorages",
+            "WebKit",
+            "Logs",
+            "Application Support/CrashReporter",
+            "Application Support/com.apple.sharedfilelist",
+        ]
+        for rel in transientUserContainers {
+            let root = ZapRuleCatalog.joinPath(userLibrary, rel)
+            if canonical != root && ProtectedLocations.isSameOrInside(canonical, root) {
+                return true
+            }
+        }
+        let systemCaches = ZapRuleCatalog.joinPath(sysLibrary, "Caches")
+        if canonical != systemCaches && ProtectedLocations.isSameOrInside(canonical, systemCaches) {
+            return true
+        }
+        let xdgCache = ZapRuleCatalog.joinPath(canonicalHome, ".cache")
+        if canonical != xdgCache && ProtectedLocations.isSameOrInside(canonical, xdgCache) {
+            return true
+        }
+        // Everything else (Preferences, Application Support roots, Containers,
+        // Group Containers, ~/.dotdirs, ~/.config, etc.) stays read-only.
+        _ = kind
+        return false
     }
 
     func scan(installedApps: [AppRecord]) -> OrphanScanReport {
@@ -233,7 +304,19 @@ struct AppOrphanService: Sendable {
             else { return }
             let canonical = CoreTree.canonicalPath(path)
             guard !paths.isExcludedData(canonical), candidates[canonical] == nil else { return }
-            candidates[canonical] = Candidate(kind: kind, identifier: identifier, reasonKey: reason, requiresAdmin: admin, info: info)
+            let identity = FileIdentity.capture(atPath: canonical)
+            let isTrashable =
+                identity != nil && identity?.isSymlink == false
+                && Self.isTrashableOrphanPath(canonical, kind: kind, home: home, systemLibrary: systemLibrary)
+            candidates[canonical] = Candidate(
+                kind: kind,
+                identifier: identifier,
+                reasonKey: reason,
+                requiresAdmin: admin,
+                canTrash: isTrashable,
+                info: info,
+                identity: identity
+            )
         }
 
         for (library, kinds, admin) in [(userLibrary, Self.userKinds, false), (systemLibrary, Array(Self.userKinds.prefix(3)), true)] {
@@ -316,7 +399,9 @@ struct AppOrphanService: Sendable {
                 path: path, name: (path as NSString).lastPathComponent, identifier: candidate.identifier,
                 kind: candidate.kind, sizeBytes: bytes,
                 modifiedDate: Date(timeIntervalSince1970: Double(candidate.info.st_mtimespec.tv_sec) + Double(candidate.info.st_mtimespec.tv_nsec) / 1e9),
-                reasonKey: candidate.reasonKey, reasonDetail: candidate.identifier, requiresAdmin: candidate.requiresAdmin))
+                reasonKey: candidate.reasonKey, reasonDetail: candidate.identifier,
+                requiresAdmin: candidate.requiresAdmin, canTrash: candidate.canTrash,
+                fileIdentity: candidate.identity))
         }
         report.items.sort { $0.sizeBytes == $1.sizeBytes ? $0.path < $1.path : $0.sizeBytes > $1.sizeBytes }
         return report
@@ -377,15 +462,25 @@ struct AppOrphanService: Sendable {
 
         func matchesIdentifier(_ raw: String) -> Bool {
             let id = raw.lowercased()
-            let stem = id.hasPrefix("group.") ? String(id.dropFirst("group.".count)) : id
+            let isSharedGroup = id.hasPrefix("group.")
+            let stem = isSharedGroup ? String(id.dropFirst("group.".count)) : id
             for value in [id, stem] {
                 let parts = value.split(separator: ".", omittingEmptySubsequences: false)
                 if let first = parts.first, teamIDs.contains(String(first)) { return true }
                 for count in parts.indices.map({ $0 + 1 }) where bundleIDs.contains(parts.prefix(count).joined(separator: ".")) {
                     return true
                 }
-                if parts.count >= 3, let products = products[parts.prefix(2).joined(separator: ".")],
-                    products.contains(Self.normalizedName(String(parts[2]))) { return true }
+                if parts.count >= 2 {
+                    let vendor = parts.prefix(2).joined(separator: ".")
+                    // Protect shared App Group domains (`group.com.vendor.*`) whenever
+                    // any app from that vendor is installed or running.
+                    if isSharedGroup, products[vendor] != nil { return true }
+                    if parts.count >= 3, let vendorProducts = products[vendor],
+                        vendorProducts.contains(Self.normalizedName(String(parts[2])))
+                    {
+                        return true
+                    }
+                }
             }
             return false
         }
@@ -468,7 +563,13 @@ struct AppOrphanService: Sendable {
             return paths.canInspect(root, recursively: true) && paths.isUnredirected(root, under: root)
         }
         if !Task.isCancelled && !readableCaskrooms.isEmpty {
-            owners.brewNames.formUnion(HomebrewCaskInfo(caskrooms: readableCaskrooms).appNames.map(Ownership.normalizedName))
+            let caskInfo = HomebrewCaskInfo(
+                caskrooms: readableCaskrooms,
+                canReadPath: { itemPath, rootPath in
+                    paths.canInspect(itemPath) && paths.isUnredirected(itemPath, under: rootPath)
+                }
+            )
+            owners.brewNames.formUnion(caskInfo.appNames.map(Ownership.normalizedName))
         }
         for rawRoot in readableCaskrooms.map(\.path) + cellarRoots {
             let root = LibraryScanPaths.standardized(rawRoot)
@@ -478,7 +579,65 @@ struct AppOrphanService: Sendable {
                 owners.brewNames.insert(Ownership.normalizedName((item as NSString).lastPathComponent))
             }
         }
+        // Protect labels & associated bundle IDs of non-broken LaunchAgents / LaunchDaemons
+        // so standalone CLI tools and background agents are never flagged as orphans.
+        let launchdService = StartupItemsService(
+            home: paths.home,
+            systemLibraryRoot: LibraryScanPaths.standardized(systemLibraryRoot),
+            selfBundle: selfBundle,
+            auditLogURL: auditLogURL,
+            hasFullDiskAccess: hasFullDiskAccess
+        )
+        for item in launchdService.scanLaunchdItems(installedApps: installedApps, paths: paths) where item.health != .broken {
+            if Task.isCancelled { return owners }
+            let fileStem = ((item.path as NSString).lastPathComponent as NSString).deletingPathExtension
+            owners.add(bundleID: item.label)
+            owners.add(bundleID: fileStem)
+            for assoc in item.associatedBundleIDs {
+                owners.add(bundleID: assoc)
+            }
+        }
         return owners
+    }
+
+    /// Re-verifies whether a previously scanned orphan item is still genuinely
+    /// orphaned and eligible for Finder Trash right before execution.
+    func isStillEligibleForTrash(_ item: OrphanItem, installedApps: [AppRecord]) -> Bool {
+        let home = LibraryScanPaths.standardized(home)
+        let systemLibrary = LibraryScanPaths.standardized(systemLibraryRoot)
+        let paths = LibraryScanPaths(home: home, hasFullDiskAccess: hasFullDiskAccess)
+        guard item.canTrash,
+            !paths.isExcludedData(item.path),
+            paths.canInspect(item.path, recursively: true),
+            Self.isTrashableOrphanPath(item.path, kind: item.kind, home: home, systemLibrary: systemLibrary),
+            TrashService.rejection(for: item.url, home: home, selfBundle: selfBundle, auditLogURL: auditLogURL) == nil
+        else { return false }
+        let owners = ownership(installedApps: installedApps, paths: paths)
+        let id = item.identifier.lowercased()
+        if Self.isExcludedIdentifier(id) || owners.matchesIdentifier(id) || owners.matchesNamedIdentifier(id) {
+            return false
+        }
+        let stem = id.hasPrefix("group.") ? String(id.dropFirst("group.".count)) : id
+        let parts = stem.split(separator: ".")
+        let prefixes = parts.count >= 3 ? (3...parts.count).reversed().map { parts.prefix($0).joined(separator: ".") } : []
+        for candidateID in [id] + prefixes {
+            let registered = isBundleIDRegistered?(candidateID) ?? isRegistered(candidateID, paths: paths)
+            if registered { return false }
+        }
+        if item.kind == .zapRule {
+            if owners.matchesName(id) { return false }
+            if let rule = zapCatalog.rules.first(where: { $0.token.caseInsensitiveCompare(id) == .orderedSame }) {
+                let ruleLive = rule.bundleIDs.contains { bid in
+                    let low = bid.lowercased()
+                    return Self.isExcludedIdentifier(low) || owners.matchesIdentifier(low)
+                        || (isBundleIDRegistered?(low) ?? isRegistered(low, paths: paths))
+                } || rule.appNames.contains { name in
+                    owners.matchesName(name) || owners.matchesIdentifier(Self.appNameStem(name))
+                }
+                if ruleLive { return false }
+            }
+        }
+        return true
     }
 
     static func registeredApplicationURLs(for id: String) -> [URL] {

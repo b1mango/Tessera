@@ -27,17 +27,25 @@ struct HomebrewCaskInfo: Sendable {
 
     init(
         caskrooms: [URL] = Self.defaultCaskrooms,
-        applicationsRoot: URL = URL(fileURLWithPath: "/Applications")
+        applicationsRoot: URL = URL(fileURLWithPath: "/Applications"),
+        canReadPath: (@Sendable (String, String) -> Bool)? = nil
     ) {
         let fm = FileManager.default
         let defaultAppsDir = applicationsRoot.standardizedFileURL.path
         for room in caskrooms {
+            if Task.isCancelled { return }
+            let roomPath = room.standardizedFileURL.path
+            if let canReadPath, !canReadPath(roomPath, roomPath) { continue }
             let brewPrefix = room.standardizedFileURL.deletingLastPathComponent().path
             let directories = (try? fm.contentsOfDirectory(at: room, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
             for directory in directories.sorted(by: { $0.path < $1.path }) {
+                if Task.isCancelled { return }
                 let token = directory.lastPathComponent
+                let dirPath = directory.standardizedFileURL.path
                 guard AppReceiptService.validCaskToken(token),
-                    (try? directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                    let dirInfo = LibraryScanPaths.metadata(dirPath),
+                    dirInfo.st_mode & S_IFMT == S_IFDIR,
+                    canReadPath?(dirPath, roomPath) ?? true,
                     let entries = fm.enumerator(at: directory, includingPropertiesForKeys: nil)
                 else { continue }
 
@@ -47,11 +55,20 @@ struct HomebrewCaskInfo: Sendable {
                 var distinctMetadataKeys = Set<String>()
 
                 for case let item as URL in entries {
+                    if Task.isCancelled { return }
+                    let itemPath = item.standardizedFileURL.path
+                    guard let itemInfo = LibraryScanPaths.metadata(itemPath),
+                        canReadPath?(itemPath, roomPath) ?? true
+                    else {
+                        entries.skipDescendants()
+                        continue
+                    }
+                    let isRegularFile = itemInfo.st_mode & S_IFMT == S_IFREG
                     if item.pathExtension.lowercased() == "app" {
                         stagedApps.append(item)
-                        distinctStagedKeys.insert(item.standardizedFileURL.path)
+                        distinctStagedKeys.insert(itemPath)
                         entries.skipDescendants()
-                    } else if item.path.contains("/.metadata/"), item.pathExtension == "json",
+                    } else if isRegularFile, item.path.contains("/.metadata/"), item.pathExtension == "json",
                         let data = try? Data(contentsOf: item),
                         let metadata = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                         let artifacts = metadata["artifacts"] as? [[String: Any]]
@@ -87,7 +104,7 @@ struct HomebrewCaskInfo: Sendable {
                             distinctMetadataKeys.insert(targetKey)
                             metadataApps.append((name, rawTarget, verifiedURL))
                         }
-                    } else if item.path.contains("/.metadata/"), item.pathExtension == "rb",
+                    } else if isRegularFile, item.path.contains("/.metadata/"), item.pathExtension == "rb",
                         let text = try? String(contentsOf: item, encoding: .utf8)
                     {
                         let pattern = #"(?m)^\h*app\h+["']([^"'\n]+\.app)["'](?:,\h*target:\h*["']([^"'\n]+\.app)["'])?"#

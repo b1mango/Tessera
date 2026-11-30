@@ -44,11 +44,15 @@ struct StartupItem: Sendable, Identifiable, Hashable {
     var sizeBytes: UInt64
     var reasonKey: String
     var reasonDetail: String?
+    var fileIdentity: FileIdentity?
+    var associatedBundleIDs: [String] = []
+    fileprivate var isTesseraProtected = false
     fileprivate var trashPathApproved = false
 
     var canTrash: Bool {
         let filename = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
-        return trashPathApproved && !isApple && !StartupItemsService.isAppleItem(label: label, executable: executablePath)
+        return trashPathApproved && !isApple && !isTesseraProtected
+            && !StartupItemsService.isAppleItem(label: label, executable: executablePath)
             && !StartupItemsService.isAppleItem(label: filename, executable: nil)
             && !AppOrphanService.isTesseraIdentifier(label) && !AppOrphanService.isTesseraIdentifier(filename)
             && category != .loginItem && category != .systemExtension
@@ -57,6 +61,27 @@ struct StartupItem: Sendable, Identifiable, Hashable {
     var reasonText: String {
         if let reasonDetail { return L10n.format(reasonKey, reasonDetail) }
         return L10n.string(reasonKey)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.label == rhs.label && lhs.name == rhs.name && lhs.category == rhs.category
+            && lhs.health == rhs.health && lhs.path == rhs.path
+            && lhs.executablePath == rhs.executablePath && lhs.programArguments == rhs.programArguments
+            && lhs.owningAppName == rhs.owningAppName && lhs.owningAppPath == rhs.owningAppPath
+            && lhs.runAtLoad == rhs.runAtLoad && lhs.keepAlive == rhs.keepAlive
+            && lhs.isApple == rhs.isApple && lhs.requiresAdmin == rhs.requiresAdmin
+            && lhs.sizeBytes == rhs.sizeBytes && lhs.reasonKey == rhs.reasonKey
+            && lhs.reasonDetail == rhs.reasonDetail && lhs.fileIdentity == rhs.fileIdentity
+            && lhs.associatedBundleIDs == rhs.associatedBundleIDs
+            && lhs.isTesseraProtected == rhs.isTesseraProtected
+            && lhs.trashPathApproved == rhs.trashPathApproved
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(label)
+        hasher.combine(health)
+        hasher.combine(canTrash)
     }
 }
 
@@ -78,10 +103,8 @@ struct StartupItemsService: Sendable {
         NSWorkspace.shared.open(loginItemsSettingsURL)
     }
 
-    func scan(installedApps: [AppRecord]) -> [StartupItem] {
-        let home = LibraryScanPaths.standardized(home)
-        let paths = LibraryScanPaths(home: home, hasFullDiskAccess: hasFullDiskAccess)
-        let userLibrary = ZapRuleCatalog.joinPath(home, "Library")
+    func scanLaunchdItems(installedApps: [AppRecord], paths: LibraryScanPaths) -> [StartupItem] {
+        let userLibrary = ZapRuleCatalog.joinPath(paths.home, "Library")
         let systemLibrary = LibraryScanPaths.standardized(systemLibraryRoot)
         let launchRoots: [(String?, String, String, StartupItemCategory)] = [
             (userLaunchAgentsDirectory, userLibrary, "LaunchAgents", .userLaunchAgent),
@@ -89,26 +112,32 @@ struct StartupItemsService: Sendable {
             (launchDaemonsDirectory, systemLibrary, "LaunchDaemons", .systemLaunchDaemon),
         ]
         var items: [StartupItem] = []
-        var daemonOwners: [String: StartupItem] = [:]
         for (override, library, name, category) in launchRoots {
-            if Task.isCancelled { return sorted(items) }
+            if Task.isCancelled { return items }
             let directory = LibraryScanPaths.standardized(override ?? ZapRuleCatalog.joinPath(library, name))
             for path in paths.children(of: directory, under: override == nil ? library : directory).sorted()
             where (path as NSString).pathExtension.lowercased() == "plist" {
-                if Task.isCancelled { return sorted(items) }
+                if Task.isCancelled { return items }
                 guard let plist = paths.plist(at: path, under: directory) else { continue }
-                let item = launchItem(at: path, category: category, plist: plist, apps: installedApps, paths: paths)
-                items.append(item)
-                if category == .systemLaunchDaemon {
-                    var targets = [item.executablePath, item.programArguments.first].compactMap { $0 }
-                    if let executable = item.executablePath, Self.wrappers.contains(executable) {
-                        targets.append(contentsOf: Self.wrapperPaths(item.programArguments.dropFirst(), executable: executable))
-                    }
-                    for target in targets where paths.canInspect(target, recursively: true) {
-                        let canonical = CoreTree.canonicalPath(target)
-                        if daemonOwners[canonical] == nil { daemonOwners[canonical] = item }
-                    }
-                }
+                items.append(launchItem(at: path, category: category, plist: plist, apps: installedApps, paths: paths))
+            }
+        }
+        return items
+    }
+
+    func scan(installedApps: [AppRecord]) -> [StartupItem] {
+        let home = LibraryScanPaths.standardized(home)
+        let paths = LibraryScanPaths(home: home, hasFullDiskAccess: hasFullDiskAccess)
+        let systemLibrary = LibraryScanPaths.standardized(systemLibraryRoot)
+        var items = scanLaunchdItems(installedApps: installedApps, paths: paths)
+        var launchReferences: [(target: String, item: StartupItem)] = []
+        for item in items {
+            var targets = [item.executablePath, item.programArguments.first].compactMap { $0 }
+            if let executable = item.executablePath, Self.wrappers.contains(executable) {
+                targets.append(contentsOf: Self.wrapperPaths(item.programArguments.dropFirst(), executable: executable))
+            }
+            for target in targets where paths.canInspect(target, recursively: true) {
+                launchReferences.append((CoreTree.canonicalPath(target), item))
             }
         }
 
@@ -116,24 +145,50 @@ struct StartupItemsService: Sendable {
             ?? ZapRuleCatalog.joinPath(systemLibrary, "PrivilegedHelperTools"))
         for path in paths.children(of: helpers, under: privilegedHelperToolsDirectory == nil ? systemLibrary : helpers) {
             if Task.isCancelled { return sorted(items) }
-            guard paths.canInspect(path, recursively: true), let info = LibraryScanPaths.metadata(path),
-                info.st_mode & S_IFMT == S_IFREG
-            else { continue }
+            guard paths.canInspect(path, recursively: true), let info = LibraryScanPaths.metadata(path) else { continue }
+            let fileType = info.st_mode & S_IFMT
+            let isBundleDir = fileType == S_IFDIR && (path as NSString).pathExtension.lowercased() == "bundle"
+            guard fileType == S_IFREG || isBundleDir else { continue }
             let label = (path as NSString).lastPathComponent
-            let daemon = daemonOwners[CoreTree.canonicalPath(path)]
+            let canonicalHelper = CoreTree.canonicalPath(path)
+            let referencers = launchReferences.compactMap { ref -> StartupItem? in
+                if ref.target == canonicalHelper { return ref.item }
+                if isBundleDir && ProtectedLocations.isSameOrInside(ref.target, canonicalHelper) { return ref.item }
+                return nil
+            }
+            let primaryRef = referencers.first { $0.health != .broken } ?? referencers.first
+            let activeRef = referencers.first { $0.health != .broken }
             let owner = owningApp(for: label, in: installedApps)
-            let isApple = Self.isAppleItem(label: label, executable: path) || owner?.isApple == true || daemon?.isApple == true
-            let broken = daemon == nil && owner == nil
+            let isApple =
+                Self.isAppleItem(label: label, executable: path)
+                || owner?.isApple == true
+                || referencers.contains(where: \.isApple)
+            let isTessera =
+                AppOrphanService.isTesseraIdentifier(label)
+                || AppOrphanService.isTesseraIdentifier(owner?.bundleID ?? "")
+                || referencers.contains(where: { $0.isTesseraProtected || AppOrphanService.isTesseraIdentifier($0.label) })
+            let hasVerifiedOwner = activeRef != nil || owner != nil
+            let broken = !hasVerifiedOwner
+            let identity = FileIdentity.capture(atPath: path)
             var item = StartupItem(
                 label: label, name: label, category: .privilegedHelper, health: broken ? .broken : .active,
                 path: path, executablePath: path, programArguments: [],
-                owningAppName: owner?.name ?? daemon?.owningAppName, owningAppPath: owner?.path ?? daemon?.owningAppPath,
+                owningAppName: owner?.name ?? primaryRef?.owningAppName,
+                owningAppPath: owner?.path ?? primaryRef?.owningAppPath,
                 runAtLoad: false, keepAlive: false, isApple: isApple, requiresAdmin: true,
                 sizeBytes: paths.allocatedSize(of: path),
-                reasonKey: broken ? "startup.reason.unownedHelper" : "startup.reason.helper", reasonDetail: nil)
-            item.trashPathApproved = trashPathApproved(path, paths: paths)
-                && !AppOrphanService.isTesseraIdentifier(owner?.bundleID ?? "")
-                && !AppOrphanService.isTesseraIdentifier(daemon?.label ?? "")
+                reasonKey: broken ? "startup.reason.unownedHelper" : "startup.reason.helper", reasonDetail: nil,
+                fileIdentity: identity,
+                isTesseraProtected: isTessera)
+            // Keep bundle directories and helpers with unconfirmed ownership strictly
+            // read-only so active SMAppService or non-standard helpers are never broken.
+            item.trashPathApproved =
+                !isBundleDir
+                && hasVerifiedOwner
+                && identity != nil
+                && identity?.isSymlink == false
+                && identity?.isDirectory == false
+                && trashPathApproved(path, paths: paths)
             items.append(item)
         }
 
@@ -200,6 +255,21 @@ struct StartupItemsService: Sendable {
         return sorted(items)
     }
 
+    /// Re-verifies right before Finder Trash execution that a previously scanned
+    /// startup item is still present, unchanged (`fileIdentity`), and `canTrash == true`.
+    func isStillEligibleForTrash(_ item: StartupItem, installedApps: [AppRecord]) -> Bool {
+        guard item.canTrash,
+            let expectedIdentity = item.fileIdentity,
+            !expectedIdentity.isSymlink,
+            !expectedIdentity.isDirectory,
+            let currentIdentity = FileIdentity.capture(atPath: item.path),
+            currentIdentity == expectedIdentity
+        else { return false }
+        let fresh = scan(installedApps: installedApps)
+        guard let matched = fresh.first(where: { $0.id == item.id }) else { return false }
+        return matched.canTrash && matched.fileIdentity == expectedIdentity
+    }
+
     private func launchItem(
         at path: String, category: StartupItemCategory, plist: [String: Any], apps: [AppRecord], paths: LibraryScanPaths
     ) -> StartupItem {
@@ -214,7 +284,8 @@ struct StartupItemsService: Sendable {
         var unverified = false
         if let relative = nonempty(plist["BundleProgram"]) {
             executable = nil
-            for app in associatedApps {
+            let candidateApps = associatedApps.isEmpty ? [owner].compactMap { $0 } : associatedApps
+            for app in candidateApps {
                 if !paths.canInspect(app.path) {
                     unverified = true
                     continue
@@ -227,7 +298,15 @@ struct StartupItemsService: Sendable {
                 }
                 if !paths.canInspect(ZapRuleCatalog.joinPath(bundle, relative), recursively: true) { unverified = true }
             }
-            if executable == nil && !unverified { missing = relative }
+            if executable == nil && !unverified {
+                if associatedIDs.isEmpty && candidateApps.isEmpty {
+                    // Without AssociatedBundleIdentifiers or a matched owner bundle,
+                    // we cannot locate the host bundle reliably; do not report broken.
+                    unverified = true
+                } else {
+                    missing = relative
+                }
+            }
         } else if let target = executable, target.hasPrefix("/") {
             let resolved = LibraryScanPaths.standardized(target)
             executable = resolved
@@ -275,15 +354,26 @@ struct StartupItemsService: Sendable {
             status = (.active, "startup.reason.configured", nil)
         }
         let keepAlive = (plist["KeepAlive"] as? Bool) ?? ((plist["KeepAlive"] as? [String: Any])?.isEmpty == false)
+        let isTessera =
+            AppOrphanService.isTesseraIdentifier(label)
+            || AppOrphanService.isTesseraIdentifier((filename as NSString).deletingPathExtension)
+            || associatedIDs.contains(where: AppOrphanService.isTesseraIdentifier)
+            || AppOrphanService.isTesseraIdentifier(owner?.bundleID ?? "")
+        let identity = FileIdentity.capture(atPath: path)
         var item = StartupItem(
             label: label, name: owner?.name ?? label, category: category, health: status.0, path: path,
             executablePath: executable, programArguments: arguments, owningAppName: owner?.name, owningAppPath: owner?.path,
             runAtLoad: (plist["RunAtLoad"] as? Bool) == true, keepAlive: keepAlive, isApple: isApple,
             requiresAdmin: category != .userLaunchAgent, sizeBytes: paths.allocatedSize(of: path),
-            reasonKey: status.1, reasonDetail: status.2)
-        item.trashPathApproved = trashPathApproved(path, paths: paths)
-            && !associatedIDs.contains(where: AppOrphanService.isTesseraIdentifier)
-            && !AppOrphanService.isTesseraIdentifier(owner?.bundleID ?? "")
+            reasonKey: status.1, reasonDetail: status.2,
+            fileIdentity: identity,
+            associatedBundleIDs: associatedIDs,
+            isTesseraProtected: isTessera)
+        item.trashPathApproved =
+            identity != nil
+            && identity?.isSymlink == false
+            && identity?.isDirectory == false
+            && trashPathApproved(path, paths: paths)
         return item
     }
 
@@ -309,10 +399,49 @@ struct StartupItemsService: Sendable {
             if let script = operands.first, isAbsolutePath(script) { return [script] }
             return []
         }
-        let extensions: Set<String> = executable == "/usr/bin/open" ? ["app"]
-            : ["app", "sh", "bash", "zsh", "ksh", "fish", "command", "py", "rb", "pl", "js", "scpt"]
-        let operands = executable == "/usr/bin/open" ? arguments.prefix { $0 != "--args" } : arguments
-        return operands.filter { isAbsolutePath($0) && extensions.contains(($0 as NSString).pathExtension.lowercased()) }
+        if executable == "/usr/bin/env" {
+            var operands = arguments
+            while let first = operands.first {
+                if first == "--" {
+                    operands.removeFirst()
+                    break
+                }
+                if first.hasPrefix("-") && first != "-" {
+                    operands.removeFirst()
+                    if first == "-u" || first == "-C" || first == "-S" || first == "-P" {
+                        if !operands.isEmpty { operands.removeFirst() }
+                    }
+                    continue
+                }
+                if first.contains("=") && !first.hasPrefix("/") {
+                    operands.removeFirst()
+                    continue
+                }
+                break
+            }
+            guard let command = operands.first else { return [] }
+            operands.removeFirst()
+            if isAbsolutePath(command) {
+                return [command]
+            }
+            let cmdName = (command as NSString).lastPathComponent.lowercased()
+            let interpreters: Set<String> = [
+                "sh", "bash", "zsh", "ksh", "fish", "python", "python3", "ruby", "perl", "node", "osascript",
+            ]
+            if interpreters.contains(cmdName) {
+                while let flag = operands.first, flag.hasPrefix("-"), flag != "-" {
+                    operands.removeFirst()
+                    if flag == "--" { break }
+                    if !flag.hasPrefix("--") && (flag.contains("c") || flag.contains("e")) { return [] }
+                }
+                if let script = operands.first, isAbsolutePath(script) {
+                    return [script]
+                }
+            }
+            return []
+        }
+        let operands = arguments.prefix { $0 != "--args" }
+        return operands.filter { isAbsolutePath($0) && ($0 as NSString).pathExtension.lowercased() == "app" }
     }
 
     private func bundleProgram(_ relative: String, in bundle: String, paths: LibraryScanPaths) -> String? {

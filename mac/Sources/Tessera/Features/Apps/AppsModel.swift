@@ -20,6 +20,8 @@ final class AppsModel {
     private(set) var visibleRecords: [AppRecord] = []
     /// Bumped whenever `visibleRecords` changes so the table reloads once.
     private(set) var listVersion = 0
+    /// Monotonic generation bumped on every inventory reload start and completion.
+    private(set) var inventoryGeneration: UInt64 = 0
     private(set) var isLoading = false
     private(set) var isEnrichingFootprint = false
     private(set) var loadProgress: (done: Int, total: Int) = (0, 0)
@@ -187,9 +189,11 @@ final class AppsModel {
     func reload() {
         loadTask?.cancel()
         footprintTask?.cancel()
+        inventoryGeneration &+= 1
         isLoading = true
         isEnrichingFootprint = false
         loadProgress = (0, 0)
+        onRecordsUpdated?()
         let epoch = fdaEpoch
         let options = AppInventoryService.Options(
             includeSystem: includeSystemApps,
@@ -220,6 +224,7 @@ final class AppsModel {
             self.install(records)
             self.lastScan = Date()
             self.isLoading = false
+            self.inventoryGeneration &+= 1
             self.onRecordsUpdated?()
             self.enrichFootprints(for: records)
         }

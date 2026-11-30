@@ -112,9 +112,14 @@ final class AppModel {
             apps.updateFullDiskAccess($0)
             maintenance.updateFullDiskAccess($0)
         }
-        maintenance.installedAppsProvider = { (apps.records, apps.lastScan != nil && !apps.isLoading) }
+        maintenance.installedAppsProvider = {
+            (records: apps.records, ready: apps.lastScan != nil && !apps.isLoading, generation: apps.inventoryGeneration)
+        }
         apps.onRecordsUpdated = {
-            maintenance.onInstalledAppsUpdated(ready: apps.lastScan != nil && !apps.isLoading)
+            maintenance.onInstalledAppsUpdated(
+                ready: apps.lastScan != nil && !apps.isLoading,
+                generation: apps.inventoryGeneration
+            )
         }
         space.appSnapshotProvider = { (apps.records, apps.footprintsByAppPath) }
         space.onRequestAppsReload = { apps.reload() }

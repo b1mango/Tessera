@@ -476,3 +476,7 @@
 "startup.inspector.configPath" = "配置 / 组件路径";
 "startup.trash.review.title" = "将 %@ 个启动项移到废纸篓 · %@";
 "startup.trash.review.explain" = "通过访达将所选配置或特权辅助程序移到废纸篓，可在废纸篓中「放回原处」；下次登录或重启后不再自动启动，每项均写入操作日志。";
+"orphans.readonlyBadge" = "仅查看";
+"orphans.readonlyHelp" = "持久化数据目录或仅凭命名推断的配置默认为只读，避免误删保留数据或独立 CLI 配置，请在访达中人工核对。";
+"orphans.error.nowLive" = "该项目对应的应用已重新安装、正在运行或已受保护，已跳过删除。";
+"startup.error.noLongerEligible" = "该启动项在复核后已变化或不再允许移入废纸篓，已跳过，请重新扫描。";

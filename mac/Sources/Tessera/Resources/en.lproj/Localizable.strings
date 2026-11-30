@@ -476,3 +476,7 @@
 "startup.inspector.configPath" = "Config / Component Path";
 "startup.trash.review.title" = "Move %@ startup items to the Trash · %@";
 "startup.trash.review.explain" = "Selected configuration files or helpers are moved to the Trash via Finder so “Put Back” works; they will not launch after your next sign-in or restart. Every action is logged.";
+"orphans.readonlyBadge" = "Inspect Only";
+"orphans.readonlyHelp" = "Persistent data roots and name-inferred configs are read-only here to avoid removing retained user data or standalone CLI settings. Inspect in Finder if needed.";
+"orphans.error.nowLive" = "Skipped because the owning application is now installed, running, or protected.";
+"startup.error.noLongerEligible" = "Skipped because this startup item changed or is no longer eligible for Trash. Please rescan.";

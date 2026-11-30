@@ -49,7 +49,7 @@ struct OrphansTabView: View {
                 Label(L10n.string("apps.check.all"), systemImage: "checklist.checked")
             }
             .buttonStyle(.borderless)
-            .disabled(maintenance.visibleOrphans.isEmpty)
+            .disabled(maintenance.trashableVisibleOrphanCount == 0)
 
             if !maintenance.checkedOrphanPaths.isEmpty {
                 Button(L10n.string("apps.check.none")) { maintenance.uncheckAllOrphans() }
@@ -102,16 +102,23 @@ struct OrphansTabView: View {
 
     private func orphanRow(_ item: OrphanItem) -> some View {
         HStack(alignment: .center, spacing: 10) {
-            Toggle(
-                "",
-                isOn: Binding(
-                    get: { maintenance.isOrphanChecked(item) },
-                    set: { maintenance.setOrphanChecked(item, $0) }
+            if maintenance.canCheckOrphan(item) {
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { maintenance.isOrphanChecked(item) },
+                        set: { maintenance.setOrphanChecked(item, $0) }
+                    )
                 )
-            )
-            .labelsHidden()
-            .toggleStyle(.checkbox)
-            .disabled(!maintenance.canCheckOrphan(item))
+                .labelsHidden()
+                .toggleStyle(.checkbox)
+            } else {
+                Image(systemName: "eye")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 16)
+                    .help(L10n.string("orphans.readonlyHelp"))
+            }
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -119,7 +126,9 @@ struct OrphansTabView: View {
                         .font(.system(size: 12.5, weight: .medium))
                         .lineLimit(1)
                     maintenanceBadge(item.kind.title, color: .secondary)
-                    if item.requiresAdmin {
+                    if !maintenance.canCheckOrphan(item) {
+                        maintenanceBadge(L10n.string("orphans.readonlyBadge"), color: .blue)
+                    } else if item.requiresAdmin {
                         maintenanceBadge(L10n.string("space.trash.review.elevationBadge"), color: .orange)
                     }
                 }
@@ -384,7 +393,7 @@ struct StartupItemsTabView: View {
 
             Spacer(minLength: 8)
 
-            if let revealPath = revealablePath(for: item) {
+            if let revealPath = maintenance.revealablePath(for: item) {
                 Button {
                     FinderService.reveal(revealPath)
                 } label: {
@@ -406,7 +415,7 @@ struct StartupItemsTabView: View {
         }
         .padding(.vertical, 3)
         .contextMenu {
-            if let revealPath = revealablePath(for: item) {
+            if let revealPath = maintenance.revealablePath(for: item) {
                 Button(L10n.string("action.revealInFinder")) { FinderService.reveal(revealPath) }
             }
             if item.category == .loginItem || item.category == .systemExtension {
@@ -623,7 +632,7 @@ struct StartupInspectorView: View {
                         .textSelection(.enabled)
                         .lineLimit(5)
                     HStack {
-                        if let revealPath = revealablePath(for: item) {
+                        if let revealPath = model.maintenance.revealablePath(for: item) {
                             Button(L10n.string("action.revealInFinder")) { FinderService.reveal(revealPath) }
                         }
                         if item.category == .loginItem || item.category == .systemExtension {
@@ -753,7 +762,7 @@ struct MaintenanceTrashSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
-                .disabled(running || !maintenance.hasVerifiedTrashCandidates)
+                .disabled(running || !maintenance.canConfirmTrash)
             }
             .padding(16)
         }
@@ -859,14 +868,4 @@ private func inspectorRow(_ key: String, _ value: String, mono: Bool = false) ->
             .multilineTextAlignment(.trailing)
             .lineLimit(3)
     }
-}
-
-private func revealablePath(for item: StartupItem) -> String? {
-    if !item.path.contains("#"), FileManager.default.fileExists(atPath: item.path) {
-        return item.path
-    }
-    if let owner = item.owningAppPath, FileManager.default.fileExists(atPath: owner) {
-        return owner
-    }
-    return nil
 }

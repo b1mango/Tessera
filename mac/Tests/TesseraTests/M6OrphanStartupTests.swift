@@ -349,16 +349,18 @@ struct M6OrphanStartupTests {
         try fixture.link("System/Library/PrivilegedHelperTools/link", to: bound)
         let daemon = try fixture.plist("System/Library/LaunchDaemons/daemon.plist", ["Label": "com.fixture.daemon", "ProgramArguments": [bound.path]])
         try fixture.link("System/Library/LaunchDaemons/link.plist", to: daemon)
-        try fixture.plist("Home/Library/LaunchAgents/reserved.plist", ["Label": "com.apple.reserved", "Program": bound.path])
-        try fixture.plist("Home/Library/LaunchAgents/tessera.plist", ["Label": "com.b1mango.tessera.helper", "Program": bound.path])
-        try fixture.plist("Home/Library/LaunchAgents/associated.plist", ["Label": "associated", "AssociatedBundleIdentifiers": [tessera.bundleID], "Program": bound.path])
+        let worker = try fixture.file("Programs/agent-worker")
+        try fixture.plist("Home/Library/LaunchAgents/reserved.plist", ["Label": "com.apple.reserved", "Program": worker.path])
+        try fixture.plist("Home/Library/LaunchAgents/tessera.plist", ["Label": "com.b1mango.tessera.helper", "Program": worker.path])
+        try fixture.plist("Home/Library/LaunchAgents/associated.plist", ["Label": "associated", "AssociatedBundleIdentifiers": [tessera.bundleID], "Program": worker.path])
         try fixture.plist("Home/Library/LaunchAgents/usr.plist", ["Label": "generic-usr", "Program": "/usr/bin/true"])
-        try fixture.plist("Home/Library/LaunchAgents/com.b1mango.tessera.plist", ["Label": "unrelated-label", "Program": bound.path])
+        try fixture.plist("Home/Library/LaunchAgents/com.b1mango.tessera.plist", ["Label": "unrelated-label", "Program": worker.path])
         let rows = Dictionary(uniqueKeysWithValues: fixture.startup().scan(installedApps: [app, tessera]).map { ($0.label, $0) })
         #expect(rows.count == 11)
         #expect(rows["com.fixture.withdaemon"]?.health == .active && rows["com.fixture.withdaemon"]?.canTrash == true)
         #expect(rows["com.fixture.tool.helper"]?.health == .active && rows["com.fixture.tool.helper"]?.owningAppPath == app.path)
-        #expect(rows["com.fixture.leftbehind"]?.health == .broken && rows["com.fixture.leftbehind"]?.canTrash == true)
+        // Unconfirmed-ownership helper stays read-only (canTrash == false) so SMAppService/non-standard helpers are never broken.
+        #expect(rows["com.fixture.leftbehind"]?.health == .broken && rows["com.fixture.leftbehind"]?.canTrash == false)
         for label in ["com.apple.fixture", "com.apple.reserved", "generic-usr"] {
             #expect(rows[label]?.isApple == true && rows[label]?.canTrash == false)
         }
@@ -430,9 +432,10 @@ struct M6OrphanStartupTests {
     @MainActor
     @Test func maintenanceModelOrphansDefaultUncheckedAndAuditTrashWithTOCTOU() async throws {
         let fixture = try M6Fixture()
-        let keep = try fixture.file("Home/Library/Preferences/com.oldvendor.keep.plist")
-        let trashTarget = try fixture.file("Home/Library/Preferences/com.oldvendor.trash.plist")
-        let swapped = try fixture.file("Home/Library/Preferences/com.oldvendor.swapped.plist")
+        let keep = try fixture.file("Home/Library/Caches/com.oldvendor.keep/data").deletingLastPathComponent()
+        let trashTarget = try fixture.file("Home/Library/Caches/com.oldvendor.trash/data").deletingLastPathComponent()
+        let swapped = try fixture.file("Home/Library/Saved Application State/com.oldvendor.swapped.savedState/windows").deletingLastPathComponent()
+        let readonlyPref = try fixture.file("Home/Library/Preferences/com.oldvendor.readonly.plist")
         let logDir = fixture.url("Logs")
         var trashedPaths: [String] = []
         let trashService = TrashService(
@@ -450,18 +453,26 @@ struct M6OrphanStartupTests {
             startupService: fixture.startup(),
             fullDiskAccess: true
         )
-        model.installedAppsProvider = { ([], true) }
+        model.installedAppsProvider = { ([], true, 1) }
         model.scanOrphans()
         for _ in 0..<200 where model.isScanningOrphans {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(model.hasScannedOrphans)
-        #expect(model.orphanReport.items.count == 3)
+        #expect(model.orphanReport.items.count == 4)
         // Orphans must NEVER be checked by default.
+        #expect(model.checkedOrphanPaths.isEmpty)
+
+        // Heuristic Preferences orphan is read-only and cannot be checked or trashed.
+        let prefItem = try #require(model.orphanReport.items.first { $0.path == readonlyPref.path })
+        #expect(!prefItem.canTrash)
+        #expect(!model.canCheckOrphan(prefItem))
+        model.setOrphanChecked(prefItem, true)
         #expect(model.checkedOrphanPaths.isEmpty)
 
         let trashItem = try #require(model.orphanReport.items.first { $0.path == trashTarget.path })
         let swappedItem = try #require(model.orphanReport.items.first { $0.path == swapped.path })
+        #expect(trashItem.canTrash && swappedItem.canTrash)
         model.setOrphanChecked(trashItem, true)
         model.setOrphanChecked(swappedItem, true)
         model.beginOrphanTrashReview()
@@ -471,7 +482,7 @@ struct M6OrphanStartupTests {
 
         // Simulate TOCTOU replacement after review sheet opened.
         try FileManager.default.removeItem(at: swapped)
-        try Data("replaced".utf8).write(to: swapped)
+        try FileManager.default.createDirectory(at: swapped, withIntermediateDirectories: true)
 
         await model.performTrash()
         guard case .finished(let report) = model.trashPhase else {
@@ -482,6 +493,7 @@ struct M6OrphanStartupTests {
         #expect(report.failed.map(\.path) == [swapped.path])
         #expect(trashedPaths == [trashTarget.path])
         #expect(FileManager.default.fileExists(atPath: keep.path))
+        #expect(FileManager.default.fileExists(atPath: readonlyPref.path))
         #expect(!FileManager.default.fileExists(atPath: trashTarget.path))
         #expect(FileManager.default.fileExists(atPath: swapped.path))
         #expect(!model.orphanReport.items.contains { $0.path == trashTarget.path })
@@ -492,13 +504,17 @@ struct M6OrphanStartupTests {
     }
 
     @MainActor
-    @Test func maintenanceModelStartupEnforcesCanTrashAndRejectsSymlinks() async throws {
+    @Test func maintenanceModelStartupEnforcesCanTrashAndRejectsSymlinksAndPreReviewSwaps() async throws {
         let fixture = try M6Fixture()
         let app = try fixture.app("Applications/Tool.app", id: "com.fixture.tool")
         try fixture.bundle("Applications/Tool.app/Contents/Library/LoginItems/Embedded.app", id: "com.fixture.embedded")
         let broken = try fixture.plist(
             "Home/Library/LaunchAgents/com.fixture.broken.plist",
             ["Label": "com.fixture.broken", "Program": fixture.url("Programs/missing").path]
+        )
+        let swappedBeforeReview = try fixture.plist(
+            "Home/Library/LaunchAgents/com.fixture.swapped.plist",
+            ["Label": "com.fixture.swapped", "Program": fixture.url("Programs/missing").path]
         )
         try fixture.plist(
             "Home/Library/LaunchAgents/com.apple.system.plist",
@@ -517,7 +533,7 @@ struct M6OrphanStartupTests {
             startupService: fixture.startup(),
             fullDiskAccess: true
         )
-        model.installedAppsProvider = { ([app], true) }
+        model.installedAppsProvider = { ([app], true, 1) }
         model.scanStartupItems()
         for _ in 0..<200 where model.isScanningStartup {
             try await Task.sleep(for: .milliseconds(10))
@@ -525,6 +541,7 @@ struct M6OrphanStartupTests {
         let appleItem = try #require(model.startupItems.first { $0.label == "com.apple.system" })
         let loginItem = try #require(model.startupItems.first { $0.category == .loginItem })
         let brokenItem = try #require(model.startupItems.first { $0.label == "com.fixture.broken" })
+        let swappedItem = try #require(model.startupItems.first { $0.label == "com.fixture.swapped" })
         #expect(!model.canCheckStartup(appleItem))
         #expect(!model.canCheckStartup(loginItem))
         #expect(model.canCheckStartup(brokenItem))
@@ -536,7 +553,7 @@ struct M6OrphanStartupTests {
         model.beginStartupTrashReview(for: [appleItem, loginItem])
         #expect(model.trashPhase == nil)
 
-        // Swapping the broken plist for a symlink before review must mark candidate unverified.
+        // Swapping a scanned plist for a symlink before review must reject candidate.
         let decoy = try fixture.file("Elsewhere/decoy.plist")
         try FileManager.default.removeItem(at: broken)
         try FileManager.default.createSymbolicLink(at: broken, withDestinationURL: decoy)
@@ -544,31 +561,46 @@ struct M6OrphanStartupTests {
         #expect(model.trashPhase == .review)
         #expect(!model.hasVerifiedTrashCandidates)
         model.dismissTrashFlow()
-        #expect(model.trashPhase == nil)
+
+        // Replacing a scanned plist with a new file (new inode) before review must NOT adopt the new identity!
+        try FileManager.default.removeItem(at: swappedBeforeReview)
+        try fixture.plist(
+            "Home/Library/LaunchAgents/com.fixture.swapped.plist",
+            ["Label": "com.apple.replacement", "Program": "/usr/bin/true"]
+        )
+        model.beginStartupTrashReview(for: [swappedItem])
+        #expect(model.trashPhase == .review)
+        #expect(!model.hasVerifiedTrashCandidates)
+        #expect(!model.canConfirmTrash)
+        model.dismissTrashFlow()
     }
 
     @MainActor
     @Test func maintenanceModelWaitsForInstalledAppsAndHandlesFDATransitions() async throws {
         let fixture = try M6Fixture()
         let app = try fixture.app("Applications/Live.app", id: "com.fixture.live")
-        try fixture.file("Home/Library/Preferences/com.fixture.live.plist")
-        let protectedOrphan = try fixture.file("Home/Library/Containers/com.oldvendor.secret/data").deletingLastPathComponent()
-        let publicOrphan = try fixture.file("Home/Library/Caches/com.oldvendor.public/data").deletingLastPathComponent()
+        try fixture.file("Home/Library/Caches/com.fixture.live/data")
+        let protectedOrphan = try fixture.file("Home/Library/Caches/com.oldvendor.protected/data").deletingLastPathComponent()
+        try fixture.file("Home/Library/Containers/com.oldvendor.secret/data")
         let trashService = TrashService(
             log: OperationLog(directory: fixture.url("Logs")),
             home: fixture.home,
             selfBundle: fixture.url("Self/Tessera.app"),
             recycle: { _ in }
         )
-        var installedReady = false
-        var installedRecords: [AppRecord] = []
+        @MainActor final class InventoryBox {
+            var ready = false
+            var records: [AppRecord] = []
+            var generation: UInt64 = 1
+        }
+        let inventory = InventoryBox()
         let model = AppsMaintenanceModel(
             trashService: trashService,
             orphanService: fixture.orphan(fda: true),
             startupService: fixture.startup(fda: true),
             fullDiskAccess: nil
         )
-        model.installedAppsProvider = { (installedRecords, installedReady) }
+        model.installedAppsProvider = { (inventory.records, inventory.ready, inventory.generation) }
 
         // Activating tab while installed apps are not ready must wait instead of scanning against [].
         model.activateTab(.orphans)
@@ -576,39 +608,221 @@ struct M6OrphanStartupTests {
         #expect(!model.hasScannedOrphans)
         // Startup nil -> false must NOT stall pending scan.
         model.updateFullDiskAccess(false)
-        installedRecords = [app]
-        installedReady = true
-        model.onInstalledAppsUpdated(ready: true)
+        inventory.records = [app]
+        inventory.ready = true
+        inventory.generation = 2
+        model.onInstalledAppsUpdated(ready: true, generation: inventory.generation)
         for _ in 0..<200 where model.isScanningOrphans {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(model.hasScannedOrphans)
         #expect(model.orphanReport.skippedProtectedLocations)
-        #expect(model.orphanReport.items.map(\.path) == [publicOrphan.path])
+        #expect(model.orphanReport.items.map(\.path) == [protectedOrphan.path])
 
         // Repeated false -> false must preserve user checkboxes.
         let publicItem = try #require(model.orphanReport.items.first)
         model.setOrphanChecked(publicItem, true)
         model.updateFullDiskAccess(false)
-        #expect(model.checkedOrphanPaths == [publicOrphan.path])
+        #expect(model.checkedOrphanPaths == [protectedOrphan.path])
 
-        // Granting FDA discovers protected orphan.
+        // Granting FDA discovers protected container orphan (read-only).
         model.updateFullDiskAccess(true)
         for _ in 0..<200 where model.isScanningOrphans {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(!model.orphanReport.skippedProtectedLocations)
-        #expect(Set(model.orphanReport.items.map(\.path)) == [publicOrphan.path, protectedOrphan.path])
+        #expect(model.orphanReport.items.count == 2)
 
-        // Open review sheet on protected orphan, then revoke FDA: must clear protected data & dismiss review.
-        let secretItem = try #require(model.orphanReport.items.first { $0.path == protectedOrphan.path })
-        model.beginOrphanTrashReview(for: [secretItem])
+        // Open review sheet, then revoke FDA: must clear review & protected data.
+        let trashable = try #require(model.orphanReport.items.first { $0.path == protectedOrphan.path })
+        model.beginOrphanTrashReview(for: [trashable])
         #expect(model.trashPhase == .review)
         model.updateFullDiskAccess(false)
         #expect(model.trashPhase == nil)
+        #expect(model.trashCandidates.isEmpty)
         for _ in 0..<200 where model.isScanningOrphans {
             try await Task.sleep(for: .milliseconds(10))
         }
-        #expect(model.orphanReport.items.map(\.path) == [publicOrphan.path])
+        #expect(model.orphanReport.items.map(\.path) == [protectedOrphan.path])
+    }
+
+    @Test func orphanHardeningProtectsLaunchAgentsSharedGroupsPersistentRootsAndCaskSymlinks() throws {
+        let fixture = try M6Fixture()
+        let app = try fixture.app("Applications/VendorApp.app", id: "com.vendor.product")
+        let cliExec = try fixture.file("Programs/backup-cli")
+        try fixture.plist("Home/Library/LaunchAgents/org.example.backup.plist", [
+            "Label": "org.example.backup", "Program": cliExec.path,
+        ])
+        // Standalone LaunchAgent data and shared vendor App Group must NOT be flagged as orphans.
+        try fixture.file("Home/Library/Preferences/org.example.backup.plist")
+        try fixture.file("Home/Library/Caches/org.example.backup/state")
+        try fixture.file("Home/Library/Preferences/group.com.vendor.shared.plist")
+
+        // Persistent zap roots (~/.orbstack, Steam App Support) must stay read-only (canTrash == false),
+        // while rebuildable ~/.cache/ghostty stays trashable (canTrash == true).
+        let orbstack = try fixture.file("Home/.orbstack/vm.img").deletingLastPathComponent()
+        let steam = try fixture.file("Home/Library/Application Support/Steam/game.bin").deletingLastPathComponent()
+        let ghosttyCache = try fixture.file("Home/.cache/ghostty/shader.bin").deletingLastPathComponent()
+        let rules = [
+            zap("orbstack", paths: ["~/.orbstack"]),
+            zap("steam", paths: ["~/Library/Application Support/Steam"]),
+            zap("ghostty", paths: ["~/.cache/ghostty"]),
+        ]
+
+        // Symlinked Caskroom metadata leaf pointing to a protected location must never be followed.
+        let secret = try fixture.file("Home/Library/Containers/com.secret.box/meta.json")
+        try fixture.link("Caskroom/sneaky/.metadata/1/sneaky.json", to: secret)
+        var scanner = fixture.orphan(rules: rules, fda: false)
+        scanner.caskrooms = [fixture.url("Caskroom")]
+        let report = scanner.scan(installedApps: [app])
+        let byPath = Dictionary(uniqueKeysWithValues: report.items.map { ($0.path, $0) })
+        #expect(!byPath.keys.contains(fixture.url("Home/Library/Preferences/org.example.backup.plist").path))
+        #expect(!byPath.keys.contains(fixture.url("Home/Library/Caches/org.example.backup").path))
+        #expect(!byPath.keys.contains(fixture.url("Home/Library/Preferences/group.com.vendor.shared.plist").path))
+        #expect(byPath[orbstack.path]?.canTrash == false)
+        #expect(byPath[steam.path]?.canTrash == false)
+        #expect(byPath[ghosttyCache.path]?.canTrash == true)
+    }
+
+    @Test func startupHardeningCoversAgentHelperRefsTesseraPropagationBundlesAndEnvArgs() throws {
+        let fixture = try M6Fixture()
+        let tessera = try fixture.app("Applications/Tessera.app", id: "com.b1mango.tessera")
+        let agentHelper = try fixture.file("System/Library/PrivilegedHelperTools/org.different.helper")
+        let tesseraHelper = try fixture.file("System/Library/PrivilegedHelperTools/org.indirect.tesserahelper")
+        let bundleBin = try fixture.file("System/Library/PrivilegedHelperTools/io.github.service.bundle/Contents/MacOS/srv")
+        let script = try fixture.file("Programs/run.sh")
+
+        // System LaunchAgent referencing helper with an unrelated name -> helper is .active.
+        try fixture.plist("System/Library/LaunchAgents/org.vendor.agent.plist", [
+            "Label": "org.vendor.agent", "Program": agentHelper.path,
+        ])
+        // Daemon protected via AssociatedBundleIdentifiers -> protection propagates to helper.
+        try fixture.plist("System/Library/LaunchDaemons/org.indirect.daemon.plist", [
+            "Label": "org.indirect.daemon", "AssociatedBundleIdentifiers": [tessera.bundleID],
+            "Program": tesseraHelper.path,
+        ])
+        // Daemon executing inside a .service.bundle helper directory.
+        try fixture.plist("System/Library/LaunchDaemons/io.github.service.plist", [
+            "Label": "io.github.service", "Program": bundleBin.path,
+        ])
+        // /usr/bin/env bash <existing script> <missing data arg.js> must NOT be broken.
+        try fixture.plist("Home/Library/LaunchAgents/env-arg.plist", [
+            "Label": "env-arg",
+            "ProgramArguments": ["/usr/bin/env", "bash", script.path, fixture.url("Programs/output.js").path],
+        ])
+
+        let rows = Dictionary(uniqueKeysWithValues: fixture.startup().scan(installedApps: [tessera]).map { ($0.label, $0) })
+        #expect(rows["org.different.helper"]?.health == .active && rows["org.different.helper"]?.canTrash == true)
+        #expect(rows["org.indirect.tesserahelper"]?.canTrash == false)
+        #expect(rows["io.github.service.bundle"]?.health == .active && rows["io.github.service.bundle"]?.canTrash == false)
+        #expect(rows["env-arg"]?.health == .active)
+    }
+
+    @MainActor
+    @Test func maintenanceModelBlocksStaleReviewOnReinstallAndRevocationMidBatch() async throws {
+        final class AtomicBool: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            var flag: Bool {
+                get { lock.withLock { value } }
+                set { lock.withLock { value = newValue } }
+            }
+        }
+        let fixture = try M6Fixture()
+        let cache = try fixture.file("Home/Library/Caches/com.oldvendor.reinstalled/data").deletingLastPathComponent()
+        let secondCache = try fixture.file("Home/Library/Caches/com.oldvendor.midbatch/data").deletingLastPathComponent()
+        let registered = AtomicBool()
+        var scanner = fixture.orphan()
+        scanner.isBundleIDRegistered = { id in registered.flag && id == "com.oldvendor.reinstalled" }
+        var trashed: [String] = []
+        let revokeMidRecycle = AtomicBool()
+        var modelRef: AppsMaintenanceModel?
+        let trashService = TrashService(
+            log: OperationLog(directory: fixture.url("Logs")),
+            home: fixture.home,
+            selfBundle: fixture.url("Self/Tessera.app"),
+            recycle: { url in
+                if revokeMidRecycle.flag {
+                    modelRef?.updateFullDiskAccess(false)
+                }
+                trashed.append(url.path)
+                try FileManager.default.removeItem(at: url)
+            }
+        )
+        @MainActor final class InventoryBox {
+            var ready = true
+            var generation: UInt64 = 1
+        }
+        let inventory = InventoryBox()
+        let model = AppsMaintenanceModel(
+            trashService: trashService,
+            orphanService: scanner,
+            startupService: fixture.startup(),
+            fullDiskAccess: true
+        )
+        modelRef = model
+        model.installedAppsProvider = { ([], inventory.ready, inventory.generation) }
+        model.scanOrphans()
+        for _ in 0..<200 where model.isScanningOrphans {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let item = try #require(model.orphanReport.items.first { $0.path == cache.path })
+        model.beginOrphanTrashReview(for: [item])
+        #expect(model.canConfirmTrash)
+
+        // While inventory is reloading, confirmation must be disabled.
+        inventory.ready = false
+        inventory.generation = 2
+        model.onInstalledAppsUpdated(ready: false, generation: inventory.generation)
+        #expect(!model.canConfirmTrash)
+
+        // Reinstall app without changing directory inode, then finish reload -> review candidate invalidated.
+        registered.flag = true
+        inventory.ready = true
+        inventory.generation = 3
+        model.onInstalledAppsUpdated(ready: true, generation: inventory.generation)
+        for _ in 0..<200 where model.isScanningOrphans {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!model.canConfirmTrash)
+        #expect(model.trashCandidates.allSatisfy { !$0.isVerified })
+        model.dismissTrashFlow()
+
+        // Direct live-revalidation when app is reinstalled AFTER review opens without rescan.
+        registered.flag = false
+        model.scanOrphans()
+        for _ in 0..<200 where model.isScanningOrphans {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let item2 = try #require(model.orphanReport.items.first { $0.path == cache.path })
+        model.beginOrphanTrashReview(for: [item2])
+        registered.flag = true
+        await model.performTrash()
+        #expect(trashed.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: cache.path))
+        guard case .finished(let report) = model.trashPhase else {
+            Issue.record("Expected finished report")
+            return
+        }
+        #expect(report.failed.count == 1)
+
+        // Revoking FDA while .finished sheet is open must immediately clear protected sheet state.
+        model.updateFullDiskAccess(false)
+        #expect(model.trashPhase == nil)
+        #expect(model.trashCandidates.isEmpty)
+
+        // Revoking FDA mid-.running must prevent republishing .finished while keeping real disk audit log.
+        model.updateFullDiskAccess(true)
+        for _ in 0..<200 where model.isScanningOrphans {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let midItem = try #require(model.orphanReport.items.first { $0.path == secondCache.path })
+        model.beginOrphanTrashReview(for: [midItem])
+        revokeMidRecycle.flag = true
+        await model.performTrash()
+        #expect(model.trashPhase == nil)
+        #expect(model.trashCandidates.isEmpty)
+        let logEntries = try trashService.log.entries()
+        #expect(logEntries.contains { $0.path == secondCache.path && $0.phase == "result" && $0.result == "success" })
     }
 }
