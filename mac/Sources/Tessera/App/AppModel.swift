@@ -45,24 +45,41 @@ final class SystemStatusModel {
 
     /// Receives every probe result (the «Space» gate listens here).
     @ObservationIgnored var onFullDiskAccessChange: (@MainActor (Bool?) -> Void)?
+    @ObservationIgnored var volumeProvider: @Sendable () -> VolumeSnapshot? = { SystemStatusService.volume() }
+    @ObservationIgnored var fdaProbeProvider: @Sendable () -> Bool = { SystemStatusService.hasFullDiskAccess() }
+    @ObservationIgnored private var probeGeneration: UInt64 = 0
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
 
-    func refresh() {
-        Task {
+    @discardableResult
+    func refresh() -> Task<Void, Never> {
+        refreshTask?.cancel()
+        probeGeneration &+= 1
+        let generation = probeGeneration
+        let volumeProvider = self.volumeProvider
+        let fdaProbeProvider = self.fdaProbeProvider
+        let task = Task {
             let result = await Task.detached(priority: .utility) {
-                (SystemStatusService.volume(), SystemStatusService.hasFullDiskAccess())
+                (volumeProvider(), fdaProbeProvider())
             }.value
+            guard !Task.isCancelled, self.probeGeneration == generation else { return }
             self.startupVolume = result.0
             if self.hasFullDiskAccess != result.1 { self.hasFullDiskAccess = result.1 }
             self.onFullDiskAccessChange?(result.1)
         }
+        refreshTask = task
+        return task
     }
 
-    /// Synchronously revokes cached Full Disk Access across all sections (e.g.
-    /// right after `tccutil reset SystemPolicyAllFiles`) and schedules a live probe.
+    /// Synchronously invalidates every in-flight probe, revokes cached Full Disk
+    /// Access across all sections (e.g. right after `tccutil reset SystemPolicyAllFiles`),
+    /// and schedules a fresh live probe at a newer monotonic generation.
     func invalidateFullDiskAccess() {
+        refreshTask?.cancel()
+        refreshTask = nil
+        probeGeneration &+= 1
         hasFullDiskAccess = false
         onFullDiskAccessChange?(false)
-        refresh()
+        _ = refresh()
     }
 }
 
@@ -104,26 +121,32 @@ final class AppModel {
 
     static let appearanceKey = "appearance.mode"
 
-    init(defaults: UserDefaults = .standard) {
+    init(
+        defaults: UserDefaults = .standard,
+        apps: AppsModel? = nil,
+        maintenance: AppsMaintenanceModel? = nil,
+        space: SpaceModel? = nil,
+        permissions: PermissionsModel? = nil
+    ) {
         let renderer = try? Renderer()
         self.defaults = defaults
         self.renderer = renderer
         self.abiVersion = ts_abi_version()
         self.deviceName = renderer?.device.name
-        self.apps = AppsModel(defaults: defaults)
-        self.maintenance = AppsMaintenanceModel()
-        self.space = SpaceModel(defaults: defaults)
-        self.permissions = PermissionsModel()
+        self.apps = apps ?? AppsModel(defaults: defaults)
+        self.maintenance = maintenance ?? AppsMaintenanceModel()
+        self.space = space ?? SpaceModel(defaults: defaults)
+        self.permissions = permissions ?? PermissionsModel()
         self.appearance = AppearanceMode(rawValue: defaults.string(forKey: Self.appearanceKey) ?? "") ?? .system
         let space = self.space
         let apps = self.apps
         let maintenance = self.maintenance
         let permissions = self.permissions
         system.onFullDiskAccessChange = {
-            space.updateFullDiskAccess($0)
             apps.updateFullDiskAccess($0)
             maintenance.updateFullDiskAccess($0)
             permissions.updateFullDiskAccess($0)
+            space.updateFullDiskAccess($0)
         }
         let provider: @MainActor () -> (records: [AppRecord], ready: Bool, generation: UInt64) = {
             (records: apps.records, ready: apps.lastScan != nil && !apps.isLoading, generation: apps.inventoryGeneration)

@@ -580,3 +580,4 @@
 "permissions.reset.failed" = "权限重置失败";
 "uninstall.review.tccResetToggle" = "卸载前同步重置 %@ 个应用的隐私权限（tccutil reset All）";
 "uninstall.review.tccResetHint" = "必须在移入废纸篓之前重置，否则应用卸载后 macOS 会因找不到包记录而拒绝重置（-10814）。仅对无其他安装副本的应用生效。";
+"trash.error.fdaRevoked" = "完全磁盘访问权限已撤销，已中止访问受保护路径。";

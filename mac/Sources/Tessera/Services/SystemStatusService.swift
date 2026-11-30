@@ -39,30 +39,111 @@ enum SystemStatusService {
         )
     }
 
-    /// Whether this process has Full Disk Access: probes standard FDA-only user
-    /// locations (`Safari`, `Mail`, `Messages`) and falls back to the system TCC
-    /// directory itself (`O_DIRECTORY`) without ever opening `TCC.db`. Read-only;
-    /// nothing is written and no per-folder consent dialog is triggered.
-    static func hasFullDiskAccess() -> Bool {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let fileProbes = [
-            "\(home)/Library/Safari/Bookmarks.plist",
-        ]
-        for path in fileProbes {
-            let descriptor = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
-            if descriptor >= 0 {
-                close(descriptor)
-                return true
-            }
+    /// Opens `path` strictly component-by-component with `O_NOFOLLOW`, rejecting
+    /// any symbolic link anywhere along the path (including intermediate parents)
+    /// and validating the opened file type via `fstat`. Returns `-1` on rejection.
+    static func openNoFollow(path: String, expectDirectory: Bool) -> Int32 {
+        guard path.hasPrefix("/"), !path.utf8.contains(0) else {
+            errno = EINVAL
+            return -1
         }
-        let dirProbes = [
-            "\(home)/Library/Safari",
-            "\(home)/Library/Mail",
-            "\(home)/Library/Messages",
-            "/Library/Application Support/com.apple.TCC",
+        let rawParts = path.split(separator: "/", omittingEmptySubsequences: false)
+        var components: [String] = []
+        for part in rawParts {
+            if part.isEmpty { continue }
+            if part == "." || part == ".." {
+                errno = EINVAL
+                return -1
+            }
+            components.append(String(part))
+        }
+        if components.isEmpty {
+            guard expectDirectory else {
+                errno = EISDIR
+                return -1
+            }
+            return open("/", O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC)
+        }
+        var dirFD = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard dirFD >= 0 else { return -1 }
+        for component in components.dropLast() {
+            let nextFD = openat(dirFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            let savedErr = errno
+            close(dirFD)
+            guard nextFD >= 0 else {
+                errno = savedErr
+                return -1
+            }
+            dirFD = nextFD
+        }
+        let leaf = components[components.count - 1]
+        let flags = (expectDirectory ? (O_RDONLY | O_DIRECTORY) : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        let fd = openat(dirFD, leaf, flags)
+        let savedErr = errno
+        close(dirFD)
+        guard fd >= 0 else {
+            errno = savedErr
+            return -1
+        }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else {
+            let statErr = errno
+            close(fd)
+            errno = statErr
+            return -1
+        }
+        let expectedType: mode_t = expectDirectory ? S_IFDIR : S_IFREG
+        guard (info.st_mode & S_IFMT) == expectedType else {
+            close(fd)
+            errno = expectDirectory ? ENOTDIR : EPERM
+            return -1
+        }
+        return fd
+    }
+
+    private struct FullDiskAccessProbe: Sendable {
+        let path: String
+        let expectDirectory: Bool
+    }
+
+    private static let systemTCCDirectoryProbe = FullDiskAccessProbe(
+        path: "/Library/Application Support/com.apple.TCC",
+        expectDirectory: true
+    )
+
+    private static var userFullDiskAccessProbes: [FullDiskAccessProbe] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return [
+            FullDiskAccessProbe(path: "\(home)/Library/Safari/Bookmarks.plist", expectDirectory: false),
+            FullDiskAccessProbe(path: "\(home)/Library/Safari", expectDirectory: true),
+            FullDiskAccessProbe(path: "\(home)/Library/Mail", expectDirectory: true),
+            FullDiskAccessProbe(path: "\(home)/Library/Messages", expectDirectory: true),
         ]
-        for path in dirProbes {
-            let descriptor = open(path, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC)
+    }
+
+    /// Whether this process has Full Disk Access. Primarily verifies the root-owned
+    /// system TCC directory itself (`/Library/Application Support/com.apple.TCC`)
+    /// component-by-component with `O_NOFOLLOW` so user-folder symlinks or spoofed
+    /// directories can never produce a false positive or trigger per-folder prompts.
+    /// Never opens `TCC.db`.
+    static func hasFullDiskAccess() -> Bool {
+        let sysFD = openNoFollow(
+            path: systemTCCDirectoryProbe.path,
+            expectDirectory: systemTCCDirectoryProbe.expectDirectory
+        )
+        if sysFD >= 0 {
+            var info = stat()
+            let validRootOwned = fstat(sysFD, &info) == 0 && info.st_uid == 0
+            close(sysFD)
+            return validRootOwned
+        }
+        // If the system TCC directory exists and denied access (`EPERM`/`EACCES`)
+        // or failed symlink validation, do NOT fall back to user-writable paths.
+        if errno != ENOENT {
+            return false
+        }
+        for probe in userFullDiskAccessProbes {
+            let descriptor = openNoFollow(path: probe.path, expectDirectory: probe.expectDirectory)
             if descriptor >= 0 {
                 close(descriptor)
                 return true
@@ -76,24 +157,25 @@ enum SystemStatusService {
         string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
 
     /// Files and directories that only Full Disk Access can open (never `TCC.db`
-    /// itself). Opening them read-only and closing immediately makes `tccd` record
-    /// a denial for this app without raising per-folder consent prompts.
+    /// itself). Opened strictly via component-by-component `O_NOFOLLOW` so a
+    /// symlink inside `~/Library` can never redirect a probe to a per-folder
+    /// prompted location or a world-readable target.
     static var fullDiskAccessRegistrationProbes: [String] {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return [
-            "\(home)/Library/Safari/Bookmarks.plist",
-            "\(home)/Library/Safari",
-            "\(home)/Library/Mail",
-            "\(home)/Library/Messages",
-        ]
+        [systemTCCDirectoryProbe.path] + userFullDiskAccessProbes.map(\.path)
     }
 
-    /// Read-only touch of every registration probe. Returns how many opened.
+    /// Read-only `O_NOFOLLOW` touch of every registration probe. Returns how many opened.
     @discardableResult
     static func touchFullDiskAccessProbes(_ paths: [String] = fullDiskAccessRegistrationProbes) -> Int {
+        let expectDirByPath = Dictionary(
+            uniqueKeysWithValues: ([systemTCCDirectoryProbe] + userFullDiskAccessProbes).map {
+                ($0.path, $0.expectDirectory)
+            }
+        )
         var opened = 0
         for path in paths {
-            let descriptor = open(path, O_RDONLY | O_NONBLOCK)
+            let expectDir = expectDirByPath[path] ?? !path.hasSuffix(".plist")
+            let descriptor = openNoFollow(path: path, expectDirectory: expectDir)
             if descriptor >= 0 {
                 close(descriptor)
                 opened += 1

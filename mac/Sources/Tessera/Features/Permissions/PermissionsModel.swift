@@ -329,20 +329,12 @@ final class PermissionsModel {
             return
         }
 
-        // If FDA changed while `tccutil` ran, do NOT clobber newer state or republish protected data.
-        guard self.fdaEpoch == batchEpoch && self.activeResetID == resetID else {
-            if self.activeResetID == resetID {
-                self.isExecutingReset = false
-                self.activeSheet = nil
-            }
-            return
-        }
-        isExecutingReset = false
-
         // Whole-service `SystemPolicyAllFiles` reset revokes Tessera's own Full Disk Access:
-        // immediately invalidate FDA, cancel scans, scrub all protected TCC data, and trigger
-        // a fresh live FDA probe instead of rescanning with stale `fullDiskAccess == true`.
+        // ALWAYS invalidate FDA globally independent of `batchEpoch`/`resetID` (even if FDA
+        // flickered `true -> false -> true` while `tccutil` ran), cancel scans, scrub all
+        // protected TCC data, and preserve the result sheet only if this reset is still active.
         if resetTargetService == "SystemPolicyAllFiles" && result.succeeded {
+            let isCurrentReset = self.activeResetID == resetID
             fdaEpoch &+= 1
             scanTask?.cancel()
             scanTask = nil
@@ -352,10 +344,23 @@ final class PermissionsModel {
             fullDiskAccess = false
             report = TCCAuditReport(requiresFullDiskAccess: true)
             selectedEntryID = nil
-            activeSheet = .result(result)
+            if isCurrentReset {
+                isExecutingReset = false
+                activeSheet = .result(result)
+            }
             onFullDiskAccessInvalidated?()
             return
         }
+
+        // If FDA changed while `tccutil` ran, do NOT clobber newer state or republish protected data.
+        guard self.fdaEpoch == batchEpoch && self.activeResetID == resetID else {
+            if self.activeResetID == resetID {
+                self.isExecutingReset = false
+                self.activeSheet = nil
+            }
+            return
+        }
+        isExecutingReset = false
 
         activeSheet = .result(result)
         if result.succeeded && fullDiskAccess == true {

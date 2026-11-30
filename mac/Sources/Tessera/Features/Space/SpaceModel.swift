@@ -235,6 +235,7 @@ final class SpaceModel {
     @ObservationIgnored private var watcher: CoreWatchThread?
     @ObservationIgnored private var watcherToken: UUID?
     @ObservationIgnored private var cacheSaveGeneration: UInt64 = 0
+    @ObservationIgnored private var fdaEpoch: UInt64 = 0
     @ObservationIgnored private var activated = false
 
     init(defaults: UserDefaults = .standard, trashService: TrashService = TrashService()) {
@@ -291,18 +292,75 @@ final class SpaceModel {
 
     /// Receives each Full Disk Access probe. Once access appears while the
     /// guide is showing, the held-back location starts loading at once.
-    /// Conversely, if access is revoked while a protected location is actively
-    /// scanning or watching, stop immediately so macOS does not raise a storm
-    /// of per-folder or Photos consent dialogs.
+    /// Conversely, if access is revoked while protected data is displayed,
+    /// scanning or watching, synchronously scrub the tree, inspector state,
+    /// suggestions, Quick Look preview and protected marks, and bump `fdaEpoch`
+    /// so in-flight background work can never repopulate stale protected data.
     func updateFullDiskAccess(_ granted: Bool?) {
+        let previous = fullDiskAccess
+        let wasGranted = previous == true
+        let isNowGranted = granted == true
         if fullDiskAccess != granted { fullDiskAccess = granted }
-        if granted == true, phase == .awaitingAccess, viewMode == .folders {
-            load(location)
-        } else if granted == false, viewMode == .folders, phase != .awaitingAccess, phase != .idle,
-            Self.requiresFullDiskAccess(location, userInitiated: false)
-        {
-            stopWork()
-            phase = .awaitingAccess
+        if wasGranted != isNowGranted { fdaEpoch &+= 1 }
+
+        if granted == true {
+            if phase == .awaitingAccess, viewMode == .folders {
+                load(location)
+            }
+        } else if granted == false {
+            if viewMode == .folders {
+                let locationProtected = Self.requiresFullDiskAccess(location, userInitiated: false)
+                let hadVisibleProtectedState =
+                    hasTree || selectedDetail != nil || focusDetail != nil || !suggestions.isEmpty || check != nil
+                if locationProtected && (hadVisibleProtectedState || phase != .awaitingAccess) {
+                    clearProtectedState()
+                    if activated || phase != .idle || hadVisibleProtectedState {
+                        phase = .awaitingAccess
+                    }
+                }
+            } else if viewMode == .byApp, wasGranted {
+                // Synchronously rebuild the aggregated by-app tree using already-scrubbed
+                // footprints so protected Library children disappear immediately.
+                refreshByApp()
+            }
+            scrubProtectedMarksIfNeeded()
+        }
+    }
+
+    private func clearProtectedState() {
+        stopWork()
+        resetNavigation()
+        QuickLookService.shared.updateIfVisible(path: nil)
+        tree = nil
+        treeVersion += 1
+        suggestions = []
+        check = nil
+        progress = nil
+        isFromCache = false
+        cacheDate = nil
+        lastRefresh = nil
+        pendingRevealPath = nil
+    }
+
+    private func scrubProtectedMarksIfNeeded() {
+        let home = trashService.home
+        let remaining = markedItems.filter { !ProtectedLocations.contains($0.path, home: home) }
+        if remaining.count != markedItems.count {
+            markedItems = remaining
+            markedPaths = Set(remaining.map(\.path))
+        }
+        switch trashPhase {
+        case .review, .confirmingPermanent, .confirmingStopRunning:
+            let keptReview = reviewItems.filter { !ProtectedLocations.contains($0.path, home: home) }
+            if keptReview.count != reviewItems.count {
+                reviewItems = keptReview
+                if reviewItems.isEmpty {
+                    trashPhase = nil
+                    runningReviewPaths = []
+                }
+            }
+        case .running, .finished, nil:
+            break
         }
     }
 
@@ -473,13 +531,14 @@ final class SpaceModel {
 
         phase = .loadingCache
         let cacheURL = ScanCache.url(forRoot: path)
+        let epoch = fdaEpoch
         loadTask = Task {
             let cached = await Task.detached(priority: .userInitiated) { () -> CoreTree? in
                 guard let tree = CoreTree.loadCache(from: cacheURL) else { return nil }
                 let root = tree.rootPath.map(CoreTree.canonicalPath)
                 return root == CoreTree.canonicalPath(path) ? tree : nil
             }.value
-            guard !Task.isCancelled, self.location == location else { return }
+            guard !Task.isCancelled, self.fdaEpoch == epoch, self.location == location else { return }
             if let cached {
                 self.isFromCache = true
                 self.cacheDate = ScanCache.modificationDate(of: cacheURL)
@@ -535,9 +594,10 @@ final class SpaceModel {
         scanStartedAt = Date()
         filesPerSecond = 0
         let location = self.location
+        let epoch = self.fdaEpoch
         scanTask = Task {
             var lastGeneration: UInt64?
-            while !Task.isCancelled {
+            while !Task.isCancelled, self.fdaEpoch == epoch {
                 guard let peek = session.poll(includeSnapshot: false) else { break }
                 self.updateProgress(peek.progress)
                 let finished = peek.progress.isFinished
@@ -545,12 +605,13 @@ final class SpaceModel {
                     lastGeneration = peek.progress.generation
                     // Each generation is an immutable snapshot: the treemap grows as it scans.
                     if let snapshot = session.poll(includeSnapshot: true), let tree = snapshot.tree,
-                        self.location == location
+                        self.fdaEpoch == epoch, self.location == location
                     {
                         self.install(tree)
                     }
                 }
                 if finished {
+                    guard self.fdaEpoch == epoch else { break }
                     self.finishScan(session: session, state: peek.progress.state)
                     break
                 }
@@ -588,16 +649,17 @@ final class SpaceModel {
         let rootPath = tree.rootPath
         cacheSaveGeneration &+= 1
         let saveGen = cacheSaveGeneration
+        let epoch = fdaEpoch
         Task {
-            if persist, let rootPath {
+            if persist, let rootPath, self.fdaEpoch == epoch {
                 _ = await ScanCacheCoordinator.shared.saveIfLatest(
                     tree: tree, rootPath: rootPath, generation: saveGen)
             }
             let result = await Task.detached(priority: .utility) { () -> ([CoreSuggestion], Int) in
                 (tree.suggestions(), tree.noPermissionCount())
             }.value
-            // Strictly bind derived metadata to the exact tree instance that generated it.
-            guard self.tree === tree else { return }
+            // Strictly bind derived metadata to the exact tree instance and FDA epoch.
+            guard self.fdaEpoch == epoch, self.tree === tree else { return }
             self.suggestions = result.0
             self.check?.noPermissionDirectories = result.1
             if persist, let rootPath { self.cacheDate = ScanCache.modificationDate(of: ScanCache.url(forRoot: rootPath)) }
@@ -606,28 +668,30 @@ final class SpaceModel {
         let token = UUID()
         watcherToken = token
         let watcher = CoreWatchThread(tree: tree) { next in
-            Task { @MainActor in self.applyWatched(next, token: token) }
+            Task { @MainActor in self.applyWatched(next, token: token, epoch: epoch) }
         }
         self.watcher = watcher
         watcher.start()
     }
 
-    private func applyWatched(_ next: CoreTree, token: UUID) {
-        guard watcher != nil, watcherToken == token, next.rootPath == tree?.rootPath else { return }
+    private func applyWatched(_ next: CoreTree, token: UUID, epoch: UInt64) {
+        guard self.fdaEpoch == epoch, watcher != nil, watcherToken == token, next.rootPath == tree?.rootPath else {
+            return
+        }
         install(next)
         lastRefresh = Date()
         let rootPath = next.rootPath
         cacheSaveGeneration &+= 1
         let saveGen = cacheSaveGeneration
         Task {
-            if let rootPath {
+            if let rootPath, self.fdaEpoch == epoch {
                 _ = await ScanCacheCoordinator.shared.saveIfLatest(
                     tree: next, rootPath: rootPath, generation: saveGen)
             }
             let result = await Task.detached(priority: .utility) { () -> ([CoreSuggestion], Int) in
                 (next.suggestions(), next.noPermissionCount())
             }.value
-            guard self.tree === next else { return }
+            guard self.fdaEpoch == epoch, self.tree === next else { return }
             self.suggestions = result.0
             self.check?.noPermissionDirectories = result.1
         }
@@ -894,10 +958,11 @@ final class SpaceModel {
             return
         }
         searchTask?.cancel()
+        let epoch = fdaEpoch
         searchTask = Task {
             // Debounce rapid keystrokes and 100ms streaming snapshots before launching a walk.
             try? await Task.sleep(for: .milliseconds(80))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self.fdaEpoch == epoch else { return }
             let liveQuery = self.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !liveQuery.isEmpty, let liveTree = self.tree else {
                 self.isSearching = false
@@ -932,7 +997,9 @@ final class SpaceModel {
                 self.scheduleSearch()
                 return
             }
-            guard !Task.isCancelled, self.tree === liveTree, self.treeVersion == version else { return }
+            guard !Task.isCancelled, self.fdaEpoch == epoch, self.tree === liveTree, self.treeVersion == version else {
+                return
+            }
             self.searchResults = hits
             self.isSearching = false
         }
@@ -1081,6 +1148,7 @@ final class SpaceModel {
         guard !frozen.isEmpty else { return }
         reviewItems = frozen
         trashPhase = .running(permanent: permanent)
+        let batchEpoch = fdaEpoch
         let targets = frozen.map {
             TrashTarget(
                 url: URL(fileURLWithPath: $0.path), name: $0.name, bytes: $0.allocSize,
@@ -1089,7 +1157,15 @@ final class SpaceModel {
         let report =
             permanent
             ? await trashService.permanentlyDeleteItems(targets, forceStopRunning: forceStopRunning)
-            : await trashService.trashItems(targets, requireIdentity: true, forceStopRunning: forceStopRunning)
+            : await trashService.trashItems(
+                targets,
+                requireIdentity: true,
+                forceStopRunning: forceStopRunning,
+                shouldContinue: { [weak self] in
+                    guard let self else { return false }
+                    return self.fdaEpoch == batchEpoch || self.fullDiskAccess == true
+                }
+            )
         let removed = Set(report.succeeded.map { Self.standardized($0.path) })
         if !removed.isEmpty {
             markedItems.removeAll { removed.contains($0.path) }

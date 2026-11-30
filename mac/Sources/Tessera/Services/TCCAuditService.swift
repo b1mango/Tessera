@@ -144,6 +144,7 @@ struct TCCAuditService: Sendable {
     var runningBundleIDsProvider: (@Sendable () -> Set<String>)?
     var isBundleIDRegistered: (@Sendable (String) -> Bool)?
     var registeredApplicationURLsProvider: @Sendable (String) -> [URL] = AppOrphanService.registeredApplicationURLs
+    var mountedVolumeRootsProvider: @Sendable () -> Set<String>? = TCCAuditService.currentMountedVolumeRoots
     var dormantThresholdDays: Double = 30
     var now: @Sendable () -> Date = Date.init
 
@@ -174,6 +175,7 @@ struct TCCAuditService: Sendable {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let paths = LibraryScanPaths(home: home, hasFullDiskAccess: hasFullDiskAccess)
         let registrationPaths = LibraryScanPaths(home: home, hasFullDiskAccess: false)
+        let mountedRoots = mountedVolumeRootsProvider()
         let apps = appIndex(installedApps: installedApps, paths: paths)
         guard !Task.isCancelled else { return empty }
         let running = Set((runningBundleIDsProvider?() ?? Self.runningBundleIDs(paths: paths)).map { $0.lowercased() })
@@ -203,16 +205,19 @@ struct TCCAuditService: Sendable {
                 } else if let cached = registrations[key] {
                     clientStatus = cached
                 } else {
-                    let status = registrationStatus(row.client, paths: registrationPaths)
+                    let status = registrationStatus(
+                        row.client, paths: registrationPaths, home: home, mountedRoots: mountedRoots)
                     registrations[key] = status
                     clientStatus = status
                 }
             case 1:
                 if isApple || isTessera {
                     // Never classify Apple/system or Tessera binaries as orphans (even if relocated).
-                    clientStatus = Self.pathStatus(row.client, paths: paths) == .installed ? .installed : .unverified
+                    clientStatus =
+                        Self.pathStatus(row.client, paths: paths, mountedRoots: mountedRoots) == .installed
+                        ? .installed : .unverified
                 } else {
-                    clientStatus = Self.pathStatus(row.client, paths: paths)
+                    clientStatus = Self.pathStatus(row.client, paths: paths, mountedRoots: mountedRoots)
                 }
             default:
                 // Unknown client types cannot be reliably verified or reset by bundle ID.
@@ -376,7 +381,12 @@ struct TCCAuditService: Sendable {
         return ids
     }
 
-    private func registrationStatus(_ bundleID: String, paths: LibraryScanPaths) -> TCCClientStatus {
+    private func registrationStatus(
+        _ bundleID: String,
+        paths: LibraryScanPaths,
+        home: String,
+        mountedRoots: Set<String>?
+    ) -> TCCClientStatus {
         guard Self.validBundleID(bundleID) else { return .unverified }
         if let isBundleIDRegistered { return isBundleIDRegistered(bundleID) ? .installed : .orphan }
         var sawUnverified = false
@@ -384,17 +394,20 @@ struct TCCAuditService: Sendable {
             if Task.isCancelled { return .unverified }
             guard url.isFileURL else { continue }
             let stdPath = LibraryScanPaths.standardized(url.path)
-            if Self.isInTrash(stdPath) { continue }
-            if Self.isOnUnmountedVolume(stdPath) {
-                sawUnverified = true
-                continue
-            }
+            if Self.isConfirmedSystemTrash(stdPath, home: home, mountedRoots: mountedRoots) { continue }
+            // Check lexical/FDA policy BEFORE probing volume paths or touching the filesystem.
             guard paths.canInspect(stdPath) else {
                 sawUnverified = true
                 continue
             }
-            if Self.isInTrash(CoreTree.canonicalPath(stdPath)) { continue }
-            switch Self.pathStatus(stdPath, paths: paths) {
+            if Self.isOnUnmountedVolume(stdPath, mountedRoots: mountedRoots) {
+                sawUnverified = true
+                continue
+            }
+            if Self.isConfirmedSystemTrash(CoreTree.canonicalPath(stdPath), home: home, mountedRoots: mountedRoots) {
+                continue
+            }
+            switch Self.pathStatus(stdPath, paths: paths, mountedRoots: mountedRoots) {
             case .installed: return .installed
             case .unverified: sawUnverified = true
             case .orphan: continue
@@ -403,24 +416,95 @@ struct TCCAuditService: Sendable {
         return sawUnverified ? .unverified : .orphan
     }
 
-    private static func isInTrash(_ path: String) -> Bool {
-        path.split(separator: "/").contains { [".trash", ".trashes"].contains($0.lowercased()) }
+    /// Queries the live kernel mount table via `getfsstat` and returns standardized
+    /// lowercase mount point roots (e.g. `"/"`, `"/volumes/external"`). Returns `nil`
+    /// if the mount table cannot be read (callers must fail closed).
+    static func currentMountedVolumeRoots() -> Set<String>? {
+        let count = getfsstat(nil, 0, MNT_NOWAIT)
+        guard count > 0 else { return nil }
+        var buffers = Array<Darwin.statfs>(repeating: Darwin.statfs(), count: Int(count) + 8)
+        let byteSize = Int32(buffers.count * MemoryLayout<Darwin.statfs>.stride)
+        let actual = buffers.withUnsafeMutableBufferPointer { ptr in
+            getfsstat(ptr.baseAddress, byteSize, MNT_NOWAIT)
+        }
+        guard actual > 0 else { return nil }
+        var roots = Set<String>()
+        roots.reserveCapacity(Int(actual))
+        for index in 0..<Int(actual) {
+            var mnt = buffers[index].f_mntonname
+            let path = withUnsafePointer(to: &mnt) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) {
+                    String(cString: $0)
+                }
+            }
+            roots.insert(LibraryScanPaths.standardized(path).lowercased())
+        }
+        return roots
     }
 
-    static func isOnUnmountedVolume(_ path: String) -> Bool {
+    /// True ONLY when `path` resides inside a confirmed macOS system Trash
+    /// (`~/.Trash` or `<active-mount-root>/.Trashes`). Arbitrary directories
+    /// named `.Trash` (such as `/Applications/.Trash`) are never exempted.
+    static func isConfirmedSystemTrash(
+        _ path: String,
+        home: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        mountedRoots: Set<String>? = currentMountedVolumeRoots()
+    ) -> Bool {
+        let stdPath = LibraryScanPaths.standardized(path)
+        let stdHome = LibraryScanPaths.standardized(home)
+        let userTrash = ZapRuleCatalog.joinPath(stdHome, ".Trash")
+        if ProtectedLocations.isSameOrInside(stdPath, userTrash) { return true }
+        let canonicalUserTrash = CoreTree.canonicalPath(userTrash)
+        if ProtectedLocations.isSameOrInside(stdPath, canonicalUserTrash) { return true }
+        guard let mountedRoots else { return false }
+        for root in mountedRoots {
+            let volTrashes = ZapRuleCatalog.joinPath(root, ".Trashes")
+            if ProtectedLocations.isSameOrInside(stdPath, volTrashes) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Verifies `/Volumes/<name>` against the live kernel mount table instead of
+    /// trusting an empty leftover mount directory. Returns `true` (fail-closed)
+    /// when the mount table is unavailable or the volume is not mounted.
+    static func isOnUnmountedVolume(
+        _ path: String,
+        mountedRoots: Set<String>? = currentMountedVolumeRoots()
+    ) -> Bool {
         let std = LibraryScanPaths.standardized(path)
         let parts = std.split(separator: "/")
         guard parts.count >= 2, parts[0].lowercased() == "volumes" else { return false }
-        let mountRoot = "/Volumes/" + String(parts[1])
-        var info = stat()
-        return stat(mountRoot, &info) != 0
+        guard let mountedRoots else { return true }
+        let volumeName = String(parts[1])
+        let mountRoot = "/volumes/" + volumeName.lowercased()
+        if mountedRoots.contains(mountRoot) { return false }
+        // Startup disk alias `/Volumes/<StartupDisk> -> /` is a symlink to `/` rather than a separate mount entry.
+        if mountedRoots.contains("/") {
+            let exactMountPath = "/Volumes/" + volumeName
+            var linkStat = stat()
+            if lstat(exactMountPath, &linkStat) == 0,
+                (linkStat.st_mode & S_IFMT) == S_IFLNK,
+                let target = try? FileManager.default.destinationOfSymbolicLink(atPath: exactMountPath),
+                LibraryScanPaths.standardized(target) == "/"
+            {
+                return false
+            }
+        }
+        return true
     }
 
-    private static func pathStatus(_ path: String, paths: LibraryScanPaths) -> TCCClientStatus {
+    private static func pathStatus(
+        _ path: String,
+        paths: LibraryScanPaths,
+        mountedRoots: Set<String>?
+    ) -> TCCClientStatus {
         guard path.hasPrefix("/") else { return .unverified }
         let std = LibraryScanPaths.standardized(path)
-        if isOnUnmountedVolume(std) { return .unverified }
+        // Lexical/FDA policy check MUST precede any volume or filesystem probe.
         guard paths.canInspect(std) else { return .unverified }
+        if isOnUnmountedVolume(std, mountedRoots: mountedRoots) { return .unverified }
         var info = stat()
         if stat(std, &info) == 0 { return .installed }
         let err = errno
@@ -455,6 +539,8 @@ struct TCCAuditService: Sendable {
         var size: off_t
         var mtimeSec: Int
         var mtimeNsec: Int
+        var ctimeSec: Int
+        var ctimeNsec: Int
 
         init(_ st: stat) {
             dev = st.st_dev
@@ -462,150 +548,377 @@ struct TCCAuditService: Sendable {
             size = st.st_size
             mtimeSec = st.st_mtimespec.tv_sec
             mtimeNsec = st.st_mtimespec.tv_nsec
+            ctimeSec = st.st_ctimespec.tv_sec
+            ctimeNsec = st.st_ctimespec.tv_nsec
         }
     }
 
-    /// Copies a regular non-symlink file strictly via `open(O_RDONLY | O_NOFOLLOW)`
-    /// into a private staging path, returning its before/after `fstat` fingerprints.
-    private static func copyRegularFileReadOnly(
-        from sourcePath: String,
-        to destinationURL: URL
-    ) throws -> (before: FileFingerprint, after: FileFingerprint) {
-        let fd = open(sourcePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    private enum SidecarState {
+        case absent
+        case regular(FileFingerprint)
+        case invalid
+    }
+
+    private static let maxSnapshotBytes = 256 * 1024 * 1024
+
+    /// Walks `path`'s parent directory strictly component-by-component with `O_NOFOLLOW`,
+    /// rejecting any symbolic link in any ancestor directory and pinning the parent FD.
+    private static func openPinnedParentNoFollow(forFilePath path: String) throws -> (dirFD: Int32, fileName: String) {
+        guard path.hasPrefix("/"), !path.utf8.contains(0), !path.hasSuffix("/") else {
+            throw DatabaseError.invalidFile
+        }
+        let rawParts = path.split(separator: "/", omittingEmptySubsequences: false)
+        var components: [String] = []
+        for part in rawParts {
+            if part.isEmpty { continue }
+            if part == "." || part == ".." { throw DatabaseError.invalidFile }
+            components.append(String(part))
+        }
+        guard let fileName = components.last, !fileName.isEmpty else {
+            throw DatabaseError.invalidFile
+        }
+        var dirFD = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard dirFD >= 0 else { throw DatabaseError.invalidFile }
+        for component in components.dropLast() {
+            let nextFD = openat(dirFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            close(dirFD)
+            guard nextFD >= 0 else { throw DatabaseError.invalidFile }
+            dirFD = nextFD
+        }
+        return (dirFD, fileName)
+    }
+
+    /// Strict `fstatat(AT_SYMLINK_NOFOLLOW)` inside a pinned directory FD.
+    /// ONLY an explicit `ENOENT` is treated as `.absent`; symlinks, non-regular
+    /// files, and every other `errno` fail closed as `.invalid`.
+    private static func statRegularAt(dirFD: Int32, name: String) -> SidecarState {
+        var info = stat()
+        if fstatat(dirFD, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            return errno == ENOENT ? .absent : .invalid
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG else { return .invalid }
+        return .regular(FileFingerprint(info))
+    }
+
+    /// Reads a regular non-symlink file inside `dirFD` strictly into memory via
+    /// `openat(O_RDONLY | O_NOFOLLOW | O_CLOEXEC)` and returns its before/after `fstat`.
+    private static func readRegularFileInMemory(
+        dirFD: Int32,
+        name: String,
+        maxBytes: Int = maxSnapshotBytes
+    ) throws -> (bytes: [UInt8], before: FileFingerprint, after: FileFingerprint) {
+        let fd = openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw DatabaseError.invalidFile }
         defer { close(fd) }
         var beforeStat = stat()
-        guard fstat(fd, &beforeStat) == 0, beforeStat.st_mode & S_IFMT == S_IFREG else {
+        guard fstat(fd, &beforeStat) == 0, (beforeStat.st_mode & S_IFMT) == S_IFREG else {
             throw DatabaseError.invalidFile
         }
-        let dstFD = open(destinationURL.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard dstFD >= 0 else { throw DatabaseError.sqlite(SQLITE_CANTOPEN) }
-        defer { close(dstFD) }
-        var buffer = [UInt8](repeating: 0, count: 65_536)
+        guard beforeStat.st_size >= 0, beforeStat.st_size <= off_t(maxBytes) else {
+            throw DatabaseError.invalidFile
+        }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(Int(beforeStat.st_size))
+        var chunk = [UInt8](repeating: 0, count: 65_536)
         while true {
             try Task.checkCancellation()
-            let n = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            let n = chunk.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
             if n < 0 {
                 if errno == EINTR { continue }
                 throw DatabaseError.sqlite(SQLITE_IOERR)
             }
             if n == 0 { break }
-            var written = 0
-            while written < n {
-                let w = buffer.withUnsafeBytes { raw in
-                    Darwin.write(dstFD, raw.baseAddress!.advanced(by: written), n - written)
-                }
-                if w < 0 {
-                    if errno == EINTR { continue }
-                    throw DatabaseError.sqlite(SQLITE_IOERR)
-                }
-                written += w
-            }
+            guard bytes.count + n <= maxBytes else { throw DatabaseError.invalidFile }
+            bytes.append(contentsOf: chunk[0..<n])
         }
         var afterStat = stat()
         guard fstat(fd, &afterStat) == 0 else { throw DatabaseError.sqlite(SQLITE_IOERR) }
-        return (FileFingerprint(beforeStat), FileFingerprint(afterStat))
+        return (bytes, FileFingerprint(beforeStat), FileFingerprint(afterStat))
     }
 
-    /// Reads a TCC database strictly WITHOUT ever opening or writing inside its
-    /// source directory: copies `TCC.db` (plus `TCC.db-wal` when present) via
-    /// `open(O_RDONLY | O_NOFOLLOW)` into a private `0700` temp snapshot, verifies
-    /// before/after `fstat` stability so concurrent `tccd` writes are never read
-    /// inconsistently, and queries only the private snapshot.
+    /// Reads a TCC database strictly into memory WITHOUT ever writing to the source
+    /// directory OR staging any plaintext file on disk:
+    /// 1. Pins the parent directory via component-by-component `openat(O_NOFOLLOW)`.
+    /// 2. Reads `TCC.db` (and `TCC.db-wal` if present) strictly into memory via `openat`.
+    /// 3. Brackets the final sidecar checks (`-journal`, `-wal`, strict `ENOENT`-only)
+    ///    with a final DB fingerprint check so rollback races are rejected fail-closed.
+    /// 4. Applies verified committed WAL frames strictly in memory and queries via
+    ///    `sqlite3_deserialize(..., SQLITE_DESERIALIZE_READONLY)`.
     private static func readDatabase(at path: String) throws -> [Row] {
         try Task.checkCancellation()
-        guard path.hasPrefix("/"), !path.utf8.contains(0),
-            let info = LibraryScanPaths.metadata(path), info.st_mode & S_IFMT == S_IFREG
-        else { throw DatabaseError.invalidFile }
+        let (dirFD, fileName) = try openPinnedParentNoFollow(forFilePath: path)
+        defer { close(dirFD) }
 
-        let rawTempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tessera-tcc-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: rawTempDir, withIntermediateDirectories: true)
-        _ = chmod(rawTempDir.path, 0o700)
-        // Canonicalize tempDir (resolving `/var` -> `/private/var`) so SQLite's
-        // `SQLITE_OPEN_NOFOLLOW` never rejects the staging path on macOS.
-        let tempDir = URL(fileURLWithPath: CoreTree.canonicalPath(rawTempDir.path), isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let walName = fileName + "-wal"
+        let journalName = fileName + "-journal"
 
-        let walSource = path + "-wal"
-        let journalSource = path + "-journal"
-        let snapshotDB = tempDir.appendingPathComponent("TCC.db")
-        let snapshotWAL = tempDir.appendingPathComponent("TCC.db-wal")
-
-        var hasWAL = false
+        var capturedDB: [UInt8] = []
+        var capturedWAL: [UInt8]?
         var stable = false
+
         for _ in 0..<3 {
             try Task.checkCancellation()
-            try? FileManager.default.removeItem(at: snapshotDB)
-            try? FileManager.default.removeItem(at: snapshotWAL)
-            hasWAL = false
 
-            // Reject symlinked rollback journals and treat active non-empty journals as busy.
-            var rawJournal = stat()
-            if lstat(journalSource, &rawJournal) == 0 {
-                if (rawJournal.st_mode & S_IFMT) == S_IFLNK { throw DatabaseError.invalidFile }
-                if rawJournal.st_size > 0 { continue }
+            // Pre-check rollback journal: reject symlinks/errors, retry on active journal.
+            switch statRegularAt(dirFD: dirFD, name: journalName) {
+            case .invalid:
+                throw DatabaseError.invalidFile
+            case .regular(let j) where j.size > 0:
+                continue
+            case .absent, .regular:
+                break
             }
 
-            let dbFP = try copyRegularFileReadOnly(from: path, to: snapshotDB)
-            var walBefore: FileFingerprint?
-            var walAfter: FileFingerprint?
-            if let walInfo = LibraryScanPaths.metadata(walSource), walInfo.st_mode & S_IFMT == S_IFREG {
-                let walFP = try copyRegularFileReadOnly(from: walSource, to: snapshotWAL)
-                walBefore = walFP.before
-                walAfter = walFP.after
-                hasWAL = walFP.after.size > 0
-            } else {
-                // Reject if a symlinked -wal exists at source so we never follow it.
-                var rawWal = stat()
-                if lstat(walSource, &rawWal) == 0 && (rawWal.st_mode & S_IFMT) == S_IFLNK {
+            let dbRead = try readRegularFileInMemory(dirFD: dirFD, name: fileName)
+            var walRead: (bytes: [UInt8], before: FileFingerprint, after: FileFingerprint)?
+            switch statRegularAt(dirFD: dirFD, name: walName) {
+            case .invalid:
+                throw DatabaseError.invalidFile
+            case .absent:
+                walRead = nil
+            case .regular:
+                do {
+                    walRead = try readRegularFileInMemory(dirFD: dirFD, name: walName)
+                } catch DatabaseError.invalidFile {
+                    // WAL may have been checkpointed and unlinked mid-copy; retry cleanly if absent.
+                    if case .absent = statRegularAt(dirFD: dirFD, name: walName) { continue }
                     throw DatabaseError.invalidFile
                 }
             }
-            // Re-check source DB, WAL, and journal AFTER copying to verify snapshot consistency.
-            var postDB = stat()
-            guard lstat(path, &postDB) == 0 else { throw DatabaseError.invalidFile }
-            let dbStable = dbFP.before == dbFP.after && FileFingerprint(postDB) == dbFP.before
-            let walStable: Bool = {
-                if let walBefore, let walAfter {
-                    var postWAL = stat()
-                    guard lstat(walSource, &postWAL) == 0 else { return false }
-                    return walBefore == walAfter && FileFingerprint(postWAL) == walBefore
+
+            // Post-read consistency check: inspect sidecars first (strict ENOENT-only),
+            // then wrap with the final DB fingerprint check so any rollback between
+            // DB read and journal check changes the DB fingerprint and is rejected.
+            let journalQuiet: Bool
+            switch statRegularAt(dirFD: dirFD, name: journalName) {
+            case .invalid:
+                throw DatabaseError.invalidFile
+            case .absent:
+                journalQuiet = true
+            case .regular(let j):
+                journalQuiet = (j.size == 0)
+            }
+
+            let walStable: Bool
+            switch statRegularAt(dirFD: dirFD, name: walName) {
+            case .invalid:
+                throw DatabaseError.invalidFile
+            case .absent:
+                walStable = (walRead == nil)
+            case .regular(let postWAL):
+                if let walRead {
+                    walStable = (walRead.before == walRead.after && postWAL == walRead.before)
                 } else {
-                    var postWAL = stat()
-                    return lstat(walSource, &postWAL) != 0
+                    walStable = false
                 }
-            }()
-            var postJournal = stat()
-            let journalQuiet = lstat(journalSource, &postJournal) != 0 || postJournal.st_size == 0
-            if dbStable && walStable && journalQuiet {
+            }
+
+            let dbStable: Bool
+            switch statRegularAt(dirFD: dirFD, name: fileName) {
+            case .invalid, .absent:
+                throw DatabaseError.invalidFile
+            case .regular(let postDB):
+                dbStable = (dbRead.before == dbRead.after && postDB == dbRead.before)
+            }
+
+            if journalQuiet && walStable && dbStable {
+                capturedDB = dbRead.bytes
+                capturedWAL = walRead?.bytes
                 stable = true
                 break
             }
         }
         guard stable else { throw DatabaseError.concurrentModification }
 
-        // Static non-WAL snapshot: open strictly with `immutable=1`.
-        // Copied WAL snapshot: open inside our private temp dir so SQLite recovers
-        // committed WAL frames locally without ever touching the real TCC directory.
-        return try readSnapshotDatabase(at: snapshotDB.path, immutable: !hasWAL)
+        var image = try applyCommittedWAL(dbBytes: capturedDB, walBytes: capturedWAL)
+        defer {
+            image.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    _ = memset_s(base, raw.count, 0, raw.count)
+                }
+            }
+            capturedDB.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    _ = memset_s(base, raw.count, 0, raw.count)
+                }
+            }
+            capturedWAL?.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    _ = memset_s(base, raw.count, 0, raw.count)
+                }
+            }
+        }
+        return try readInMemoryDatabase(image: image)
     }
 
-    private static func readSnapshotDatabase(at path: String, immutable: Bool) throws -> [Row] {
-        try Task.checkCancellation()
-        var db: OpaquePointer?
-        var flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW
-        let filename: String
-        if immutable {
-            flags |= SQLITE_OPEN_URI
-            filename = URL(fileURLWithPath: path, isDirectory: false).absoluteString + "?mode=ro&immutable=1"
-        } else {
-            filename = path
+    private static func readBE32(_ bytes: [UInt8], at offset: Int) -> UInt32 {
+        (UInt32(bytes[offset]) << 24)
+            | (UInt32(bytes[offset + 1]) << 16)
+            | (UInt32(bytes[offset + 2]) << 8)
+            | UInt32(bytes[offset + 3])
+    }
+
+    private static func walChecksum(
+        _ bytes: [UInt8],
+        range: Range<Int>,
+        bigEndian: Bool,
+        initial: (UInt32, UInt32)
+    ) -> (UInt32, UInt32) {
+        var s0 = initial.0
+        var s1 = initial.1
+        var i = range.lowerBound
+        while i + 8 <= range.upperBound {
+            let x0: UInt32
+            let x1: UInt32
+            if bigEndian {
+                x0 = readBE32(bytes, at: i)
+                x1 = readBE32(bytes, at: i + 4)
+            } else {
+                x0 = UInt32(bytes[i])
+                    | (UInt32(bytes[i + 1]) << 8)
+                    | (UInt32(bytes[i + 2]) << 16)
+                    | (UInt32(bytes[i + 3]) << 24)
+                x1 = UInt32(bytes[i + 4])
+                    | (UInt32(bytes[i + 5]) << 8)
+                    | (UInt32(bytes[i + 6]) << 16)
+                    | (UInt32(bytes[i + 7]) << 24)
+            }
+            s0 = s0 &+ x0 &+ s1
+            s1 = s1 &+ x1 &+ s0
+            i += 8
         }
-        let opened = sqlite3_open_v2(filename, &db, flags, nil)
+        return (s0, s1)
+    }
+
+    /// Merges all salt- and checksum-verified committed SQLite WAL transactions
+    /// onto an in-memory database image, discarding any uncommitted trailing frames.
+    private static func applyCommittedWAL(dbBytes: [UInt8], walBytes: [UInt8]?) throws -> [UInt8] {
+        let sqliteMagic: [UInt8] = Array("SQLite format 3\0".utf8)
+        guard dbBytes.count >= 100, Array(dbBytes[0..<16]) == sqliteMagic else {
+            throw DatabaseError.invalidFile
+        }
+        let rawPageSize = (Int(dbBytes[16]) << 8) | Int(dbBytes[17])
+        let pageSize = rawPageSize == 1 ? 65_536 : rawPageSize
+        guard pageSize >= 512, pageSize <= 65_536, (pageSize & (pageSize - 1)) == 0 else {
+            throw DatabaseError.invalidFile
+        }
+
+        var image = dbBytes
+        if let walBytes, !walBytes.isEmpty {
+            guard walBytes.count >= 32 else { throw DatabaseError.invalidFile }
+            let magic = readBE32(walBytes, at: 0)
+            let bigEndian: Bool
+            switch magic {
+            case 0x377f_0682: bigEndian = false
+            case 0x377f_0683: bigEndian = true
+            default: throw DatabaseError.invalidFile
+            }
+            let formatVersion = readBE32(walBytes, at: 4)
+            let walPageSize = Int(readBE32(walBytes, at: 8))
+            guard formatVersion == 3_007_000, walPageSize == pageSize else {
+                throw DatabaseError.invalidFile
+            }
+            let walSalt1 = readBE32(walBytes, at: 16)
+            let walSalt2 = readBE32(walBytes, at: 20)
+            let expectedHeaderSum1 = readBE32(walBytes, at: 24)
+            let expectedHeaderSum2 = readBE32(walBytes, at: 28)
+            var runningSum = walChecksum(walBytes, range: 0..<24, bigEndian: bigEndian, initial: (0, 0))
+            guard runningSum.0 == expectedHeaderSum1 && runningSum.1 == expectedHeaderSum2 else {
+                throw DatabaseError.invalidFile
+            }
+
+            let frameStride = 24 + pageSize
+            var offset = 32
+            var pendingPages: [UInt32: Range<Int>] = [:]
+
+            while offset + frameStride <= walBytes.count {
+                try Task.checkCancellation()
+                let pageNumber = readBE32(walBytes, at: offset)
+                let dbSizeInPages = readBE32(walBytes, at: offset + 4)
+                let frameSalt1 = readBE32(walBytes, at: offset + 8)
+                let frameSalt2 = readBE32(walBytes, at: offset + 12)
+                let frameSum1 = readBE32(walBytes, at: offset + 16)
+                let frameSum2 = readBE32(walBytes, at: offset + 20)
+
+                // Mismatched salt marks the end of valid frames in the current WAL generation.
+                if frameSalt1 != walSalt1 || frameSalt2 != walSalt2 || pageNumber == 0 {
+                    break
+                }
+                var nextSum = walChecksum(
+                    walBytes, range: offset..<(offset + 8), bigEndian: bigEndian, initial: runningSum)
+                nextSum = walChecksum(
+                    walBytes, range: (offset + 24)..<(offset + frameStride), bigEndian: bigEndian, initial: nextSum)
+                // Invalid checksum stops replay cleanly (truncated or uninitialized tail).
+                if nextSum.0 != frameSum1 || nextSum.1 != frameSum2 {
+                    break
+                }
+                runningSum = nextSum
+                pendingPages[pageNumber] = (offset + 24)..<(offset + frameStride)
+
+                // Commit frame: apply all buffered pages in this transaction atomically.
+                if dbSizeInPages > 0 {
+                    let targetBytes = Int(dbSizeInPages) * pageSize
+                    guard targetBytes > 0, targetBytes <= maxSnapshotBytes else {
+                        throw DatabaseError.invalidFile
+                    }
+                    if image.count < targetBytes {
+                        image.append(contentsOf: repeatElement(0, count: targetBytes - image.count))
+                    } else if image.count > targetBytes {
+                        image.removeSubrange(targetBytes..<image.count)
+                    }
+                    for (pgno, pageRange) in pendingPages where pgno <= dbSizeInPages {
+                        let destStart = Int(pgno - 1) * pageSize
+                        image.replaceSubrange(destStart..<(destStart + pageSize), with: walBytes[pageRange])
+                    }
+                    pendingPages.removeAll(keepingCapacity: true)
+                }
+                offset += frameStride
+            }
+        }
+
+        // Convert WAL header format bytes (2, 2) to rollback-mode (1, 1) strictly in memory
+        // so `sqlite3_deserialize` opens the self-contained image without probing any disk WAL.
+        if image.count >= 100 && image[18] == 2 && image[19] == 2 {
+            image[18] = 1
+            image[19] = 1
+        }
+        return image
+    }
+
+    /// Opens an in-memory SQLite database from `image` via `sqlite3_deserialize` with
+    /// `SQLITE_DESERIALIZE_READONLY`, creating zero files on disk.
+    private static func readInMemoryDatabase(image: [UInt8]) throws -> [Row] {
+        try Task.checkCancellation()
+        guard !image.isEmpty else { throw DatabaseError.invalidFile }
+
+        var db: OpaquePointer?
+        let opened = sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil)
         defer { if let db { sqlite3_close(db) } }
         guard opened == SQLITE_OK, let db else { throw DatabaseError.sqlite(opened) }
-        guard sqlite3_db_readonly(db, "main") == 1 else { throw DatabaseError.sqlite(SQLITE_READONLY) }
+
+        guard let rawBuffer = sqlite3_malloc64(UInt64(image.count)) else {
+            throw DatabaseError.sqlite(SQLITE_NOMEM)
+        }
+        image.withUnsafeBytes { src in
+            if let base = src.baseAddress {
+                memcpy(rawBuffer, base, image.count)
+            }
+        }
+        let flags = UInt32(SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_READONLY)
+        let rc = sqlite3_deserialize(
+            db, "main",
+            rawBuffer.assumingMemoryBound(to: UInt8.self),
+            sqlite3_int64(image.count),
+            sqlite3_int64(image.count),
+            flags
+        )
+        if rc != SQLITE_OK {
+            sqlite3_free(rawBuffer)
+            throw DatabaseError.sqlite(rc)
+        }
+        // Note: SQLite's `memdb` reports `sqlite3_db_readonly == 0` for `:memory:` handles
+        // even when `SQLITE_DESERIALIZE_READONLY` enforces `SQLITE_READONLY` on all writes;
+        // enforce `PRAGMA query_only = ON` and `trusted_schema = OFF` as defense-in-depth.
         sqlite3_extended_result_codes(db, 1)
         sqlite3_progress_handler(db, 1_000, { _ in Task.isCancelled ? 1 : 0 }, nil)
         let pragma = sqlite3_exec(db, "PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;", nil, nil, nil)

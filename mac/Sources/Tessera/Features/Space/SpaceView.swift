@@ -527,7 +527,7 @@ struct SpaceInspectorView: View {
     // MARK: Details
 
     @ViewBuilder private var details: some View {
-        if let detail = space.selectedDetail ?? space.focusDetail {
+        if !space.isAwaitingAccess, let detail = space.selectedDetail ?? space.focusDetail {
             Form {
                 Section {
                     VStack(alignment: .leading, spacing: 4) {

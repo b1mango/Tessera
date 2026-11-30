@@ -580,3 +580,4 @@
 "permissions.reset.failed" = "Permission Reset Failed";
 "uninstall.review.tccResetToggle" = "Reset privacy permissions for %@ apps before uninstall (tccutil reset All)";
 "uninstall.review.tccResetHint" = "Must run before moving the app to the Trash so macOS does not reject an uninstalled bundle ID (-10814). Skipped automatically if another copy of the app remains installed.";
+"trash.error.fdaRevoked" = "Full Disk Access was revoked; skipped protected location.";

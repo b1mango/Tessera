@@ -96,6 +96,7 @@ final class AppsModel {
     @ObservationIgnored let uninstallService: AppUninstallService
     @ObservationIgnored let tccResetService: TCCResetService
     @ObservationIgnored let registeredApplicationURLsProvider: @Sendable (String) -> [URL]
+    @ObservationIgnored let mountedVolumeRootsProvider: @Sendable () -> Set<String>?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var footprintTask: Task<Void, Never>?
     @ObservationIgnored private var planTask: Task<Void, Never>?
@@ -118,6 +119,7 @@ final class AppsModel {
         uninstallService: AppUninstallService? = nil,
         tccResetService: TCCResetService? = nil,
         registeredApplicationURLsProvider: @escaping @Sendable (String) -> [URL] = AppOrphanService.registeredApplicationURLs,
+        mountedVolumeRootsProvider: @escaping @Sendable () -> Set<String>? = TCCAuditService.currentMountedVolumeRoots,
         fullDiskAccess: Bool? = nil
     ) {
         self.defaults = defaults
@@ -128,6 +130,7 @@ final class AppsModel {
         self.uninstallService = resolvedUninstall
         self.tccResetService = tccResetService ?? TCCResetService(log: trashService.log, runner: resolvedUninstall.runner)
         self.registeredApplicationURLsProvider = registeredApplicationURLsProvider
+        self.mountedVolumeRootsProvider = mountedVolumeRootsProvider
         self.fullDiskAccess = fullDiskAccess
         self.columns = AppColumnSettings.load(from: defaults)
         self.includeSystemApps = defaults.bool(forKey: Self.includeSystemKey)
@@ -183,6 +186,8 @@ final class AppsModel {
                     return copy
                 }
                 install(cleared)
+                // Synchronously notify «Space» by-app view so protected Library children disappear immediately.
+                onFootprintsUpdated?()
             }
             if wasLoading {
                 reload()
@@ -192,6 +197,14 @@ final class AppsModel {
             if trashPhase == .review || trashPhase == .confirmingStopRunning {
                 trashPhase = .review
                 rebuildPlansForCurrentCandidates()
+            } else if trashPhase == .running {
+                // Scrub protected leftover previews immediately; in-flight `performTrash`
+                // re-checks `fdaEpoch` and `canInspect` before dispatching protected leftovers.
+                let restrictedPaths = LibraryScanPaths(home: trashService.home, hasFullDiskAccess: false)
+                planLeftovers.removeAll { !restrictedPaths.canInspect($0.path, recursively: true) }
+                selectedLeftoverPaths = selectedLeftoverPaths.filter {
+                    restrictedPaths.canInspect($0, recursively: true)
+                }
             }
         }
     }
@@ -630,43 +643,73 @@ final class AppsModel {
         Array(Set(uninstallPlans.flatMap(\.pkgReceiptIDs))).sorted()
     }
 
-    private struct AppDevIno: Hashable {
+    private struct VerifiedBatchCopy: Hashable {
+        var canonicalPath: String
         var dev: dev_t
         var ino: ino_t
     }
 
-    /// True if LaunchServices knows of ANY live (or unverifiable) copy of `bundleID`
-    /// outside the non-symlink `(dev, ino)` identities being removed in this batch.
+    /// True if LaunchServices knows of ANY live or unverifiable copy of `bundleID`
+    /// that does NOT match BOTH the current path AND `(dev, ino)` of a verified
+    /// non-symlink copy being removed in this batch.
     private func hasExternalOrUnverifiableCopy(
         of bundleID: String,
-        batchRealIdentities: Set<AppDevIno>
+        verifiedBatchCopies: [VerifiedBatchCopy]
     ) -> Bool {
         let home = LibraryScanPaths.standardized(trashService.home)
         let scanPaths = LibraryScanPaths(home: home, hasFullDiskAccess: fullDiskAccess == true)
+        let mountedRoots = mountedVolumeRootsProvider()
         for url in registeredApplicationURLsProvider(bundleID) {
             guard url.isFileURL else { continue }
             let stdPath = LibraryScanPaths.standardized(url.path)
-            if stdPath.split(separator: "/").contains(where: { [".trash", ".trashes"].contains($0.lowercased()) }) {
+            if TCCAuditService.isConfirmedSystemTrash(stdPath, home: home, mountedRoots: mountedRoots) {
                 continue
             }
-            if TCCAuditService.isOnUnmountedVolume(stdPath) { return true }
+            // Enforce lexical/FDA policy BEFORE probing any volume or filesystem path.
             guard scanPaths.canInspect(stdPath) else { return true }
+            if TCCAuditService.isOnUnmountedVolume(stdPath, mountedRoots: mountedRoots) { return true }
             let canonical = CoreTree.canonicalPath(stdPath)
-            if canonical.split(separator: "/").contains(where: { [".trash", ".trashes"].contains($0.lowercased()) }) {
+            if TCCAuditService.isConfirmedSystemTrash(canonical, home: home, mountedRoots: mountedRoots) {
                 continue
             }
+            guard scanPaths.canInspect(canonical) else { return true }
             switch FileIdentity.probe(atPath: canonical) {
             case .absent:
-                continue
+                // Only treat as gone when the original path is also absent (not a dangling symlink or unreadable path).
+                if case .absent = FileIdentity.probe(atPath: stdPath) {
+                    continue
+                }
+                return true
             case .inaccessible:
                 return true
             case .present(let id):
-                if !id.isSymlink && !batchRealIdentities.contains(AppDevIno(dev: id.device, ino: id.inode)) {
+                // Unresolved symlinks are unverifiable — fail closed and skip reset.
+                if id.isSymlink { return true }
+                let matchesVerifiedBatchTarget = verifiedBatchCopies.contains { copy in
+                    copy.dev == id.device
+                        && copy.ino == id.inode
+                        && canonical.caseInsensitiveCompare(copy.canonicalPath) == .orderedSame
+                }
+                if !matchesVerifiedBatchTarget {
                     return true
                 }
             }
         }
         return false
+    }
+
+    private func verifiedBatchCopies(forBundleID lowerBundleID: String) -> [VerifiedBatchCopy] {
+        trashCandidates.compactMap { app -> VerifiedBatchCopy? in
+            guard app.bundleID.lowercased() == lowerBundleID,
+                let id = trashCandidateIdentities[app.path],
+                !id.isSymlink
+            else { return nil }
+            return VerifiedBatchCopy(
+                canonicalPath: CoreTree.canonicalPath(app.path),
+                dev: id.device,
+                ino: id.inode
+            )
+        }
     }
 
     /// Real, non-symlink, non-Apple, non-Tessera apps in the review batch whose
@@ -676,21 +719,17 @@ final class AppsModel {
         let remainingBundleIDs = Set(
             records.filter { !candidatePaths.contains($0.path) }.map { $0.bundleID.lowercased() }
         )
-        let batchRealIdentities = Set(
-            trashCandidates.compactMap { app -> AppDevIno? in
-                guard let id = trashCandidateIdentities[app.path], !id.isSymlink else { return nil }
-                return AppDevIno(dev: id.device, ino: id.inode)
-            }
-        )
         var seenBundleIDs = Set<String>()
         return trashCandidates.filter { app in
             guard let id = trashCandidateIdentities[app.path], !id.isSymlink else { return false }
             let lower = app.bundleID.lowercased()
-            guard TCCAuditService.validBundleID(app.bundleID),
+            let copiesForID = verifiedBatchCopies(forBundleID: lower)
+            guard !copiesForID.isEmpty,
+                TCCAuditService.validBundleID(app.bundleID),
                 !TCCAuditService.isAppleClient(app.bundleID, appIsApple: app.isApple),
                 !TCCAuditService.isTesseraClient(app.bundleID),
                 !remainingBundleIDs.contains(lower),
-                !hasExternalOrUnverifiableCopy(of: app.bundleID, batchRealIdentities: batchRealIdentities),
+                !hasExternalOrUnverifiableCopy(of: app.bundleID, verifiedBatchCopies: copiesForID),
                 seenBundleIDs.insert(lower).inserted
             else { return false }
             return true
@@ -772,11 +811,16 @@ final class AppsModel {
         trashPhase = .review
     }
 
+    private struct TCCResetBatchTarget {
+        let bundleID: String
+        let copies: [(path: String, identity: FileIdentity)]
+    }
+
     /// Immutable execution snapshot captured BEFORE any `await` so in-flight UI
     /// state cannot mutate the active batch.
     private struct ExecutionSnapshot {
-        let resetTCCApps: [(app: AppRecord, identity: FileIdentity)]
-        let batchRealIdentities: Set<AppDevIno>
+        let batchEpoch: UInt64
+        let resetTCCBatches: [TCCResetBatchTarget]
         let brewApps: [(app: AppRecord, token: String, prefix: String, identity: FileIdentity?)]
         let trashAppTargets: [TrashTarget]
         let symlinkAppPaths: Set<String>
@@ -794,22 +838,27 @@ final class AppsModel {
             guard trashPhase == .review || trashPhase == .confirmingStopRunning else { return }
         }
         trashPhase = .running
+        let batchEpoch = fdaEpoch
 
         let symlinkPaths = Set(
             trashCandidates.filter { trashCandidateIdentities[$0.path]?.isSymlink == true }.map(\.path)
         )
-        let batchIdentities = Set(
-            trashCandidates.compactMap { app -> AppDevIno? in
-                guard let id = trashCandidateIdentities[app.path], !id.isSymlink else { return nil }
-                return AppDevIno(dev: id.device, ino: id.inode)
-            }
-        )
         // Capture immutable execution snapshot before any asynchronous mutation.
-        let tccResetEntries: [(app: AppRecord, identity: FileIdentity)] =
+        // Freeze EVERY non-symlink batch copy for each eligible bundleID so moving
+        // any duplicate copy out of its reviewed path aborts `tccutil reset All`.
+        let tccResetBatches: [TCCResetBatchTarget] =
             resetTCCBeforeUninstall
-            ? resettableTCCAppCandidates.compactMap { app in
-                guard let id = trashCandidateIdentities[app.path], !id.isSymlink else { return nil }
-                return (app, id)
+            ? resettableTCCAppCandidates.compactMap { representative in
+                let lower = representative.bundleID.lowercased()
+                let copies: [(path: String, identity: FileIdentity)] = trashCandidates.compactMap { candidate in
+                    guard candidate.bundleID.lowercased() == lower,
+                        let id = trashCandidateIdentities[candidate.path],
+                        !id.isSymlink
+                    else { return nil }
+                    return (candidate.path, id)
+                }
+                guard !copies.isEmpty else { return nil }
+                return TCCResetBatchTarget(bundleID: representative.bundleID, copies: copies)
             }
             : []
         let brewPaths = Set(
@@ -823,8 +872,8 @@ final class AppsModel {
                 .map(\.path)
         )
         let snapshot = ExecutionSnapshot(
-            resetTCCApps: tccResetEntries,
-            batchRealIdentities: batchIdentities,
+            batchEpoch: batchEpoch,
+            resetTCCBatches: tccResetBatches,
             brewApps: trashCandidates.compactMap { app in
                 guard brewPaths.contains(app.path), let token = app.caskToken, let prefix = app.caskPrefix else {
                     return nil
@@ -859,31 +908,51 @@ final class AppsModel {
         // PHASE 0: Pre-uninstall TCC permission reset (`tccutil reset All <bundleID>`).
         // MUST execute BEFORE `.app` removal so LaunchServices still resolves the bundle ID
         // (macOS rejects `tccutil reset` with `-10814` once the bundle is in Trash).
-        // Re-verify BOTH frozen app identity AND absence of external registered copies right before reset.
-        for entry in snapshot.resetTCCApps {
-            guard let currentID = FileIdentity.capture(atPath: entry.app.path), currentID == entry.identity else {
+        // Re-verify EVERY frozen batch copy's path AND identity AND confirm no external
+        // or unverifiable registered copy exists before invoking `tccutil`.
+        for batch in snapshot.resetTCCBatches {
+            var verifiedCopies: [VerifiedBatchCopy] = []
+            var allCopiesIntact = !batch.copies.isEmpty
+            for copy in batch.copies {
+                if case .present(let currentID) = FileIdentity.probe(atPath: copy.path),
+                    currentID == copy.identity,
+                    !currentID.isSymlink
+                {
+                    verifiedCopies.append(
+                        VerifiedBatchCopy(
+                            canonicalPath: CoreTree.canonicalPath(copy.path),
+                            dev: currentID.device,
+                            ino: currentID.inode
+                        )
+                    )
+                } else {
+                    allCopiesIntact = false
+                    break
+                }
+            }
+            guard allCopiesIntact else {
                 tccResetResults.append(
                     CommandActionResult(
-                        title: L10n.format("tcc.reset.action", "All \(entry.app.bundleID)"),
-                        command: "/usr/bin/tccutil reset All \(entry.app.bundleID)",
+                        title: L10n.format("tcc.reset.action", "All \(batch.bundleID)"),
+                        command: "/usr/bin/tccutil reset All \(batch.bundleID)",
                         succeeded: false,
                         error: TrashRejection.identityChanged.message
                     )
                 )
                 continue
             }
-            if hasExternalOrUnverifiableCopy(of: entry.app.bundleID, batchRealIdentities: snapshot.batchRealIdentities) {
+            if hasExternalOrUnverifiableCopy(of: batch.bundleID, verifiedBatchCopies: verifiedCopies) {
                 tccResetResults.append(
                     CommandActionResult(
-                        title: L10n.format("tcc.reset.action", "All \(entry.app.bundleID)"),
-                        command: "/usr/bin/tccutil reset All \(entry.app.bundleID)",
+                        title: L10n.format("tcc.reset.action", "All \(batch.bundleID)"),
+                        command: "/usr/bin/tccutil reset All \(batch.bundleID)",
                         succeeded: false,
                         error: L10n.string("tcc.error.externalCopyExists")
                     )
                 )
                 continue
             }
-            let results = await tccResetService.resetAppBeforeUninstall(bundleID: entry.app.bundleID, services: ["All"])
+            let results = await tccResetService.resetAppBeforeUninstall(bundleID: batch.bundleID, services: ["All"])
             tccResetResults.append(contentsOf: results)
             if auditLogError == nil {
                 auditLogError = results.compactMap(\.auditLogError).first
@@ -966,10 +1035,26 @@ final class AppsModel {
         var eligibleLeftoverTargets: [TrashTarget] = []
         var skippedLeftoverResults: [TrashItemResult] = []
         var seenPaths = Set(snapshot.trashAppTargets.map { $0.url.standardizedFileURL.path })
+        let liveScanPaths = LibraryScanPaths(home: trashService.home, hasFullDiskAccess: fullDiskAccess == true)
+        let fdaRevokedDuringBatch = (self.fdaEpoch != snapshot.batchEpoch && self.fullDiskAccess != true)
 
         for entry in snapshot.allPlanLeftovers where entry.selected {
             let standardized = entry.item.url.standardizedFileURL.path
             guard seenPaths.insert(standardized).inserted else { continue }
+            // Never dispatch protected leftovers after Full Disk Access has been revoked mid-batch.
+            if !liveScanPaths.canInspect(entry.item.path, recursively: true) {
+                if !fdaRevokedDuringBatch {
+                    skippedLeftoverResults.append(
+                        TrashItemResult(
+                            path: entry.item.path,
+                            name: entry.item.name,
+                            bytes: entry.item.sizeBytes,
+                            error: L10n.string("trash.error.fdaRevoked")
+                        )
+                    )
+                }
+                continue
+            }
             let ownersRemoved = !entry.owners.isEmpty && entry.owners.isSubset(of: removedRealAppPaths)
             if !ownersRemoved {
                 skippedLeftoverResults.append(
@@ -1012,7 +1097,14 @@ final class AppsModel {
             eligibleLeftoverTargets.isEmpty
             ? TrashBatchReport()
             : await trashService.trashItems(
-                eligibleLeftoverTargets, requireIdentity: true, forceStopRunning: false)
+                eligibleLeftoverTargets,
+                requireIdentity: true,
+                forceStopRunning: false,
+                shouldContinue: { [weak self] in
+                    guard let self else { return false }
+                    return self.fdaEpoch == snapshot.batchEpoch || self.fullDiskAccess == true
+                }
+            )
         if auditLogError == nil { auditLogError = leftoverReport.auditLogError }
 
         var combinedReport = TrashBatchReport(
