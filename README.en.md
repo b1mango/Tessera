@@ -41,7 +41,7 @@ Home (`~`) and Startup Disk (`/`) contain protected folders such as Desktop, Doc
 2. Toggle Tessera on if listed, or drag the Tessera icon chip from the guide card directly into the list.
 3. Switch back to Tessera — access is re-checked automatically and scanning starts immediately. Scanning is strictly read-only.
 
-> **Developer note**: Ad-hoc signed builds change code signature on every rebuild, which resets Full Disk Access. Run `just cert` once to create a local self-signed `"Tessera Dev"` certificate so permissions persist across rebuilds. To re-test the unauthorized flow at any time:
+> **Developer note**: `just app` resets TCC grants, preferences, and scan caches by default so every rebuilt test bundle starts clean and never leaves a stale ad-hoc CDHash entry toggled ON in System Settings. After creating a persistent `"Tessera Dev"` cert with `just cert`, use `TESSERA_KEEP_STATE=1 just app` if you want to keep permissions across rebuilds. To manually reset FDA at any time:
 > ```bash
 > tccutil reset SystemPolicyAllFiles com.b1mango.tessera
 > ```

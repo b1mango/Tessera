@@ -48,4 +48,26 @@ fi
 rm -rf "$DESTINATION"
 ditto --rsrc --extattr "$APP_PATH" "$DESTINATION"
 touch "$DESTINATION"
+
+# Point LaunchServices cleanly at the Desktop test app instead of build/Tessera.app.
+LSREGISTER='/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
+if [[ -x "$LSREGISTER" ]]; then
+    "$LSREGISTER" -u "$APP_PATH" >/dev/null 2>&1 || true
+    "$LSREGISTER" -f "$DESTINATION" >/dev/null 2>&1 || true
+fi
+
+# Make every test build a fresh start: clear stale ad-hoc TCC entries (which
+# otherwise stay toggled ON in System Settings with an obsolete CDHash and block
+# re-authorization), remembered UserDefaults, and scan caches.
+# Set TESSERA_KEEP_STATE=1 to keep permissions/settings across rebuilds.
+if [[ "${TESSERA_KEEP_STATE:-0}" != "1" ]]; then
+    /usr/bin/tccutil reset All com.b1mango.tessera >/dev/null 2>&1 || true
+    defaults delete com.b1mango.tessera >/dev/null 2>&1 || true
+    rm -rf "$HOME/Library/Caches/com.b1mango.tessera"
+    STATE_NOTE='已重置 TCC 授权、偏好与扫描缓存（每次测试从全新状态开始；设 TESSERA_KEEP_STATE=1 可保留）'
+else
+    STATE_NOTE='已保留现有 TCC 授权与偏好（TESSERA_KEEP_STATE=1）'
+fi
+
 echo "已生成 ${DESTINATION}（${SIGNATURE}）。"
+echo "${STATE_NOTE}"

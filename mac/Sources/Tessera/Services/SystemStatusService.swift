@@ -88,13 +88,50 @@ enum SystemStatusService {
         return opened
     }
 
-    /// Probes first so the app is more likely to be listed, then opens the
-    /// Full Disk Access pane. macOS offers no public way to scroll to or
-    /// highlight one row, so the guide card also offers a draggable app icon.
+    /// Whether stale Full Disk Access entries for `bundleID` should be cleared
+    /// before opening System Settings. Only true when access is currently NOT
+    /// working and we are running inside the Tessera bundle (never in tests or
+    /// when a valid grant is already active).
+    static func shouldResetStaleFullDiskAccess(hasAccess: Bool, bundleID: String?) -> Bool {
+        !hasAccess && bundleID == "com.b1mango.tessera"
+    }
+
+    /// Clears a broken stale TCC entry left by an earlier ad-hoc signed build.
+    /// Otherwise System Settings keeps showing Tessera toggled ON with the old
+    /// binary's CDHash, and dragging the new build into the list will not update
+    /// it. Safe because it only runs when `hasFullDiskAccess()` is false.
+    @discardableResult
+    static func resetStaleFullDiskAccessIfNeeded(
+        bundleID: String? = Bundle.main.bundleIdentifier
+    ) -> Bool {
+        guard shouldResetStaleFullDiskAccess(hasAccess: hasFullDiskAccess(), bundleID: bundleID),
+            let bundleID
+        else { return false }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        process.arguments = ["reset", "SystemPolicyAllFiles", bundleID]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
+    /// Clears any stale broken FDA entry, probes once so `tccd` records the
+    /// current binary's signature, then opens the Full Disk Access pane.
     @MainActor
     static func openFullDiskAccessSettings() {
-        touchFullDiskAccessProbes()
-        NSWorkspace.shared.open(fullDiskAccessSettingsURL)
+        Task {
+            await Task.detached(priority: .userInitiated) {
+                resetStaleFullDiskAccessIfNeeded()
+                touchFullDiskAccessProbes()
+            }.value
+            NSWorkspace.shared.open(fullDiskAccessSettingsURL)
+        }
     }
 
     /// The running application bundle (what the user drags into the list).

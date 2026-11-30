@@ -424,6 +424,13 @@ struct TrashServiceTests {
         #expect(!SpaceModel.requiresFullDiskAccess(.folder(home + "/Library"), userInitiated: true))
     }
 
+    @Test func staleFullDiskAccessResetOnlyTargetsMissingTesseraGrant() {
+        #expect(SystemStatusService.shouldResetStaleFullDiskAccess(hasAccess: false, bundleID: "com.b1mango.tessera"))
+        #expect(!SystemStatusService.shouldResetStaleFullDiskAccess(hasAccess: true, bundleID: "com.b1mango.tessera"))
+        #expect(!SystemStatusService.shouldResetStaleFullDiskAccess(hasAccess: false, bundleID: nil))
+        #expect(!SystemStatusService.shouldResetStaleFullDiskAccess(hasAccess: false, bundleID: "com.apple.dt.xctest"))
+    }
+
     @Test func spaceModelMarksNormalizesAncestorsAndDeletes() async throws {
         let temp = try TemporaryTree("tessera-space-mark")
         try temp.file("dir/child.bin", bytes: 8_192)
