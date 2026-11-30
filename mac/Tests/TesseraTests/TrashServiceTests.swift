@@ -431,6 +431,109 @@ struct TrashServiceTests {
         #expect(!SystemStatusService.shouldResetStaleFullDiskAccess(hasAccess: false, bundleID: "com.apple.dt.xctest"))
     }
 
+    @Test func escalatesPermissionErrorsToElevatedFinderTrashInOneBatch() async throws {
+        let temp = try TemporaryTree("tessera-elevated-trash")
+        let trash = temp.url.appendingPathComponent("Trash", isDirectory: true)
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+        let appA = try temp.file("Apps/RootA.app/Contents/Info.plist", bytes: 32).deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let appB = try temp.file("Apps/RootB.app/Contents/Info.plist", bytes: 32).deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let idA = try #require(FileIdentity.capture(atPath: appA.path))
+        let idB = try #require(FileIdentity.capture(atPath: appB.path))
+
+        var elevatedBatches: [[URL]] = []
+        let service = TrashService(
+            log: OperationLog(directory: temp.url.appendingPathComponent("Logs")),
+            home: temp.url.appendingPathComponent("home").path,
+            selfBundle: temp.url.appendingPathComponent("Tessera.app"),
+            recycle: { _ in
+                throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError)
+            },
+            recycleElevated: { urls in
+                elevatedBatches.append(urls)
+                for url in urls {
+                    try FileManager.default.moveItem(at: url, to: trash.appendingPathComponent(url.lastPathComponent))
+                }
+            })
+
+        let report = await service.trashApplications(
+            [
+                TrashTarget(url: appA, name: "RootA", bytes: 100, expectedIdentity: idA),
+                TrashTarget(url: appB, name: "RootB", bytes: 200, expectedIdentity: idB),
+            ], requireIdentity: true)
+
+        #expect(elevatedBatches.count == 1)
+        #expect(elevatedBatches[0].count == 2)
+        #expect(report.succeeded.count == 2)
+        #expect(report.failed.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: trash.appendingPathComponent("RootA.app").path))
+        #expect(FileManager.default.fileExists(atPath: trash.appendingPathComponent("RootB.app").path))
+
+        #expect(TrashService.isPermissionError(NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError)))
+        #expect(TrashService.isPermissionError(NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))))
+        #expect(
+            TrashService.isPermissionError(
+                NSError(
+                    domain: NSCocoaErrorDomain, code: 0,
+                    userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))])))
+        #expect(!TrashService.isPermissionError(RecycleFailure()))
+    }
+
+    @Test func detectsAndStopsRunningBundleHelperProcessBeforeTrashing() async throws {
+        let temp = try TemporaryTree("tessera-running-helper")
+        let trash = temp.url.appendingPathComponent("Trash", isDirectory: true)
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+        let bundle = temp.url.appendingPathComponent("RunningTool", isDirectory: true)
+        let macosDir = bundle.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: macosDir, withIntermediateDirectories: true)
+        let helper = macosDir.appendingPathComponent("sleep-helper")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: helper)
+        // Re-sign ad-hoc so AMFI allows executing the copied binary under `swift test`.
+        let sign = Process()
+        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        sign.arguments = ["--force", "--sign", "-", helper.path]
+        sign.standardOutput = FileHandle.nullDevice
+        sign.standardError = FileHandle.nullDevice
+        try sign.run()
+        sign.waitUntilExit()
+        #expect(sign.terminationStatus == 0)
+
+        let proc = Process()
+        proc.executableURL = helper
+        proc.arguments = ["30"]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+        defer {
+            if proc.isRunning { proc.terminate() }
+        }
+
+        // Give the kernel a moment to publish the exec path.
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(proc.isRunning)
+        let id = try #require(FileIdentity.capture(atPath: bundle.path))
+        let target = TrashTarget(url: bundle, name: "Running", bytes: 500, expectedIdentity: id)
+        #expect(TrashService.isRunning(target))
+        #expect(TrashService.runningPaths(of: [target]).contains(bundle.path))
+
+        let service = TrashService(
+            log: OperationLog(directory: temp.url.appendingPathComponent("Logs")),
+            home: temp.url.appendingPathComponent("home").path,
+            selfBundle: temp.url.appendingPathComponent("Tessera.app"),
+            quitTimeout: .seconds(2),
+            recycle: { url in
+                try FileManager.default.moveItem(at: url, to: trash.appendingPathComponent(url.lastPathComponent))
+            })
+
+        let report = await service.trashApplications([target], requireIdentity: true, forceStopRunning: true)
+        #expect(report.succeeded.count == 1)
+        #expect(!proc.isRunning)
+        #expect(!TrashService.isRunning(target))
+        #expect(FileManager.default.fileExists(atPath: trash.appendingPathComponent("RunningTool").path))
+    }
+
     @Test func spaceModelMarksNormalizesAncestorsAndDeletes() async throws {
         let temp = try TemporaryTree("tessera-space-mark")
         try temp.file("dir/child.bin", bytes: 8_192)

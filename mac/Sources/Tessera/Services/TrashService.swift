@@ -208,8 +208,13 @@ struct TrashService {
     var quitTimeout: Duration
     var recycle: Recycler
     /// Optional multi-item recycler (defaults to `NSWorkspace.shared.recycle(_:)`
-    /// so Finder asks for administrator approval once for an entire batch).
+    /// for standard user-writable items).
     var recycleBatch: BatchRecycler?
+    /// Elevated recycler used when `NSWorkspace.recycle` fails with a permission
+    /// error (e.g. `root:wheel` App Store / `.pkg` apps in `/Applications`).
+    /// Defaults to Finder AppleScript `delete`, which prompts Touch ID / admin
+    /// password once for the batch and preserves Finder «Put Back» metadata.
+    var recycleElevated: BatchRecycler?
     var removePermanently: Remover
 
     init(
@@ -219,6 +224,7 @@ struct TrashService {
         quitTimeout: Duration = .seconds(6),
         recycle: Recycler? = nil,
         recycleBatch: BatchRecycler? = nil,
+        recycleElevated: BatchRecycler? = nil,
         removePermanently: @escaping Remover = TrashService.removeItemPermanentlyVerified
     ) {
         self.log = log
@@ -227,6 +233,8 @@ struct TrashService {
         self.quitTimeout = quitTimeout
         self.recycle = recycle ?? TrashService.recycleWithWorkspace
         self.recycleBatch = recycleBatch ?? (recycle == nil ? TrashService.recycleBatchWithWorkspace : nil)
+        self.recycleElevated =
+            recycleElevated ?? (recycle == nil && recycleBatch == nil ? TrashService.recycleWithFinder : nil)
         self.removePermanently = removePermanently
     }
 
@@ -237,6 +245,54 @@ struct TrashService {
     static func recycleBatchWithWorkspace(_ urls: [URL]) async throws {
         guard !urls.isEmpty else { return }
         _ = try await NSWorkspace.shared.recycle(urls)
+    }
+
+    /// Moves permission-protected items (e.g. `root:wheel` apps in `/Applications`)
+    /// to the Trash via Finder so macOS shows its native Touch ID / administrator
+    /// prompt once for the batch and keeps Finder «Put Back» metadata intact.
+    /// Paths are passed strictly via `argv` (never interpolated into AppleScript).
+    static func recycleWithFinder(_ urls: [URL]) async throws {
+        guard !urls.isEmpty else { return }
+        let paths = urls.map(\.path)
+        try await Task.detached(priority: .userInitiated) {
+            let script = """
+                on run argv
+                    set itemsToTrash to {}
+                    repeat with p in argv
+                        set end of itemsToTrash to (POSIX file (contents of p) as alias)
+                    end repeat
+                    tell application "Finder"
+                        delete itemsToTrash
+                    end tell
+                end run
+                """
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = ["-e", script, "--"] + paths
+            let errPipe = Pipe()
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = errPipe
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let errText = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                if errText.contains("(-128)") || errText.localizedCaseInsensitiveContains("user canceled") {
+                    throw NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+                }
+                if errText.contains("(-1743)") {
+                    throw NSError(
+                        domain: "com.b1mango.tessera.trash", code: -1743,
+                        userInfo: [NSLocalizedDescriptionKey: L10n.string("trash.error.finderAutomationDenied")])
+                }
+                throw NSError(
+                    domain: "com.b1mango.tessera.trash", code: Int(process.terminationStatus),
+                    userInfo: [
+                        NSLocalizedDescriptionKey: errText.isEmpty
+                            ? L10n.string("trash.error.finderFailed") : errText
+                    ])
+            }
+        }.value
     }
 
     /// Pinned-directory permanent deletion:
@@ -475,11 +531,29 @@ struct TrashService {
         }
     }
 
-    /// True when the parent directory is not writable by the current user, so
-    /// Finder may prompt for administrator authentication before recycling.
+    /// True when the parent directory or target itself is not writable by the
+    /// current user (e.g. `root:wheel` `.pkg` / App Store apps in `/Applications`),
+    /// so Finder may prompt for Touch ID / administrator authentication.
     nonisolated static func mayRequireElevation(for url: URL) -> Bool {
+        let fm = FileManager.default
         let parent = url.deletingLastPathComponent().path
-        return !FileManager.default.isWritableFile(atPath: parent)
+        return !fm.isWritableFile(atPath: parent) || !fm.isWritableFile(atPath: url.path)
+    }
+
+    nonisolated static func isPermissionError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain
+            && (nsError.code == NSFileWriteNoPermissionError || nsError.code == NSFileReadNoPermissionError)
+        {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain && (nsError.code == Int(EACCES) || nsError.code == Int(EPERM)) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isPermissionError(underlying)
+        }
+        return false
     }
 
     nonisolated static func isUserCancelled(_ error: Error) -> Bool {
@@ -768,46 +842,133 @@ struct TrashService {
         }
     }
 
-    /// Paths of `targets` that are running right now.
-    static func runningPaths(of targets: [TrashTarget]) -> Set<String> {
-        Set(targets.filter { !runningApplications(for: $0).isEmpty }.map(\.url.path))
+    /// Non-GUI helper/background PIDs whose executable lives inside `target.url`
+    /// (for example `CrossDesk.app/Contents/MacOS/crossdesk_updater`).
+    static func runningPIDsInsideBundle(of target: TrashTarget) -> [pid_t] {
+        let path = target.url.standardizedFileURL.path
+        let resolved = target.url.resolvingSymlinksInPath().standardizedFileURL.path
+        let canonical = CoreTree.canonicalPath(path)
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let estimated = proc_listallpids(nil, 0)
+        guard estimated > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(estimated) + 128)
+        let count = pids.withUnsafeMutableBytes { buf -> Int32 in
+            guard let base = buf.baseAddress else { return 0 }
+            return proc_listallpids(base, Int32(buf.count))
+        }
+        guard count > 0 else { return [] }
+        // `PROC_PIDPATHINFO_MAXSIZE` is 4 * MAXPATHLEN (4096).
+        var pathBuffer = [CChar](repeating: 0, count: 4096)
+        var matches: [pid_t] = []
+        for index in 0..<min(Int(count), pids.count) {
+            let pid = pids[index]
+            guard pid > 0, pid != ownPID else { continue }
+            let len = pathBuffer.withUnsafeMutableBufferPointer { buf -> Int32 in
+                guard let base = buf.baseAddress else { return 0 }
+                return proc_pidpath(pid, base, UInt32(buf.count))
+            }
+            guard len > 0 else { continue }
+            let execPath = pathBuffer.withUnsafeBufferPointer { buf -> String in
+                guard let base = buf.baseAddress else { return "" }
+                return String(cString: base)
+            }
+            if ProtectedLocations.isSameOrInside(execPath, path)
+                || ProtectedLocations.isSameOrInside(execPath, resolved)
+                || ProtectedLocations.isSameOrInside(execPath, canonical)
+            {
+                matches.append(pid)
+            }
+        }
+        return matches
     }
 
-    /// Asks each process to quit, then waits up to `quitTimeout`. Never forces.
-    private func quit(_ apps: [NSRunningApplication]) async -> Bool {
-        guard !apps.isEmpty else { return true }
-        apps.forEach { $0.terminate() }
+    /// True if any GUI app or background helper inside `target` is running.
+    static func isRunning(_ target: TrashTarget) -> Bool {
+        !runningApplications(for: target).isEmpty || !runningPIDsInsideBundle(of: target).isEmpty
+    }
+
+    /// Paths of `targets` that are running right now.
+    static func runningPaths(of targets: [TrashTarget]) -> Set<String> {
+        Set(targets.filter(isRunning).map(\.url.path))
+    }
+
+    /// Stops every GUI app and helper process belonging to `target`. Always tries
+    /// graceful termination (`terminate()` / `SIGTERM`) first; only escalates to
+    /// `forceTerminate()` / `SIGKILL` when `forceStop == true` (after explicit
+    /// user confirmation).
+    private func stopRunningProcesses(for target: TrashTarget, forceStop: Bool) async -> Bool {
+        let initialApps = Self.runningApplications(for: target)
+        let initialPIDs = Self.runningPIDsInsideBundle(of: target)
+        guard !initialApps.isEmpty || !initialPIDs.isEmpty else { return true }
+
+        let guiPIDs = Set(initialApps.map(\.processIdentifier))
+        initialApps.forEach { $0.terminate() }
+        for pid in initialPIDs where !guiPIDs.contains(pid) {
+            _ = kill(pid, SIGTERM)
+        }
+
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: quitTimeout)
-        while clock.now < deadline {
-            if apps.allSatisfy(\.isTerminated) { return true }
+        let gracefulBudget = forceStop ? min(quitTimeout, .seconds(3)) : quitTimeout
+        let gracefulDeadline = clock.now.advanced(by: gracefulBudget)
+        while clock.now < gracefulDeadline {
+            if !Self.isRunning(target) { return true }
             try? await Task.sleep(for: .milliseconds(100))
         }
-        return apps.allSatisfy(\.isTerminated)
+        if !Self.isRunning(target) { return true }
+        guard forceStop else { return false }
+
+        // User explicitly confirmed stopping running apps: force-stop stubborn menu-bar/helper processes.
+        let remainingApps = Self.runningApplications(for: target)
+        let remainingPIDs = Self.runningPIDsInsideBundle(of: target)
+        let remainingGUIPIDs = Set(remainingApps.map(\.processIdentifier))
+        remainingApps.forEach { $0.forceTerminate() }
+        for pid in remainingPIDs where !remainingGUIPIDs.contains(pid) {
+            _ = kill(pid, SIGKILL)
+        }
+
+        let forceDeadline = clock.now.advanced(by: min(quitTimeout, .seconds(2)))
+        while clock.now < forceDeadline {
+            if !Self.isRunning(target) { return true }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return !Self.isRunning(target)
     }
 
     // MARK: Execution
 
     /// Moves each application to the Trash. Rejected and failed items are logged too.
-    func trashApplications(_ targets: [TrashTarget], requireIdentity: Bool = false) async -> TrashBatchReport {
-        await execute(targets, action: "trash.application", permanent: false, requireIdentity: requireIdentity)
+    func trashApplications(
+        _ targets: [TrashTarget], requireIdentity: Bool = false, forceStopRunning: Bool = false
+    ) async -> TrashBatchReport {
+        await execute(
+            targets, action: "trash.application", permanent: false, requireIdentity: requireIdentity,
+            forceStopRunning: forceStopRunning)
     }
 
     /// Moves arbitrary files or folders (from Space) to the Trash via Finder
-    /// (`NSWorkspace.recycle`) so Finder keeps «Put Back» metadata.
-    func trashItems(_ targets: [TrashTarget], requireIdentity: Bool = false) async -> TrashBatchReport {
-        await execute(targets, action: "trash.item", permanent: false, requireIdentity: requireIdentity)
+    /// (`NSWorkspace.recycle`, escalating to Finder Trash on permission errors)
+    /// so Finder keeps «Put Back» metadata.
+    func trashItems(
+        _ targets: [TrashTarget], requireIdentity: Bool = false, forceStopRunning: Bool = false
+    ) async -> TrashBatchReport {
+        await execute(
+            targets, action: "trash.item", permanent: false, requireIdentity: requireIdentity,
+            forceStopRunning: forceStopRunning)
     }
 
     /// Permanently removes items after explicit double confirmation. Always
     /// requires a previously captured `expectedIdentity` so no unverified or
     /// replaced object can ever be permanently deleted.
-    func permanentlyDeleteItems(_ targets: [TrashTarget]) async -> TrashBatchReport {
-        await execute(targets, action: "delete.permanent", permanent: true, requireIdentity: true)
+    func permanentlyDeleteItems(
+        _ targets: [TrashTarget], forceStopRunning: Bool = false
+    ) async -> TrashBatchReport {
+        await execute(
+            targets, action: "delete.permanent", permanent: true, requireIdentity: true,
+            forceStopRunning: forceStopRunning)
     }
 
     private func execute(
-        _ targets: [TrashTarget], action: String, permanent: Bool, requireIdentity: Bool
+        _ targets: [TrashTarget], action: String, permanent: Bool, requireIdentity: Bool, forceStopRunning: Bool
     ) async -> TrashBatchReport {
         struct Pending {
             let index: Int
@@ -890,9 +1051,8 @@ struct TrashService {
                 continue
             }
 
-            // Ask matching running applications to quit before re-verifying.
-            let running = Self.runningApplications(for: target)
-            if !running.isEmpty, !(await quit(running)) {
+            // Ask matching running applications (and bundle helpers) to stop before re-verifying.
+            if Self.isRunning(target), !(await stopRunningProcesses(for: target, forceStop: forceStopRunning)) {
                 let message = L10n.string("trash.error.stillRunning")
                 outcomes[index].error = message
                 do {
@@ -949,6 +1109,8 @@ struct TrashService {
         }
 
         // Phase 2: Execute verified deletions and immediately persist each result.
+        var needsElevation: [Pending] = []
+
         if !permanent, let batch = recycleBatch, ready.count > 1 {
             // Re-check all identities immediately before the batch call.
             var batchReady: [Pending] = []
@@ -1025,13 +1187,17 @@ struct TrashService {
                                         result: "success", error: nil)
                                 } catch { recordAuditError(error) }
                             } catch {
-                                let message = Self.describeError(error)
-                                outcomes[item.index].error = message
-                                do {
-                                    try writeLog(
-                                        operationID: item.operationID, phase: "result", target: item.target,
-                                        result: "failed", error: message)
-                                } catch { recordAuditError(error) }
+                                if recycleElevated != nil && Self.isPermissionError(error) {
+                                    needsElevation.append(item)
+                                } else {
+                                    let message = Self.describeError(error)
+                                    outcomes[item.index].error = message
+                                    do {
+                                        try writeLog(
+                                            operationID: item.operationID, phase: "result", target: item.target,
+                                            result: "failed", error: message)
+                                    } catch { recordAuditError(error) }
+                                }
                             }
                         }
                     }
@@ -1070,13 +1236,75 @@ struct TrashService {
                             result: "success", error: nil)
                     } catch { recordAuditError(error) }
                 } catch {
-                    let message = Self.describeError(error)
+                    if !permanent && recycleElevated != nil && Self.isPermissionError(error) {
+                        needsElevation.append(item)
+                    } else {
+                        let message = Self.describeError(error)
+                        outcomes[item.index].error = message
+                        do {
+                            try writeLog(
+                                operationID: item.operationID, phase: "result", target: item.target,
+                                result: "failed", error: message)
+                        } catch { recordAuditError(error) }
+                    }
+                }
+            }
+        }
+
+        // Phase 2b: Escalate permission-blocked Trash items through Finder in a
+        // single batch so Touch ID / administrator authentication prompts once.
+        if !permanent, let elevated = recycleElevated, !needsElevation.isEmpty {
+            var elevatedReady: [Pending] = []
+            for item in needsElevation {
+                if let rejection = rejection(for: item.target.url, resolveLinks: true) {
+                    outcomes[item.index].error = rejection.message
+                    do {
+                        try writeLog(
+                            operationID: item.operationID, phase: "result", target: item.target,
+                            result: "rejected", error: rejection.message)
+                    } catch { recordAuditError(error) }
+                } else if FileIdentity.capture(atPath: item.target.url.path) != item.verifiedIdentity {
+                    let message = TrashRejection.identityChanged.message
                     outcomes[item.index].error = message
                     do {
                         try writeLog(
                             operationID: item.operationID, phase: "result", target: item.target,
-                            result: "failed", error: message)
+                            result: "rejected", error: message)
                     } catch { recordAuditError(error) }
+                } else {
+                    elevatedReady.append(item)
+                }
+            }
+
+            if !elevatedReady.isEmpty {
+                do {
+                    try await elevated(elevatedReady.map(\.target.url))
+                    for item in elevatedReady {
+                        do {
+                            try writeLog(
+                                operationID: item.operationID, phase: "result", target: item.target,
+                                result: "success", error: nil)
+                        } catch { recordAuditError(error) }
+                    }
+                } catch {
+                    let message = Self.describeError(error)
+                    for item in elevatedReady {
+                        let stillThere = FileIdentity.capture(atPath: item.target.url.path) != nil
+                        if !stillThere {
+                            do {
+                                try writeLog(
+                                    operationID: item.operationID, phase: "result", target: item.target,
+                                    result: "success", error: nil)
+                            } catch { recordAuditError(error) }
+                        } else {
+                            outcomes[item.index].error = message
+                            do {
+                                try writeLog(
+                                    operationID: item.operationID, phase: "result", target: item.target,
+                                    result: "failed", error: message)
+                            } catch { recordAuditError(error) }
+                        }
+                    }
                 }
             }
         }

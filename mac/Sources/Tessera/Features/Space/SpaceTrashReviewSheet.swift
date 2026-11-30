@@ -14,6 +14,12 @@ struct SpaceTrashReviewSheet: View {
                 result(report, permanent: permanent)
             case .confirmingPermanent:
                 confirmPermanent(running: false)
+            case .confirmingStopRunning(let permanent):
+                if permanent {
+                    confirmPermanent(running: false)
+                } else {
+                    review(running: false)
+                }
             case .running(let permanent):
                 if permanent {
                     confirmPermanent(running: true)
@@ -25,6 +31,33 @@ struct SpaceTrashReviewSheet: View {
             }
         }
         .frame(width: 620, height: 520)
+        .alert(
+            stopRunningTitle,
+            isPresented: Binding(
+                get: {
+                    if case .confirmingStopRunning = space.trashPhase { return true }
+                    return false
+                },
+                set: { if !$0 { space.cancelStopRunningConfirmation() } }
+            )
+        ) {
+            Button(L10n.string("action.cancel"), role: .cancel) {
+                space.cancelStopRunningConfirmation()
+            }
+            Button(L10n.string("trash.stopRunning.confirm"), role: .destructive) {
+                space.confirmStopRunningAndTrash()
+            }
+        } message: {
+            Text(L10n.string("trash.stopRunning.message"))
+        }
+    }
+
+    private var stopRunningTitle: String {
+        let names = space.runningReviewNames
+        if names.count == 1, let first = names.first {
+            return L10n.format("trash.stopRunning.titleOne", first)
+        }
+        return L10n.format("trash.stopRunning.titleMany", Format.count(names.count))
     }
 
     // MARK: Review (default: Move to Trash)

@@ -26,5 +26,7 @@
 	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>方寸在将需要管理员权限的应用或文件移入废纸篓时，会通过「访达」完成操作以保留「放回原处」功能。</string>
 </dict>
 </plist>

@@ -13,11 +13,35 @@ struct AppTrashReviewSheet: View {
                 result(report)
             case .running:
                 review(running: true)
-            case .review, nil:
+            case .review, .confirmingStopRunning, nil:
                 review(running: false)
             }
         }
         .frame(width: 600, height: 520)
+        .alert(
+            stopRunningTitle,
+            isPresented: Binding(
+                get: { apps.trashPhase == .confirmingStopRunning },
+                set: { if !$0 { apps.cancelStopRunningConfirmation() } }
+            )
+        ) {
+            Button(L10n.string("action.cancel"), role: .cancel) {
+                apps.cancelStopRunningConfirmation()
+            }
+            Button(L10n.string("trash.stopRunning.confirm"), role: .destructive) {
+                apps.confirmStopRunningAndTrash()
+            }
+        } message: {
+            Text(L10n.string("trash.stopRunning.message"))
+        }
+    }
+
+    private var stopRunningTitle: String {
+        let names = apps.runningCandidateNames
+        if names.count == 1, let first = names.first {
+            return L10n.format("trash.stopRunning.titleOne", first)
+        }
+        return L10n.format("trash.stopRunning.titleMany", Format.count(names.count))
     }
 
     // MARK: Review

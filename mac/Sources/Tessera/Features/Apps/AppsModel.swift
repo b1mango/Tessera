@@ -2,9 +2,10 @@ import AppKit
 import Foundation
 import Observation
 
-/// Review → run → result of a batch «Move to Trash».
+/// Review → (optional stop-running alert) → run → result of a batch «Move to Trash».
 enum AppTrashPhase: Equatable, Sendable {
     case review
+    case confirmingStopRunning
     case running
     case finished(TrashBatchReport)
 }
@@ -208,19 +209,41 @@ final class AppsModel {
         trashCandidates.contains { trashCandidateIdentities[$0.path] != nil }
     }
 
-    /// Confirms the review: quits running copies, moves to the Trash, logs.
-    func confirmTrash() {
-        guard trashPhase == .review else { return }
-        Task { await performTrash() }
+    var runningCandidateNames: [String] {
+        trashCandidates.filter { runningCandidatePaths.contains($0.path) }.map(\.name)
     }
 
-    func performTrash() async {
-        guard trashPhase == .review, !trashCandidates.isEmpty else { return }
+    /// Confirms the review: if any verified candidate is currently running, pops
+    /// a confirmation alert asking whether to stop it and move it to the Trash.
+    func confirmTrash() {
+        guard trashPhase == .review else { return }
+        let verified = trashCandidates.filter { trashCandidateIdentities[$0.path] != nil }
+        runningCandidatePaths = TrashService.runningPaths(of: verified.map { TrashTarget($0) })
+        if !runningCandidatePaths.isEmpty {
+            trashPhase = .confirmingStopRunning
+            return
+        }
+        Task { await performTrash(forceStopRunning: false) }
+    }
+
+    func confirmStopRunningAndTrash() {
+        guard trashPhase == .confirmingStopRunning else { return }
+        Task { await performTrash(forceStopRunning: true) }
+    }
+
+    func cancelStopRunningConfirmation() {
+        guard trashPhase == .confirmingStopRunning else { return }
+        trashPhase = .review
+    }
+
+    func performTrash(forceStopRunning: Bool = false) async {
+        guard trashPhase == .review || trashPhase == .confirmingStopRunning, !trashCandidates.isEmpty else { return }
         trashPhase = .running
         let targets = trashCandidates.map { record in
             TrashTarget(record, expectedIdentity: trashCandidateIdentities[record.path])
         }
-        let report = await trashService.trashApplications(targets, requireIdentity: true)
+        let report = await trashService.trashApplications(
+            targets, requireIdentity: true, forceStopRunning: forceStopRunning)
         let removed = Set(report.succeeded.map(\.path))
         checkedPaths.subtract(removed)
         removed.forEach { icons[$0] = nil }

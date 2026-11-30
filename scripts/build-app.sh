@@ -45,6 +45,13 @@ fi
 if [[ -f "$RESOURCES/AppIcon.png" ]]; then
     xcrun swift "$ROOT/scripts/set-macos-icon.swift" "$RESOURCES/AppIcon.png" "$APP_PATH"
 fi
+# Stop any running instance of the Desktop test app BEFORE overwriting the
+# bundle or resetting TCC, so a live scan/watcher never loses FDA mid-run and
+# triggers per-folder / Photos consent popups.
+if pkill -f "$DESTINATION/Contents/MacOS/Tessera" >/dev/null 2>&1; then
+    sleep 0.3
+fi
+
 rm -rf "$DESTINATION"
 ditto --rsrc --extattr "$APP_PATH" "$DESTINATION"
 touch "$DESTINATION"
