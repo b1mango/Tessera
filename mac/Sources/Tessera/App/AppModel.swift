@@ -170,13 +170,20 @@ final class AppModel {
         }
     }
 
-    /// Called once the window appears.
+    /// Called once the window appears. Probes Full Disk Access first (fast single
+    /// `openat` check) so `apps.reload()` runs ONCE with the real FDA state instead
+    /// of scanning once with `nil`/`false` and immediately restarting on `true`.
     func start() {
         guard !started else { return }
         started = true
         appearance.apply()
-        apps.reload()
-        system.refresh()
+        let initialProbe = system.refresh()
+        Task {
+            await initialProbe.value
+            if self.apps.lastScan == nil && !self.apps.isLoading {
+                self.apps.reload()
+            }
+        }
     }
 
     /// Search text of the current section.

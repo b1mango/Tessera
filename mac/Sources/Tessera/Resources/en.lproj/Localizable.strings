@@ -416,35 +416,35 @@
 "startup.reason.systemExtension" = "Managed by macOS. Review system extensions in System Settings.";
 "startup.reason.systemExtensionDetail" = "Managed by macOS (%@). Review system extensions in System Settings.";
 
-/* M6: Orphan leftovers & startup items UI */
+/* M6: App leftovers & startup items UI */
 "apps.tab.title" = "Apps View";
 "apps.tab.installed" = "Installed";
-"apps.tab.orphans" = "Orphan Leftovers";
+"apps.tab.orphans" = "Leftovers";
 "apps.tab.startup" = "Startup Items";
-"search.placeholder.orphans" = "Search orphan names, identifiers, or paths";
+"search.placeholder.orphans" = "Search leftover names, identifiers, or paths";
 "search.placeholder.startup" = "Search labels, executables, or owning apps";
 "common.yes" = "Yes";
 "common.no" = "No";
-"orphans.subtitle" = "%@ orphan leftovers · %@";
+"orphans.subtitle" = "%@ app leftovers · %@";
 "orphans.sort.title" = "Sort";
 "orphans.sort.largest" = "Largest";
 "orphans.sort.name" = "Name";
 "orphans.sort.kind" = "Kind";
-"orphans.rescan" = "Rescan Orphan Leftovers";
+"orphans.rescan" = "Rescan Leftovers";
 "orphans.fdaBanner" = "Full Disk Access is not granted; protected container folders (such as Containers / Cookies) were skipped.";
-"orphans.scanning" = "Scanning for orphan leftovers…";
-"orphans.empty.title" = "No Orphan Leftovers Found";
+"orphans.scanning" = "Scanning for app leftovers…";
+"orphans.empty.title" = "No App Leftovers Found";
 "orphans.empty.message" = "Recognized Library items all match installed or running applications.";
 "orphans.status.shown" = "Showing %@ of %@";
 "orphans.status.defaultUnchecked" = "Unchecked by default; review before trashing";
-"orphans.inspector.empty" = "No Orphan Selected";
-"orphans.inspector.emptyHint" = "Select an orphan leftover to inspect its size, match reason, and location.";
+"orphans.inspector.empty" = "No Leftover Selected";
+"orphans.inspector.emptyHint" = "Select a leftover item to inspect its size, match reason, and location.";
 "orphans.inspector.size" = "Disk Size";
 "orphans.inspector.identifier" = "Identifier";
 "orphans.inspector.permission" = "Permission";
 "orphans.inspector.reason" = "Match Reason";
 "orphans.inspector.location" = "Location";
-"orphans.trash.review.title" = "Move %@ orphan leftovers to the Trash · %@";
+"orphans.trash.review.title" = "Move %@ app leftovers to the Trash · %@";
 "orphans.trash.review.explain" = "Items go to the Trash via Finder so “Put Back” works. Every item is written to the operation log (~/Library/Logs/Tessera/operations.jsonl).";
 "startup.subtitle" = "%@ startup & background items · %@ broken";
 "startup.filter.title" = "Category";

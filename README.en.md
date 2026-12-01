@@ -4,10 +4,10 @@
   <img src="mac/Sources/Tessera/Resources/AppIcon.png" alt="Tessera" width="112" height="112" />
 </p>
 
-<p align="center">Local-first macOS app inventory, 120Hz Metal disk treemap, and guarded cleanup tool</p>
+<p align="center">Local-first macOS app inventory &amp; deep uninstaller, 120Hz Metal disk treemap, and TCC privacy permission auditor</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.1.0-2ea043" alt="version 0.1.0" />
+  <img src="https://img.shields.io/badge/version-0.3.0-2ea043" alt="version 0.3.0" />
   <img src="https://img.shields.io/badge/platform-macOS%2014%2B-1f6feb" alt="macOS 14+" />
   <img src="https://img.shields.io/badge/core-Rust%20%C2%B7%20Swift%206%20%C2%B7%20Metal-6e7681" alt="Rust, Swift 6 and Metal" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3fb950" alt="MIT License" /></a>
@@ -17,18 +17,19 @@
 
 ## Features
 
-- **App Inventory**: Native 14-column table displaying name, size, version, publisher, code-signing certificate, Team ID, Bundle ID, install source, architecture, dates, and location; customizable columns, sorting, multi-keyword search, Spacebar Quick Look, and one-click jump to Space
-- **Guarded Batch Removal**: Checkboxes and review sheet moving apps via Finder Trash (keeping "Put Back"); prompts before stopping running apps and escalates administrator-owned apps through native macOS authentication
-- **Disk Space Treemap**: Parallel Rust scanner (`getattrlistbulk` + `rayon`) with APFS firmlink traversal, hardlink deduplication, and iCloud dataless handling; single-draw-call 120Hz Metal rendering with `⌘` + scroll / pinch zoom and progressive drill-in
-- **Instant Open & Full-Tree Search**: Binary snapshot cache with macOS FSEvents incremental replay; `⌘F` full-tree search, 10-category classification, "Worth a Look" rules, and volume space reconciliation
-- **Safe Cleanup Flow**: Mark items with `⌘⌫`, default to Finder Trash, require double confirmation for permanent deletion; enforces SIP/system/home/self/audit-log guards, POSIX file-identity checks, and write-ahead JSONL logging (`~/Library/Logs/Tessera/operations.jsonl`)
+- **App Inventory & Complete Uninstall**: Native multi-column table displaying name, real footprint (bundle + associated data), version, publisher, code-signing certificate, Team ID, Bundle ID, install source (App Store / Homebrew Cask / `.pkg` / drag-and-drop), architecture, and dates; includes "Large & Unused" filtering, 3-tier leftover confidence grouping, bundled Homebrew Cask `zap` rules, `.pkg` receipt forgetting, bundled uninstaller launch, and opt-in pre-uninstall TCC permission reset
+- **App Leftovers & Startup Audit**: Detects removable artifacts left by uninstalled apps while keeping persistent data roots and ambiguous entries read-only; lists LaunchAgents, LaunchDaemons, PrivilegedHelperTools, embedded Login Items, and System Extensions, highlighting broken entries with one-click System Settings access
+- **Disk Space Treemap**: Parallel Rust scanner (`getattrlistbulk` + `rayon`) with **By Folder / By App** aggregation, APFS firmlink traversal, hardlink deduplication, and iCloud dataless handling; single-draw-call 120Hz Metal rendering (Frosted Glass / Classic styles) with `⌘` + scroll / pinch zoom and progressive drill-in
+- **Instant Open & Full-Tree Search**: Binary snapshot cache with macOS FSEvents incremental replay; `⌘F` full-tree search, 10-category classification, "Worth a Look" rules, Spacebar Quick Look, and volume space reconciliation
+- **Privacy Permission Audit (TCC)**: In-memory read-only audit of user and system `TCC.db` (zero temp files on disk, never writes `TCC.db`) with By-Service / By-App views, high-risk dormant detection, and orphan grant auditing; resets run strictly via `tccutil reset` with System Settings deep links and double-confirmed whole-service resets
+- **Guarded Cleanup Flow**: Defaults to Finder Trash (keeping "Put Back") with double confirmation for permanent deletion; enforces SIP/system/home/self/audit-log guards, POSIX file-identity checks, and write-ahead JSONL logging (`~/Library/Logs/Tessera/operations.jsonl`)
 - **Native macOS Craft**: System / Dark / Light themes and Simplified Chinese + English localization
 
 ## Installation & Permissions
 
 Build locally using the commands below. Open-source builds are not notarized — on first launch, right-click the app in Finder and choose **Open** (or click **Open Anyway** in **System Settings › Privacy & Security**).
 
-Scanning Home or Startup Disk requires one-time **Full Disk Access** (strictly read-only): open the **Space** tab, click **Open System Settings**, enable Tessera (or drag its icon into the list), and switch back to start scanning automatically.
+Scanning Home or Startup Disk, measuring complete app footprints, or auditing the **Permissions** section requires one-time **Full Disk Access** (strictly read-only): open the **Space** or **Permissions** guide card, click **Open System Settings**, enable Tessera (or drag its icon into the list), and switch back to resume automatically.
 
 ## Development
 

@@ -153,28 +153,90 @@ struct LibraryScanPaths: Sendable {
         plist(at: ZapRuleCatalog.joinPath(bundle, "Contents/Info.plist"), under: bundle)
     }
 
-    /// The explicit walk allows cancellation and FDA filtering before descending.
+    /// Fast `fts_open(FTS_PHYSICAL | FTS_NOCHDIR)` size calculation that never follows
+    /// symlinks, respects cancellation, and skips protected subtrees when FDA is off.
     func allocatedSize(of path: String) -> UInt64 {
-        guard canInspect(path, recursively: true) else { return 0 }
-        var pending = [path]
-        var total: UInt64 = 0
-        while let item = pending.popLast() {
-            if Task.isCancelled { return total }
-            guard canInspect(item, recursively: true), let info = Self.metadata(item) else { continue }
-            total &+= UInt64(max(0, info.st_blocks)) &* 512
-            if info.st_mode & S_IFMT == S_IFDIR,
-                let children = try? FileManager.default.contentsOfDirectory(atPath: item)
-            {
-                pending.append(contentsOf: children.map { ZapRuleCatalog.joinPath(item, $0) })
-            }
+        guard !Task.isCancelled, canInspect(path, recursively: true), let rootInfo = Self.metadata(path) else {
+            return 0
         }
-        return total
+        guard (rootInfo.st_mode & S_IFMT) == S_IFDIR else {
+            return UInt64(max(0, rootInfo.st_blocks)) &* 512
+        }
+        let compatibilityHome = home == "/" ? "" : home
+        let checkProtected = !hasFullDiskAccess
+        return path.withCString { cPath -> UInt64 in
+            var argv: [UnsafeMutablePointer<CChar>?] = [UnsafeMutablePointer(mutating: cPath), nil]
+            guard let fts = fts_open(&argv, FTS_PHYSICAL | FTS_NOCHDIR, nil) else { return 0 }
+            defer { fts_close(fts) }
+            var total: UInt64 = 0
+            var visited = 0
+            while let entry = fts_read(fts) {
+                visited &+= 1
+                if (visited & 0x3FF) == 0 && Task.isCancelled { break }
+                let kind = Int32(entry.pointee.fts_info)
+                if kind == FTS_D {
+                    if checkProtected && entry.pointee.fts_level > 0,
+                        let rawPath = entry.pointee.fts_path
+                    {
+                        let childPath = String(cString: rawPath)
+                        if ProtectedLocations.intersects(childPath, home: compatibilityHome) {
+                            fts_set(fts, entry, FTS_SKIP)
+                            continue
+                        }
+                    }
+                    if let statPtr = entry.pointee.fts_statp {
+                        total &+= UInt64(max(0, statPtr.pointee.st_blocks)) &* 512
+                    }
+                } else if kind == FTS_F || kind == FTS_SL || kind == FTS_SLNONE || kind == FTS_DEFAULT {
+                    if checkProtected && entry.pointee.fts_level > 0,
+                        let rawPath = entry.pointee.fts_path,
+                        ProtectedLocations.intersects(String(cString: rawPath), home: compatibilityHome)
+                    {
+                        continue
+                    }
+                    if let statPtr = entry.pointee.fts_statp {
+                        total &+= UInt64(max(0, statPtr.pointee.st_blocks)) &* 512
+                    }
+                }
+            }
+            return total
+        }
     }
 
     func isExcludedData(_ path: String) -> Bool {
         AppLeftoverService.isUserContentPath(path, home: home)
             || AppLeftoverService.isNonAutoCleanUserDataPath(path, home: home)
             || AppLeftoverService.isReceiptDatabasePath(path)
+    }
+
+    /// Runs `body(index)` across `0..<count` using strided worker chunks on a
+    /// bounded `OperationQueue` so parallel disk/process work never starves Swift's
+    /// cooperative pool or triggers nested GCD global-queue contention.
+    static func parallelForEach(
+        count: Int,
+        minParallel: Int = 4,
+        maxWorkers: Int = min(8, ProcessInfo.processInfo.activeProcessorCount),
+        body: @escaping @Sendable (Int) -> Void
+    ) {
+        guard count > 0 else { return }
+        if count < minParallel || maxWorkers <= 1 {
+            for index in 0..<count { body(index) }
+            return
+        }
+        let workers = min(maxWorkers, count)
+        let queue = OperationQueue()
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = workers
+        let ops = (0..<workers).map { worker in
+            BlockOperation {
+                var index = worker
+                while index < count {
+                    body(index)
+                    index += workers
+                }
+            }
+        }
+        queue.addOperations(ops, waitUntilFinished: true)
     }
 }
 
@@ -381,6 +443,7 @@ struct AppOrphanService: Sendable {
         }
 
         var selectedDirectories: Set<String> = []
+        var keptEntries: [(path: String, candidate: Candidate)] = []
         for path in candidates.keys.sorted(by: { $0.count == $1.count ? $0 < $1 : $0.count < $1.count }) {
             if Task.isCancelled { break }
             guard let candidate = candidates[path],
@@ -392,16 +455,33 @@ struct AppOrphanService: Sendable {
             }
             guard !selectedDirectories.contains(ancestor) else { continue }
             if candidate.info.st_mode & S_IFMT == S_IFDIR { selectedDirectories.insert(path) }
-            let bytes = paths.allocatedSize(of: path)
-            if Task.isCancelled { break }
+            keptEntries.append((path, candidate))
+        }
+
+        // Compute allocated disk sizes concurrently across deduplicated leftover entries.
+        final class SizeTable: @unchecked Sendable {
+            private let lock = NSLock()
+            var values: [UInt64]
+            init(count: Int) { values = [UInt64](repeating: 0, count: count) }
+            func set(_ index: Int, _ bytes: UInt64) { lock.withLock { values[index] = bytes } }
+        }
+        let sizeTable = SizeTable(count: keptEntries.count)
+        let entriesSnapshot = keptEntries
+        LibraryScanPaths.parallelForEach(count: entriesSnapshot.count, minParallel: 8) { index in
+            sizeTable.set(index, paths.allocatedSize(of: entriesSnapshot[index].path))
+        }
+        if Task.isCancelled { return report }
+
+        for (index, entry) in keptEntries.enumerated() {
+            let bytes = sizeTable.values[index]
             report.totalBytes &+= bytes
             report.items.append(OrphanItem(
-                path: path, name: (path as NSString).lastPathComponent, identifier: candidate.identifier,
-                kind: candidate.kind, sizeBytes: bytes,
-                modifiedDate: Date(timeIntervalSince1970: Double(candidate.info.st_mtimespec.tv_sec) + Double(candidate.info.st_mtimespec.tv_nsec) / 1e9),
-                reasonKey: candidate.reasonKey, reasonDetail: candidate.identifier,
-                requiresAdmin: candidate.requiresAdmin, canTrash: candidate.canTrash,
-                fileIdentity: candidate.identity))
+                path: entry.path, name: (entry.path as NSString).lastPathComponent, identifier: entry.candidate.identifier,
+                kind: entry.candidate.kind, sizeBytes: bytes,
+                modifiedDate: Date(timeIntervalSince1970: Double(entry.candidate.info.st_mtimespec.tv_sec) + Double(entry.candidate.info.st_mtimespec.tv_nsec) / 1e9),
+                reasonKey: entry.candidate.reasonKey, reasonDetail: entry.candidate.identifier,
+                requiresAdmin: entry.candidate.requiresAdmin, canTrash: entry.candidate.canTrash,
+                fileIdentity: entry.candidate.identity))
         }
         report.items.sort { $0.sizeBytes == $1.sizeBytes ? $0.path < $1.path : $0.sizeBytes > $1.sizeBytes }
         return report
@@ -530,7 +610,15 @@ struct AppOrphanService: Sendable {
                 owners.add(bundleID: info?["CFBundleIdentifier"] as? String ?? "", appNames: [(bundle as NSString).lastPathComponent])
             }
         }
-        func addEmbedded(in bundle: String) {
+        // Collect embedded bundle IDs for installed apps & system apps concurrently.
+        final class IDCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            var ids: [(bundleID: String, appNames: [String])] = []
+            func append(_ id: String, appNames: [String] = []) {
+                lock.withLock { ids.append((id, appNames)) }
+            }
+        }
+        @Sendable func collectEmbedded(in bundle: String, into collector: IDCollector) {
             guard paths.canInspect(bundle) else { return }
             let bundle = CoreTree.canonicalPath(bundle)
             for (relative, ext) in Self.embeddedRoots {
@@ -539,24 +627,33 @@ struct AppOrphanService: Sendable {
                 for item in paths.children(of: directory, under: bundle) where (item as NSString).pathExtension.lowercased() == ext {
                     if Task.isCancelled { return }
                     guard let info = paths.bundleInfo(at: item), let id = info["CFBundleIdentifier"] as? String else { continue }
-                    owners.add(bundleID: id)
+                    collector.append(id)
                 }
             }
         }
+        let collector = IDCollector()
         for app in installedApps {
             if Task.isCancelled { return owners }
             owners.add(bundleID: app.bundleID, appNames: [app.name, app.url.lastPathComponent, app.caskToken ?? ""])
             if !app.teamID.isEmpty { owners.teamIDs.insert(app.teamID.lowercased()) }
-            addEmbedded(in: app.path)
         }
-        for rawRoot in systemAppRoots {
+        let systemBundles: [String] = systemAppRoots.flatMap { rawRoot -> [String] in
             let root = LibraryScanPaths.standardized(rawRoot)
-            for item in paths.children(of: root, under: root) where (item as NSString).pathExtension.lowercased() == "app" {
-                if Task.isCancelled { return owners }
-                guard let info = paths.bundleInfo(at: item), let id = info["CFBundleIdentifier"] as? String else { continue }
-                owners.add(bundleID: id, appNames: [(item as NSString).lastPathComponent])
-                addEmbedded(in: item)
+            return paths.children(of: root, under: root).filter { ($0 as NSString).pathExtension.lowercased() == "app" }
+        }
+        let appPaths = installedApps.map(\.path)
+        LibraryScanPaths.parallelForEach(count: appPaths.count + systemBundles.count, minParallel: 8) { idx in
+            if idx < appPaths.count {
+                collectEmbedded(in: appPaths[idx], into: collector)
+            } else {
+                let item = systemBundles[idx - appPaths.count]
+                guard let info = paths.bundleInfo(at: item), let id = info["CFBundleIdentifier"] as? String else { return }
+                collector.append(id, appNames: [(item as NSString).lastPathComponent])
+                collectEmbedded(in: item, into: collector)
             }
+        }
+        for entry in collector.ids {
+            owners.add(bundleID: entry.bundleID, appNames: entry.appNames)
         }
         let readableCaskrooms = caskrooms.filter {
             let root = $0.standardizedFileURL.path
@@ -602,9 +699,7 @@ struct AppOrphanService: Sendable {
     }
 
     static func registeredApplicationURLs(for id: String) -> [URL] {
-        let workspace = NSWorkspace.shared
-        let preferred = workspace.urlForApplication(withBundleIdentifier: id)
-        return [preferred].compactMap { $0 } + workspace.urlsForApplications(withBundleIdentifier: id)
+        NSWorkspace.shared.urlsForApplications(withBundleIdentifier: id)
     }
 
     private func isRegistered(_ id: String, paths: LibraryScanPaths) -> Bool {

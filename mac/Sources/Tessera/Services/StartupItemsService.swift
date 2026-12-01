@@ -195,13 +195,19 @@ struct StartupItemsService: Sendable {
             items.append(item)
         }
 
-        for app in installedApps {
-            if Task.isCancelled { return sorted(items) }
-            guard paths.canInspect(app.path) else { continue }
+        // Scan embedded LoginItems across installed apps concurrently.
+        final class LoginItemsCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            var collected: [StartupItem] = []
+            func append(_ item: StartupItem) { lock.withLock { collected.append(item) } }
+        }
+        let loginCollector = LoginItemsCollector()
+        LibraryScanPaths.parallelForEach(count: installedApps.count, minParallel: 8) { idx in
+            let app = installedApps[idx]
+            guard paths.canInspect(app.path) else { return }
             let bundle = CoreTree.canonicalPath(app.path)
             let directory = ZapRuleCatalog.joinPath(bundle, "Contents/Library/LoginItems")
             for path in paths.children(of: directory, under: bundle) where (path as NSString).pathExtension.lowercased() == "app" {
-                if Task.isCancelled { return sorted(items) }
                 guard paths.canInspect(path, recursively: true), let info = LibraryScanPaths.metadata(path),
                     info.st_mode & S_IFMT == S_IFDIR
                 else { continue }
@@ -213,7 +219,7 @@ struct StartupItemsService: Sendable {
                 if let bundleExecutable = nonempty(plist["CFBundleExecutable"]), !bundleExecutable.contains("/") {
                     executable = bundleProgram("Contents/MacOS/\(bundleExecutable)", in: path, paths: paths)
                 }
-                items.append(StartupItem(
+                loginCollector.append(StartupItem(
                     label: label, name: name, category: .loginItem, health: .active, path: path,
                     executablePath: executable, programArguments: [], owningAppName: app.name, owningAppPath: app.path,
                     runAtLoad: false, keepAlive: false, isApple: app.isApple || Self.isAppleItem(label: label, executable: executable),
@@ -221,6 +227,7 @@ struct StartupItemsService: Sendable {
                     reasonKey: "startup.reason.loginItem", reasonDetail: nil))
             }
         }
+        items.append(contentsOf: loginCollector.collected)
 
         let database = LibraryScanPaths.standardized(systemExtensionsDatabasePath
             ?? ZapRuleCatalog.joinPath(systemLibrary, "SystemExtensions/db.plist"))

@@ -416,24 +416,24 @@
 "startup.reason.systemExtension" = "由 macOS 管理。请在系统设置中查看系统扩展。";
 "startup.reason.systemExtensionDetail" = "由 macOS 管理（%@）。请在系统设置中查看系统扩展。";
 
-/* M6: 孤儿残留与启动项界面 */
+/* M6: 卸载残留与启动项界面 */
 "apps.tab.title" = "应用子视图";
 "apps.tab.installed" = "已安装";
-"apps.tab.orphans" = "孤儿残留";
+"apps.tab.orphans" = "卸载残留";
 "apps.tab.startup" = "启动项";
 "search.placeholder.orphans" = "搜索残留名称、标识或路径";
 "search.placeholder.startup" = "搜索启动项标签、程序或所属应用";
 "common.yes" = "是";
 "common.no" = "否";
-"orphans.subtitle" = "%@ 项孤儿残留 · %@";
+"orphans.subtitle" = "%@ 项卸载残留 · %@";
 "orphans.sort.title" = "排序";
 "orphans.sort.largest" = "按大小";
 "orphans.sort.name" = "按名称";
 "orphans.sort.kind" = "按类型";
-"orphans.rescan" = "重新扫描孤儿残留";
+"orphans.rescan" = "重新扫描卸载残留";
 "orphans.fdaBanner" = "未授予完全磁盘访问权限，已跳过受保护容器目录（如 Containers / Cookies）；开启后可扫描更完整。";
-"orphans.scanning" = "正在核对孤儿残留…";
-"orphans.empty.title" = "未发现孤儿残留";
+"orphans.scanning" = "正在扫描卸载残留…";
+"orphans.empty.title" = "未发现卸载残留";
 "orphans.empty.message" = "资源库中的可识别项目均对应当前已安装或运行中的应用。";
 "orphans.status.shown" = "显示 %@ / %@ 项";
 "orphans.status.defaultUnchecked" = "默认不勾选，请逐项核对";
@@ -444,7 +444,7 @@
 "orphans.inspector.permission" = "删除权限";
 "orphans.inspector.reason" = "判定依据";
 "orphans.inspector.location" = "文件位置";
-"orphans.trash.review.title" = "将 %@ 项孤儿残留移到废纸篓 · %@";
+"orphans.trash.review.title" = "将 %@ 项卸载残留移到废纸篓 · %@";
 "orphans.trash.review.explain" = "通过访达移入废纸篓，可在废纸篓中「放回原处」；每项都会写入操作日志（~/Library/Logs/Tessera/operations.jsonl）。";
 "startup.subtitle" = "%@ 个启动与后台项 · %@ 个已失效";
 "startup.filter.title" = "类别筛选";

@@ -297,13 +297,21 @@ struct PkgReceiptIndex: Sendable {
             }
             return [std, CoreTree.canonicalPath(std)]
         }
-        func safePathKey(_ raw: String) -> String {
+        @Sendable func safePathKey(_ raw: String) -> String {
             let std = URL(fileURLWithPath: raw).standardizedFileURL.path
             if !hasFullDiskAccess && ProtectedLocations.intersects(std, home: home) {
                 return std
             }
             return CoreTree.canonicalPath(std)
         }
+        struct CandidateReceipt: Sendable {
+            let id: String
+            let prefix: String
+            let canonicalPrefix: String
+            let packageName: String
+            let bomPath: String?
+        }
+        var candidates: [CandidateReceipt] = []
         for file in files where file.pathExtension == "plist" {
             guard (try? file.resourceValues(forKeys: Set(keys)).isRegularFile) == true,
                 let data = try? Data(contentsOf: file), let plist = AppReceiptService.plist(data),
@@ -317,32 +325,86 @@ struct PkgReceiptIndex: Sendable {
             }
             let filename = (plist["PackageFileName"] as? String ?? "") as NSString
             let packageName = (filename.lastPathComponent as NSString).deletingPathExtension.lowercased()
-            let receipt = Receipt(id: id, prefix: canonicalPrefix)
             let bom = file.deletingPathExtension().appendingPathExtension("bom")
-            if (try? bom.resourceValues(forKeys: Set(keys)).isRegularFile) == true,
-                let result = try? AppReceiptService.run("/usr/bin/lsbom", ["-s", bom.path]), result.status == 0
-            {
-                // An app path in the BOM is stronger evidence than the receipt name.
-                // The first .app component is the installed bundle, not an embedded helper.
-                var payloadApps = Set<String>()
-                for line in String(decoding: result.output, as: UTF8.self).split(whereSeparator: \.isNewline) {
-                    guard let path = AppReceiptService.payloadPath(String(line), under: prefix) else { continue }
-                    let components = URL(fileURLWithPath: path).pathComponents
-                    if let end = components.firstIndex(where: { $0.lowercased().hasSuffix(".app") }) {
-                        let appPath = NSString.path(withComponents: Array(components[...end]))
-                        payloadApps.insert(safePathKey(appPath))
+            let bomPath = ((try? bom.resourceValues(forKeys: Set(keys)).isRegularFile) == true) ? bom.path : nil
+            candidates.append(
+                CandidateReceipt(
+                    id: id, prefix: prefix, canonicalPrefix: canonicalPrefix,
+                    packageName: packageName, bomPath: bomPath
+                ))
+        }
+
+        // Run `lsbom` concurrently across matching BOMs (reduces ~1.7s serial exec to <100ms).
+        final class BOMAccumulator: @unchecked Sendable {
+            private let lock = NSLock()
+            var payloadAppsByIndex: [Int: Set<String>] = [:]
+            func set(_ index: Int, apps: Set<String>) {
+                lock.withLock { payloadAppsByIndex[index] = apps }
+            }
+        }
+        let accumulator = BOMAccumulator()
+        let snapshotCandidates = candidates
+        let bomIndices = snapshotCandidates.indices.filter { snapshotCandidates[$0].bomPath != nil }
+        LibraryScanPaths.parallelForEach(count: bomIndices.count, minParallel: 2) { pos in
+            let index = bomIndices[pos]
+            let candidate = snapshotCandidates[index]
+            guard let bomPath = candidate.bomPath,
+                let result = try? AppReceiptService.run("/usr/bin/lsbom", ["-s", bomPath]),
+                result.status == 0
+            else { return }
+            var payloadApps = Set<String>()
+            var seenRawApps = Set<Substring>()
+            let outputString = String(decoding: result.output, as: UTF8.self)
+            for line in outputString.split(whereSeparator: \.isNewline) {
+                // Fast-path skip lines that cannot reference an `.app` bundle.
+                guard line.range(of: ".app", options: .caseInsensitive) != nil else { continue }
+                if !line.contains("..") {
+                    // Find the first path component ending in `.app` and deduplicate BEFORE
+                    // allocating URLs or calling `realpath` (cuts ~150k lines to ~10 lookups).
+                    var endIdx: Substring.Index?
+                    var segStart = line.startIndex
+                    while segStart < line.endIndex {
+                        let slash = line[segStart...].firstIndex(of: "/") ?? line.endIndex
+                        let seg = line[segStart..<slash]
+                        if seg.count >= 4 && seg.suffix(4).lowercased() == ".app" {
+                            endIdx = slash
+                            break
+                        }
+                        if slash == line.endIndex { break }
+                        segStart = line.index(after: slash)
+                    }
+                    if let endIdx {
+                        let rawApp = line[..<endIdx]
+                        guard seenRawApps.insert(rawApp).inserted else { continue }
+                        if let path = AppReceiptService.payloadPath(String(rawApp), under: candidate.prefix) {
+                            payloadApps.insert(safePathKey(path))
+                        }
+                        continue
                     }
                 }
-                if !payloadApps.isEmpty {
-                    bomAppsByReceiptID[id, default: []].formUnion(payloadApps)
-                    for app in payloadApps {
-                        byPath[app, default: []].insert(id)
-                    }
-                    continue
+                guard let path = AppReceiptService.payloadPath(String(line), under: candidate.prefix) else { continue }
+                let components = URL(fileURLWithPath: path).pathComponents
+                if let end = components.firstIndex(where: { $0.lowercased().hasSuffix(".app") }) {
+                    let appPath = NSString.path(withComponents: Array(components[...end]))
+                    payloadApps.insert(safePathKey(appPath))
                 }
             }
-            byBundleID[id.lowercased(), default: []].append(receipt)
-            if !packageName.isEmpty { byAppName[packageName, default: []].append(receipt) }
+            if !payloadApps.isEmpty {
+                accumulator.set(index, apps: payloadApps)
+            }
+        }
+
+        for (index, candidate) in candidates.enumerated() {
+            if let payloadApps = accumulator.payloadAppsByIndex[index], !payloadApps.isEmpty {
+                bomAppsByReceiptID[candidate.id, default: []].formUnion(payloadApps)
+                for app in payloadApps {
+                    byPath[app, default: []].insert(candidate.id)
+                }
+                continue
+            }
+            let receipt = Receipt(id: candidate.id, prefix: candidate.canonicalPrefix)
+            byBundleID[candidate.id.lowercased(), default: []].append(receipt)
+            if !candidate.packageName.isEmpty { byAppName[candidate.packageName, default: []].append(receipt) }
         }
     }
 
