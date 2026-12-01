@@ -7,7 +7,7 @@
 <p align="center">Local-first macOS app inventory &amp; deep uninstaller, 120Hz Metal disk treemap, and TCC privacy permission auditor</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.3.0-2ea043" alt="version 0.3.0" />
+  <img src="https://img.shields.io/badge/version-0.0.1-2ea043" alt="version 0.0.1" />
   <img src="https://img.shields.io/badge/platform-macOS%2014%2B-1f6feb" alt="macOS 14+" />
   <img src="https://img.shields.io/badge/core-Rust%20%C2%B7%20Swift%206%20%C2%B7%20Metal-6e7681" alt="Rust, Swift 6 and Metal" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3fb950" alt="MIT License" /></a>
@@ -27,7 +27,7 @@
 
 ## Installation & Permissions
 
-Build locally using the commands below. Open-source builds are not notarized — on first launch, right-click the app in Finder and choose **Open** (or click **Open Anyway** in **System Settings › Privacy & Security**).
+Download `Tessera-0.0.1-mac-arm64.dmg` (Apple Silicon, macOS 14+) from [Releases](https://github.com/b1mango/Tessera/releases/latest) and drag `Tessera.app` into **Applications**. Open-source builds are not notarized — on first launch, right-click the app in Finder and choose **Open** (or click **Open Anyway** in **System Settings › Privacy & Security**).
 
 Scanning Home or Startup Disk, measuring complete app footprints, or auditing the **Permissions** section requires one-time **Full Disk Access** (strictly read-only): open the **Space** or **Permissions** guide card, click **Open System Settings**, enable Tessera (or drag its icon into the list), and switch back to resume automatically.
 

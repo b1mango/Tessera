@@ -7,7 +7,7 @@
 <p align="center">本地优先的 macOS 应用盘点与完整卸载、120Hz 磁盘空间树图及隐私权限审计工具</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.3.0-2ea043" alt="version 0.3.0" />
+  <img src="https://img.shields.io/badge/version-0.0.1-2ea043" alt="version 0.0.1" />
   <img src="https://img.shields.io/badge/platform-macOS%2014%2B-1f6feb" alt="macOS 14+" />
   <img src="https://img.shields.io/badge/core-Rust%20%C2%B7%20Swift%206%20%C2%B7%20Metal-6e7681" alt="Rust, Swift 6 and Metal" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3fb950" alt="MIT License" /></a>
@@ -27,7 +27,7 @@
 
 ## 安装与权限
 
-目前可按下方「开发」步骤本地构建（开源构建未公证，首次打开请在访达中右键应用选择「打开」，或在「系统设置 › 隐私与安全性」中点击「仍要打开」）。
+前往 [Releases](https://github.com/b1mango/Tessera/releases/latest) 下载 `Tessera-0.0.1-mac-arm64.dmg`（Apple Silicon，macOS 14+），打开后将 `Tessera.app` 拖入「应用程序」。开源构建未公证，首次打开请在访达中右键应用选择「打开」，或在「系统设置 › 隐私与安全性」中点击「仍要打开」。
 
 扫描主目录 / 启动盘、统计完整应用关联数据或只读审计「权限」板块需要一次性授予**完全磁盘访问权限**（只读，不修改系统设置）：在「空间」或「权限」引导卡点击「去开启系统设置」，打开开关或将应用图标拖入列表，返回窗口即自动生效。
 

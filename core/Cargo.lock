@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "tessera-bench"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "tempfile",
  "tessera-core",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "tessera-core"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "bytemuck",
  "caseless",
