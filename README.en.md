@@ -4,7 +4,7 @@
   <img src="mac/Sources/Tessera/Resources/AppIcon.png" alt="Tessera" width="112" height="112" />
 </p>
 
-<p align="center">Local-first macOS app inventory &amp; deep uninstaller, 120Hz Metal disk treemap, and TCC privacy permission auditor</p>
+<p align="center">App uninstaller, leftover cleaner, disk space analyzer, and privacy permission auditor</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/version-0.0.1-2ea043" alt="version 0.0.1" />

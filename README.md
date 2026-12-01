@@ -4,7 +4,7 @@
   <img src="mac/Sources/Tessera/Resources/AppIcon.png" alt="方寸 · Tessera" width="112" height="112" />
 </p>
 
-<p align="center">本地优先的 macOS 应用盘点与完整卸载、120Hz 磁盘空间树图及隐私权限审计工具</p>
+<p align="center">应用卸载、残留清理、磁盘空间分析与隐私权限审计工具</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/version-0.0.1-2ea043" alt="version 0.0.1" />
