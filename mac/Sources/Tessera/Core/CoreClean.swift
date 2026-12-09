@@ -52,7 +52,7 @@ extension CoreTree {
 
   func computeCleanPlan(
     nowUnix: UInt32 = UInt32(clamping: Int64(Date().timeIntervalSince1970)),
-    dormantDaysOverride: UInt32? = nil, largeFileMinBytes: UInt64 = 500 << 20,
+    dormantDaysOverride: UInt32? = nil, largeFileMinBytes: UInt64 = 500_000_000,
     largeFileLimit: Int = 200, excludedPaths: [String] = []
   ) -> CoreCleanPlan? {
     guard !isSynthetic, excludedPaths.allSatisfy({ $0.hasPrefix("/") && !$0.utf8.contains(0) })

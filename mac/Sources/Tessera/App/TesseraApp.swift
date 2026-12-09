@@ -456,9 +456,11 @@ final class SearchFieldCoordinator: NSObject, NSSearchFieldDelegate {
     }
 }
 
-/// Disables AppKit's automatic titlebar hairline on `NSWindow` and every
-/// `NSSplitViewItem` so macOS 26/27 doesn't draw a 2pt overhang past the
-/// sidebar/detail split divider. A flush SwiftUI `Divider()` takes its place.
+/// Aligns macOS 14-SDK split-view titlebar chrome on macOS 26/27 (hiding the
+/// overhanging detail `NSTitlebarBackgroundView` via `titlebarAppearsTransparent`
+/// so the sidebar/detail divider meets our flush SwiftUI `Divider()` with zero
+/// horizontal offset) and ensures double-clicking empty titlebar space reliably
+/// triggers macOS's configured window zoom/minimize action.
 private struct WindowChromeConfigurator: NSViewRepresentable {
     let showsInspector: Bool
     let section: AppSection
@@ -473,9 +475,29 @@ private struct WindowChromeConfigurator: NSViewRepresentable {
 }
 
 private final class WindowChromeObserverView: NSView {
+    private nonisolated(unsafe) var doubleClickMonitor: Any?
+
+    deinit {
+        if let monitor = doubleClickMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            removeDoubleClickMonitor()
+        }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        scheduleConfigure()
+        if window != nil {
+            installDoubleClickMonitorIfNeeded()
+            scheduleConfigure()
+        } else {
+            removeDoubleClickMonitor()
+        }
     }
 
     func scheduleConfigure() {
@@ -487,12 +509,97 @@ private final class WindowChromeObserverView: NSView {
 
     private func apply() {
         guard let window else { return }
+        if !window.titlebarAppearsTransparent {
+            window.titlebarAppearsTransparent = true
+        }
         if window.titlebarSeparatorStyle != .none {
             window.titlebarSeparatorStyle = .none
         }
         if let root = window.contentView {
             Self.disableSplitTitlebarSeparators(in: root)
         }
+    }
+
+    private func installDoubleClickMonitorIfNeeded() {
+        guard doubleClickMonitor == nil else { return }
+        doubleClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { [weak self] event in
+            guard let self, self.handleTitlebarDoubleClickIfApplicable(event) else {
+                return event
+            }
+            return nil
+        }
+    }
+
+    private func removeDoubleClickMonitor() {
+        if let monitor = doubleClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            doubleClickMonitor = nil
+        }
+    }
+
+    private func handleTitlebarDoubleClickIfApplicable(_ event: NSEvent) -> Bool {
+        guard let window = self.window,
+            event.window === window,
+            event.clickCount == 2,
+            !ModalKeyboardGate.isSettingsPresented,
+            window.attachedSheet == nil
+        else { return false }
+
+        let location = event.locationInWindow
+        let frameSize = window.frame.size
+        guard location.x >= 0, location.x <= frameSize.width,
+            location.y >= window.contentLayoutRect.maxY, location.y <= frameSize.height
+        else { return false }
+
+        // Never intercept double-clicks on buttons, search fields, editable text,
+        // traffic-light widgets, or split-view resize dividers.
+        if let hitView = window.contentView?.superview?.hitTest(location),
+            Self.isInteractiveTitlebarHit(hitView)
+        {
+            return false
+        }
+
+        let action = UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") ?? "Maximize"
+        switch action {
+        case "None":
+            return false
+        case "Minimize":
+            window.performMiniaturize(nil)
+            return true
+        default:
+            window.performZoom(nil)
+            return true
+        }
+    }
+
+    private static func isInteractiveTitlebarHit(_ view: NSView) -> Bool {
+        var current: NSView? = view
+        while let v = current {
+            let className = String(describing: type(of: v))
+            if className.contains("TitlebarView") || className.contains("ThemeFrame") {
+                return false
+            }
+            if v is NSTextView {
+                return true
+            }
+            if let field = v as? NSTextField {
+                if field.isEditable || field.isSelectable {
+                    return true
+                }
+            } else if v is NSControl {
+                return true
+            }
+            if className.contains("ThemeWidget")
+                || className.contains("WidgetView")
+                || className.contains("SplitDivider")
+                || className.contains("ToolbarItemViewer")
+                || className.contains("ToolbarPlatter")
+            {
+                return true
+            }
+            current = v.superview
+        }
+        return false
     }
 
     private static func disableSplitTitlebarSeparators(in view: NSView) {

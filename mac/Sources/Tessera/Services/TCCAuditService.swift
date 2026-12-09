@@ -49,6 +49,39 @@ struct TCCServiceDescriptor: Sendable, Hashable, Identifiable {
         URL(string: "x-apple.systempreferences:com.apple.preference.security?\(settingsAnchor)")!
     }
 
+    var symbolName: String {
+        switch resetName {
+        case "SystemPolicyAllFiles": "externaldrive.badge.checkmark"
+        case "Accessibility", "PostEvent": "accessibility"
+        case "ScreenCapture": "rectangle.dashed.badge.record"
+        case "ListenEvent": "keyboard"
+        case "SystemPolicyAppBundles": "app.badge"
+        case "DeveloperTool": "hammer"
+        case "AppleEvents": "gearshape.2"
+        case "Camera": "camera"
+        case "Microphone": "mic"
+        case "BluetoothAlways": "dot.radiowaves.left.and.right"
+        case "SystemPolicyDesktopFolder", "SystemPolicyDocumentsFolder", "SystemPolicyDownloadsFolder",
+            "SystemPolicyRemovableVolumes", "SystemPolicyNetworkVolumes", "SystemPolicySysAdminFiles":
+            "folder"
+        case "AddressBook": "person.crop.circle"
+        case "Calendar": "calendar"
+        case "Reminders": "checklist"
+        case "Photos", "PhotosAdd": "photo"
+        case "MediaLibrary": "music.note"
+        default: "lock.shield"
+        }
+    }
+
+    var plainSummary: String {
+        if let resetName {
+            let key = "tcc.summary.\(resetName)"
+            let localized = L10n.string(key)
+            if localized != key { return localized }
+        }
+        return L10n.string("tcc.summary.category.\(category.rawValue)")
+    }
+
     private static let prefix = "kTCCService"
     private static let known: [String: TCCServiceDescriptor] = {
         let services: [(String, TCCServiceCategory, String)] = [

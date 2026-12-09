@@ -120,6 +120,10 @@ final class AppModel {
     var showsInspector = true
     var showsSettings = false
     var settingsTab: SettingsTab = .rules
+    private(set) var updateStatus: UpdateCheckStatus = .idle
+
+    @ObservationIgnored var updateCheckService = UpdateCheckService()
+    @ObservationIgnored private var updateCheckTask: Task<Void, Never>?
 
     var appearance: AppearanceMode {
         didSet {
@@ -299,6 +303,22 @@ final class AppModel {
 
     func closeSettings() {
         showsSettings = false
+    }
+
+    /// Runs an on-demand GitHub Releases version check (only when clicked by the user).
+    func checkForUpdates(currentVersion: String? = nil) {
+        guard updateStatus != .checking else { return }
+        let version = currentVersion
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+            ?? "0.0.1"
+        updateCheckTask?.cancel()
+        updateStatus = .checking
+        let service = updateCheckService
+        updateCheckTask = Task { [weak self] in
+            let result = await service.check(currentVersion: version)
+            guard !Task.isCancelled, let self else { return }
+            self.updateStatus = result
+        }
     }
 
     /// Jumps from an application row to its footprint in the treemap.

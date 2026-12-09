@@ -162,7 +162,7 @@ struct CleanAuditService: Sendable {
     guard
       let plan = tree.computeCleanPlan(
         nowUnix: clock, dormantDaysOverride: prefs.buildDormantDays,
-        largeFileMinBytes: UInt64(prefs.largeFileMinMB) << 20,
+        largeFileMinBytes: UInt64(prefs.largeFileMinMB) * 1_000_000,
         excludedPaths: exclusions.excludedPaths)
     else { return nil }
     guard !Task.isCancelled else { return nil }

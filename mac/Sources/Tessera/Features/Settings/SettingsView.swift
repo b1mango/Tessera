@@ -63,7 +63,8 @@ struct SettingsDialogView: View {
     private var clean: CleanModel { model.clean }
 
     private static let repositoryURL = URL(string: "https://github.com/b1mango/Tessera")!
-    private static let releasesURL = URL(string: "https://github.com/b1mango/Tessera/releases")!
+    private static let largeFileOptionsMB: [UInt32] = [100, 200, 500, 1000, 2000]
+    private static let duplicateMinOptionsMB: [UInt32] = [1, 10, 50, 100]
 
     var body: some View {
         HStack(spacing: 0) {
@@ -209,15 +210,19 @@ struct SettingsDialogView: View {
                 Divider().padding(.leading, 14)
 
                 settingRow(L10n.string("settings.rules.largeFileMin")) {
+                    let currentMB = Self.normalizedLargeFileMB(clean.exclusions.preferences.largeFileMinMB)
+                    let options = Self.largeFileOptionsMB.contains(currentMB)
+                        ? Self.largeFileOptionsMB
+                        : (Self.largeFileOptionsMB + [currentMB]).sorted()
                     Picker(
                         "",
                         selection: Binding(
-                            get: { clean.exclusions.preferences.largeFileMinMB },
+                            get: { currentMB },
                             set: { value in clean.updatePreferences { $0.largeFileMinMB = value } }
                         )
                     ) {
-                        ForEach([UInt32(100), 200, 500, 1024, 2048], id: \.self) { mb in
-                            Text(Format.bytes(UInt64(mb) << 20)).tag(mb)
+                        ForEach(options, id: \.self) { mb in
+                            Text(Format.bytes(UInt64(mb) * 1_000_000)).tag(mb)
                         }
                     }
                     .labelsHidden()
@@ -250,15 +255,19 @@ struct SettingsDialogView: View {
                 Divider().padding(.leading, 14)
 
                 settingRow(L10n.string("settings.rules.dupMin")) {
+                    let currentMB = max(1, clean.exclusions.preferences.duplicateMinMB)
+                    let options = Self.duplicateMinOptionsMB.contains(currentMB)
+                        ? Self.duplicateMinOptionsMB
+                        : (Self.duplicateMinOptionsMB + [currentMB]).sorted()
                     Picker(
                         "",
                         selection: Binding(
-                            get: { clean.exclusions.preferences.duplicateMinMB },
+                            get: { currentMB },
                             set: { value in clean.updatePreferences { $0.duplicateMinMB = value } }
                         )
                     ) {
-                        ForEach([UInt32(1), 10, 50, 100], id: \.self) { mb in
-                            Text(Format.bytes(UInt64(mb) << 20)).tag(mb)
+                        ForEach(options, id: \.self) { mb in
+                            Text(Format.bytes(UInt64(mb) * 1_000_000)).tag(mb)
                         }
                     }
                     .labelsHidden()
@@ -267,11 +276,7 @@ struct SettingsDialogView: View {
             }
 
             HStack {
-                Text(L10n.string("settings.rules.footnote"))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 12)
+                Spacer()
                 Button(L10n.string("settings.rules.resetDefaults")) {
                     clean.updatePreferences { $0 = CleanPreferences() }
                 }
@@ -285,11 +290,17 @@ struct SettingsDialogView: View {
 
     private var exclusionsContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
-                Text(L10n.string("settings.exclusions.explain"))
+            HStack(spacing: 12) {
+                if !clean.exclusions.excludedPaths.isEmpty {
+                    Text(
+                        L10n.format(
+                            "settings.exclusions.count",
+                            Format.count(clean.exclusions.excludedPaths.count)
+                        )
+                    )
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                }
                 Spacer(minLength: 8)
                 Button {
                     addExclusionPanel()
@@ -395,21 +406,6 @@ struct SettingsDialogView: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .frame(width: 210)
-                }
-
-                Divider().padding(.leading, 14)
-
-                settingRow(L10n.string("settings.general.includeSystemApps")) {
-                    Toggle(
-                        "",
-                        isOn: Binding(
-                            get: { model.apps.includeSystemApps },
-                            set: { model.apps.includeSystemApps = $0 }
-                        )
-                    )
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
                 }
 
                 Divider().padding(.leading, 14)
@@ -537,11 +533,26 @@ struct SettingsDialogView: View {
 
                 settingRow(L10n.format("settings.about.currentVersion", version)) {
                     Button {
-                        NSWorkspace.shared.open(Self.releasesURL)
+                        model.checkForUpdates(currentVersion: version)
                     } label: {
-                        Label(L10n.string("settings.about.checkReleases"), systemImage: "arrow.up.right.square")
+                        if model.updateStatus == .checking {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.mini)
+                                Text(L10n.string("settings.update.checking"))
+                            }
+                        } else {
+                            Label(L10n.string("settings.about.checkReleases"), systemImage: "arrow.triangle.2.circlepath")
+                        }
                     }
                     .controlSize(.small)
+                    .disabled(model.updateStatus == .checking)
+                }
+
+                if model.updateStatus != .idle && model.updateStatus != .checking {
+                    Divider().padding(.leading, 14)
+                    updateStatusBanner
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
                 }
 
                 Divider().padding(.leading, 14)
@@ -562,11 +573,58 @@ struct SettingsDialogView: View {
                         .lineLimit(1)
                 }
             }
+        }
+    }
 
-            Text(L10n.string("settings.about.privacyNote"))
-                .font(.system(size: 11.5))
-                .foregroundStyle(.tertiary)
-                .padding(.horizontal, 4)
+    @ViewBuilder
+    private var updateStatusBanner: some View {
+        switch model.updateStatus {
+        case .idle, .checking:
+            EmptyView()
+        case .upToDate(let current):
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.green)
+                Text(L10n.format("settings.update.upToDate", current))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+        case .noReleasePublished:
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Text(L10n.string("settings.update.noRelease"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+        case .available(let latest, let releaseURL):
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Color.accentColor)
+                Text(L10n.format("settings.update.available", latest))
+                    .font(.system(size: 12, weight: .medium))
+                Spacer()
+                Button(L10n.string("settings.update.download")) {
+                    NSWorkspace.shared.open(releaseURL)
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            }
+        case .failed(let message):
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.orange)
+                Text(message)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
         }
     }
 
@@ -611,6 +669,14 @@ struct SettingsDialogView: View {
         panel.prompt = L10n.string("settings.exclusions.addPrompt")
         guard panel.runModal() == .OK else { return }
         clean.addExclusions(paths: panel.urls.map(\.path))
+    }
+
+    private static func normalizedLargeFileMB(_ raw: UInt32) -> UInt32 {
+        switch raw {
+        case 1024: 1000
+        case 2048: 2000
+        default: raw
+        }
     }
 
     private static var appVersion: String {

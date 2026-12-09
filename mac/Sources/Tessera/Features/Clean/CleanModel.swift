@@ -853,7 +853,7 @@ final class CleanModel {
         let epoch = fdaEpoch
         let locGen = activeLocationGeneration
         let polEpoch = policyEpoch
-        let minBytes = UInt64(max(1, exclusions.preferences.duplicateMinMB)) << 20
+        let minBytes = UInt64(max(1, exclusions.preferences.duplicateMinMB)) * 1_000_000
         let excludedPaths = exclusions.excludedPaths
         let validationContext = trashService.validationContext
 
