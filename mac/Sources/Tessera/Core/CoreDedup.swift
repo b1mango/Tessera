@@ -10,6 +10,13 @@ struct CoreDedupProgress: Equatable, Sendable {
   let candidatesTotal, candidatesProcessed, groupsFound, reclaimableBytes: UInt64
   let ignoredCloneCount, ignoredCloneBytes, ignoredHardlinkCount: UInt64
 
+  static let initialRunning: CoreDedupProgress = {
+    var raw = TsDedupProgress()
+    raw.state = State.running.rawValue
+    raw.stage = Stage.filtering.rawValue
+    return CoreDedupProgress(raw)
+  }()
+
   init(_ raw: TsDedupProgress) {
     state = State(rawValue: raw.state) ?? .failed
     stage = Stage(rawValue: raw.stage) ?? .done

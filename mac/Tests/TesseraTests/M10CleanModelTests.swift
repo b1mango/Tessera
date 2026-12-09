@@ -699,16 +699,127 @@ struct M10CleanModelTests {
         await waitUntil { model.phase == .ready && model.totalCheckedCount == 1 }
         model.beginReview()
         await model.performTrash(permanent: false, forceStopRunning: false)
+        guard case .finished(_, _, let summaryBefore) = model.reviewPhase else {
+            Issue.record("Expected finished review phase before FDA revoke")
+            return
+        }
+        #expect(summaryBefore != nil)
+
         model.startDedupScan()
+        #expect(model.isRunningDedup)
 
         // Revoke FDA on an ordinary non-protected root (temp != fakeHome):
-        // ordinary report stays, dedup is cancelled cleanly, and finished trashSummary is cleared.
+        // ordinary report stays, dedup is cancelled cleanly, finished sheet stays, and trashSummary is cleared.
         model.updateFullDiskAccess(false)
         #expect(!model.isRunningDedup)
         #expect(model.report != nil)
         #expect(model.report?.trash == nil)
-        if case .finished(_, _, let summaryAfter) = model.reviewPhase {
-            #expect(summaryAfter == nil)
+        guard case .finished(let finishedReport, _, let summaryAfter) = model.reviewPhase else {
+            Issue.record("Expected ordinary finished sheet to remain visible with nil trashSummary")
+            return
         }
+        #expect(!finishedReport.items.isEmpty)
+        #expect(summaryAfter == nil)
+    }
+
+    // MARK: - Round 4 Final Gate Regression Tests
+
+    @Test func r4P0ThreeCopyGroupAuditDirInheritsRetainedEvidenceWithoutCheckingInsideCopy() async throws {
+        // Group has A (checked), B (inside selected audit directory, NOT individually checked),
+        // and C (retained outside). After A is removed, C disappears mid-batch -> B's parent
+        // directory MUST be blocked in both Trash and permanent-delete modes!
+        for permanent in [false, true] {
+            let temp = try TemporaryTree()
+            let payload = Data((0..<(2 << 20)).map { UInt8(($0 &* 31) & 0xFF) })
+            let copyA = temp.url.appendingPathComponent("Downloads/copyA.bin")
+            let dirB = temp.url.appendingPathComponent("Library/Caches/HostB")
+            let copyB = dirB.appendingPathComponent("copyB.bin")
+            let keepC = temp.url.appendingPathComponent("docs/keepC.bin")
+            try FileManager.default.createDirectory(at: copyA.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: keepC.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try payload.write(to: copyA)
+            try payload.write(to: copyB)
+            try payload.write(to: keepC)
+            // Make copyA slightly larger in review ordering or put an extra file in dirB?
+            // Review sorts largest first; put a small extra file in copyA's sibling? Instead,
+            // both have 2MB; ensure whichever runs first deletes keepC right after succeeding!
+            let tree = try await scan(temp)
+            let store = CleanExclusionStore(fileURL: temp.url.appendingPathComponent("exclusions.json"))
+            let pathA = CoreTree.canonicalPath(copyA.path)
+            let pathDirB = CoreTree.canonicalPath(dirB.path)
+            let pathB = CoreTree.canonicalPath(copyB.path)
+            let pathC = CoreTree.canonicalPath(keepC.path)
+
+            var mutated: [String] = []
+            let onMutate: @MainActor (URL) throws -> Void = { url in
+                mutated.append(url.path)
+                try FileManager.default.removeItem(at: url)
+                // As soon as the first item (A or dirB) is removed, remove C externally before item 2 runs!
+                if FileManager.default.fileExists(atPath: pathC) {
+                    try FileManager.default.removeItem(atPath: pathC)
+                }
+            }
+            let trash = TrashService(
+                log: OperationLog(directory: temp.url.appendingPathComponent("logs")),
+                home: temp.canonicalPath,
+                recycle: { url in try onMutate(url) },
+                removePermanently: { url, _ in try onMutate(url) }
+            )
+            let model = CleanModel(exclusionStore: store, trashService: trash)
+            model.runningOwnersProvider = { [] }
+            model.updateFullDiskAccess(true)
+            model.analyze(tree: tree, applyDefaultChecks: false)
+            await waitUntil { model.phase == .ready && model.isPolicyReadyForSelection }
+            model.startDedupScan()
+            await waitUntil { model.dedupPhase == .ready }
+
+            let group = try #require(model.dedupReport?.groups.first)
+            #expect(group.entries.count == 3)
+            // User checks A in duplicates AND dirB in L1 caches; does NOT individually check B!
+            model.setDuplicateChecked(pathA, in: group, true)
+            model.setChecked(pathDirB, true)
+            #expect(!model.isDuplicateChecked(pathB))
+
+            model.beginReview()
+            #expect(model.reviewItems.count == 2)
+            let dirReview = try #require(model.reviewItems.first { $0.path == pathDirB })
+            #expect(!dirReview.duplicateEvidences.isEmpty)
+
+            await model.performTrash(permanent: permanent, forceStopRunning: false)
+            // Exactly ONE of {pathA, pathDirB} could proceed before C vanished; the other MUST survive!
+            #expect(mutated.count == 1)
+            let aAlive = FileManager.default.fileExists(atPath: pathA)
+            let bAlive = FileManager.default.fileExists(atPath: pathB)
+            #expect(aAlive || bAlive)
+        }
+    }
+
+    @Test func r4P2RetryReloadRecoversAfterWriteFailure() async throws {
+        let temp = try TemporaryTree()
+        try temp.file("Library/Caches/Alpha/blob.bin", bytes: 16_384)
+        let tree = try await scan(temp)
+        let store = CleanExclusionStore(fileURL: temp.url.appendingPathComponent("exclusions.json"))
+        let trash = TrashService(
+            log: OperationLog(directory: temp.url.appendingPathComponent("logs")),
+            home: temp.canonicalPath
+        )
+        let model = CleanModel(exclusionStore: store, trashService: trash)
+        model.runningOwnersProvider = { [] }
+        model.updateFullDiskAccess(true)
+        model.analyze(tree: tree, applyDefaultChecks: true)
+        await waitUntil { model.phase == .ready && model.isPolicyReadyForSelection }
+
+        // Force a write failure via an invalid relative exclusion path.
+        model.addExclusion(path: "relative-invalid-path")
+        await waitUntil { model.exclusionStoreError != nil && model.pendingPolicyMutations == 0 }
+        #expect(!model.isPolicyReadyForSelection)
+
+        // Clicking Retry (`loadExclusionsIfNeeded(forceReload: true)`) recovers cleanly to disk state.
+        await model.loadExclusionsIfNeeded(forceReload: true)
+        await waitUntil { model.isPolicyReadyForSelection }
+        #expect(model.exclusionStoreError == nil)
+        #expect(model.savedPolicyEpoch == model.policyEpoch)
+        #expect(model.reportPolicyEpoch == model.policyEpoch)
     }
 }

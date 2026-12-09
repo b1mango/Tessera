@@ -196,6 +196,9 @@ final class CleanModel {
     private(set) var savedPolicyEpoch: UInt64 = 0
     /// The `savedPolicyEpoch` of the snapshot that produced the currently displayed `report`.
     private(set) var reportPolicyEpoch: UInt64 = 0
+    /// Monotonic commit revision returned by `CleanExclusionStore` actor so out-of-order
+    /// MainActor continuations can never overwrite a newer committed snapshot with an older one.
+    @ObservationIgnored private var lastAppliedStoreRevision: UInt64 = 0
     /// Tracks the active `SpaceModel.locationGeneration` so location switches or
     /// ejected external volumes immediately invalidate stale reports and review sheets.
     @ObservationIgnored private var activeLocationGeneration: UInt64 = 0
@@ -333,10 +336,27 @@ final class CleanModel {
     func loadExclusionsIfNeeded(forceReload: Bool = false) async {
         guard forceReload || !loadedExclusions else { return }
         do {
-            let loaded = try await exclusionStore.snapshot()
-            exclusions = loaded
+            let committed = try await exclusionStore.loadCommitted()
+            if committed.revision >= lastAppliedStoreRevision {
+                lastAppliedStoreRevision = committed.revision
+                exclusions = committed.snapshot
+            }
             exclusionStoreError = nil
             loadedExclusions = true
+            // When recovering via explicit retry after a failed write (once no writes are
+            // still pending), resynchronize policy epochs to the persisted disk state and
+            // re-analyze so cleanup unlocks cleanly against the real whitelist.
+            if forceReload && pendingPolicyMutations == 0 {
+                policyEpoch &+= 1
+                savedPolicyEpoch = policyEpoch
+                checkedPaths = checkedPaths.filter { !exclusions.intersects($0) }
+                checkedDuplicatePaths = checkedDuplicatePaths.filter { !exclusions.intersects($0) }
+                if let tree = lastTree, !tree.isSynthetic {
+                    analyze(tree: tree, isCachedPreview: lastTreeIsFromCache, applyDefaultChecks: false)
+                } else {
+                    reportPolicyEpoch = policyEpoch
+                }
+            }
         } catch {
             exclusionStoreError = error.localizedDescription
             loadedExclusions = false
@@ -570,7 +590,6 @@ final class CleanModel {
         let gen = analysisGeneration
         let epoch = fdaEpoch
         let locGen = activeLocationGeneration
-        let polEpoch = policyEpoch
         let hasFDA = fullDiskAccess == true
         let installed = installedAppsProvider?() ?? []
         let orphans = orphansProvider?() ?? []
@@ -756,6 +775,7 @@ final class CleanModel {
         dedupSummary = nil
         dedupReport = nil
         checkedDuplicatePaths.removeAll()
+        dedupPhase = .running(.initialRunning)
 
         dedupTask = Task {
             while !Task.isCancelled,
@@ -897,13 +917,12 @@ final class CleanModel {
         pendingPolicyMutations += 1
         invalidateOpenReview()
         cancelDedupScan(resetReport: true)
-        let epoch = policyEpoch
         Task {
             do {
-                let saved = try await exclusionStore.addPaths(rawPaths)
-                self.finishPolicyMutation(saved: saved, error: nil, policyEpoch: epoch)
+                let committed = try await exclusionStore.commitAddPaths(rawPaths)
+                self.finishPolicyMutation(committed: committed, error: nil)
             } catch {
-                self.finishPolicyMutation(saved: nil, error: error, policyEpoch: epoch)
+                self.finishPolicyMutation(committed: nil, error: error)
             }
         }
     }
@@ -913,13 +932,12 @@ final class CleanModel {
         pendingPolicyMutations += 1
         invalidateOpenReview()
         cancelDedupScan(resetReport: true)
-        let epoch = policyEpoch
         Task {
             do {
-                let saved = try await exclusionStore.removePath(rawPath)
-                self.finishPolicyMutation(saved: saved, error: nil, policyEpoch: epoch)
+                let committed = try await exclusionStore.commitRemovePath(rawPath)
+                self.finishPolicyMutation(committed: committed, error: nil)
             } catch {
-                self.finishPolicyMutation(saved: nil, error: error, policyEpoch: epoch)
+                self.finishPolicyMutation(committed: nil, error: error)
             }
         }
     }
@@ -929,36 +947,42 @@ final class CleanModel {
         pendingPolicyMutations += 1
         invalidateOpenReview()
         cancelDedupScan(resetReport: true)
-        let epoch = policyEpoch
         Task {
             do {
-                let saved = try await exclusionStore.updatePreferences(mutate)
-                self.finishPolicyMutation(saved: saved, error: nil, policyEpoch: epoch)
+                let committed = try await exclusionStore.commitUpdatePreferences(mutate)
+                self.finishPolicyMutation(committed: committed, error: nil)
             } catch {
-                self.finishPolicyMutation(saved: nil, error: error, policyEpoch: epoch)
+                self.finishPolicyMutation(committed: nil, error: error)
             }
         }
     }
 
-    private func finishPolicyMutation(saved: CleanExclusionStore.Snapshot?, error: Error?, policyEpoch: UInt64) {
+    private func finishPolicyMutation(committed: CleanExclusionStore.CommittedSnapshot?, error: Error?) {
         pendingPolicyMutations = max(0, pendingPolicyMutations - 1)
         if let error {
             self.exclusionStoreError = error.localizedDescription
             self.invalidateOpenReview()
             return
         }
-        guard let saved else { return }
-        self.exclusions = saved
-        self.savedPolicyEpoch = max(self.savedPolicyEpoch, policyEpoch)
+        guard let committed else { return }
+        // Only apply snapshots monotonically by actor commit revision so out-of-order
+        // MainActor continuations can never revert to an older snapshot.
+        if committed.revision >= self.lastAppliedStoreRevision {
+            self.lastAppliedStoreRevision = committed.revision
+            self.exclusions = committed.snapshot
+        }
         self.exclusionStoreError = nil
         self.loadedExclusions = true
-        self.checkedPaths = self.checkedPaths.filter { !saved.intersects($0) }
-        self.checkedDuplicatePaths = self.checkedDuplicatePaths.filter { !saved.intersects($0) }
-        if self.policyEpoch == policyEpoch && self.pendingPolicyMutations == 0 {
+        self.checkedPaths = self.checkedPaths.filter { !self.exclusions.intersects($0) }
+        self.checkedDuplicatePaths = self.checkedDuplicatePaths.filter { !self.exclusions.intersects($0) }
+        // Only advance `savedPolicyEpoch` and trigger re-analysis once ALL queued mutations
+        // have settled, ensuring the published snapshot matches the latest committed state.
+        if self.pendingPolicyMutations == 0 {
+            self.savedPolicyEpoch = self.policyEpoch
             if let tree = self.lastTree, !tree.isSynthetic {
                 self.analyze(tree: tree, isCachedPreview: self.lastTreeIsFromCache, applyDefaultChecks: false)
             } else {
-                self.reportPolicyEpoch = policyEpoch
+                self.reportPolicyEpoch = self.policyEpoch
             }
         }
     }
@@ -1064,21 +1088,19 @@ final class CleanModel {
                         && !auditPaths.contains(where: { ProtectedLocations.isSameOrInside(entry.file.path, $0) })
                 }
 
-                // When the user checked a duplicate entry that is absorbed into a selected
-                // audit directory, that directory MUST inherit the duplicate-group safety
-                // check (target + outside retained copies); if no retained copy exists,
-                // drop the conflicting audit directory too.
-                let checkedAndCovered = coveredByAudit.filter { checkedDuplicatePaths.contains($0.file.path) }
-                if !checkedAndCovered.isEmpty {
+                // Bind duplicate-group retained protection to EVERY covered group member
+                // (even when that specific member was not individually checked in the
+                // duplicate list, e.g. 3-copy group where A is checked, B sits inside a
+                // selected audit directory, and C is the sole outside retained copy).
+                if !coveredByAudit.isEmpty && (groupCheckedByUser || retained.isEmpty) {
                     if retained.isEmpty {
-                        for entry in checkedAndCovered {
-                            auditFrozen.removeAll { ProtectedLocations.isSameOrInside(entry.file.path, $0.path) }
-                            auditPaths.removeAll { ProtectedLocations.isSameOrInside(entry.file.path, $0) }
-                        }
+                        let keepPath = group.entries[group.recommendedKeepIndex].file.path
+                        auditFrozen.removeAll { ProtectedLocations.isSameOrInside(keepPath, $0.path) }
+                        auditPaths.removeAll { ProtectedLocations.isSameOrInside(keepPath, $0) }
                         continue
                     }
                     let retainedExpectations = retained.map(DuplicateFileExpectation.init(entry:))
-                    for entry in checkedAndCovered {
+                    for entry in coveredByAudit {
                         if let coveringAuditPath = auditPaths.first(where: {
                             ProtectedLocations.isSameOrInside(entry.file.path, $0)
                         }) {
