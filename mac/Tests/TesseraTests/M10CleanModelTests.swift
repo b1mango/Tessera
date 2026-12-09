@@ -920,4 +920,68 @@ struct M10CleanModelTests {
             #expect(model.exclusionStoreError == nil)
         }
     }
+
+    // MARK: - Round 6 Final Gate Regression Test
+
+    @Test func r6P0TwoDuplicateGroupsInSameDirectoryPairBothBindRetainedEvidence() async throws {
+        // Directories A and B each contain two distinct duplicate files `x` and `y` (2 groups).
+        // Pass 1 drops dir A; Pass 2 MUST bind retained evidence for BOTH `x` and `y` onto dir B.
+        // Removing ONLY the second group's retained copy (`A/y`) while `A/x` stays intact MUST
+        // block deleting dir B in both Trash and permanent-delete modes!
+        for permanent in [false, true] {
+            let temp = try TemporaryTree()
+            let payloadX = Data((0..<(2 << 20)).map { UInt8(($0 &* 41) & 0xFF) })
+            let payloadY = Data((0..<(2 << 20)).map { UInt8(($0 &* 53) & 0xFF) })
+            let dirA = temp.url.appendingPathComponent("Library/Caches/PairA")
+            let dirB = temp.url.appendingPathComponent("Library/Caches/PairB")
+            try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+            try payloadX.write(to: dirA.appendingPathComponent("x.bin"))
+            try payloadX.write(to: dirB.appendingPathComponent("x.bin"))
+            try payloadY.write(to: dirA.appendingPathComponent("y.bin"))
+            try payloadY.write(to: dirB.appendingPathComponent("y.bin"))
+
+            let tree = try await scan(temp)
+            let store = CleanExclusionStore(fileURL: temp.url.appendingPathComponent("exclusions.json"))
+            var mutated: [String] = []
+            let trash = TrashService(
+                log: OperationLog(directory: temp.url.appendingPathComponent("logs")),
+                home: temp.canonicalPath,
+                recycle: { url in
+                    mutated.append(url.path)
+                    try FileManager.default.removeItem(at: url)
+                },
+                removePermanently: { url, _ in
+                    mutated.append(url.path)
+                    try FileManager.default.removeItem(at: url)
+                }
+            )
+            let model = CleanModel(exclusionStore: store, trashService: trash)
+            model.runningOwnersProvider = { [] }
+            model.updateFullDiskAccess(true)
+            model.analyze(tree: tree, applyDefaultChecks: true)
+            await waitUntil { model.phase == .ready && model.isPolicyReadyForSelection }
+            model.startDedupScan()
+            await waitUntil { model.dedupPhase == .ready }
+
+            let groups = try #require(model.dedupReport?.groups)
+            #expect(groups.count == 2)
+            #expect(model.checkedDuplicatePaths.isEmpty)
+
+            model.beginReview()
+            #expect(model.reviewItems.count == 1)
+            let remainingDir = try #require(model.reviewItems.first)
+            // Must inherit evidences for BOTH duplicate groups (x and y).
+            #expect(remainingDir.duplicateEvidences.count == 2)
+
+            // Remove ONLY the second group's retained copy outside `remainingDir`, leaving the first intact.
+            let secondRetained = try #require(remainingDir.duplicateEvidences.last?.retainedCopies.first?.path)
+            let secondTarget = try #require(remainingDir.duplicateEvidences.last?.target.path)
+            try FileManager.default.removeItem(atPath: secondRetained)
+
+            await model.performTrash(permanent: permanent, forceStopRunning: false)
+            #expect(mutated.isEmpty)
+            #expect(FileManager.default.fileExists(atPath: secondTarget))
+        }
+    }
 }
