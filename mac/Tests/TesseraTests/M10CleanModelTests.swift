@@ -822,4 +822,102 @@ struct M10CleanModelTests {
         #expect(model.savedPolicyEpoch == model.policyEpoch)
         #expect(model.reportPolicyEpoch == model.policyEpoch)
     }
+
+    // MARK: - Round 5 Final Gate Regression Tests
+
+    @Test func r5P0TwoAuditDirsCoveringDuplicatePairBindRetainedEvidenceAfterDroppingKeepDir() async throws {
+        // User checks ONLY two L1 audit directories A and B that hold the two copies of a
+        // duplicate pair. `beginReview` drops dir A (preserving its copy) AND binds dir A's
+        // copy as retained evidence onto dir B. If copy A disappears before execution, dir B
+        // MUST be skipped in both Trash and permanent-delete modes!
+        for permanent in [false, true] {
+            let temp = try TemporaryTree()
+            let payload = Data((0..<(2 << 20)).map { UInt8(($0 &* 37) & 0xFF) })
+            let dirA = temp.url.appendingPathComponent("Library/Caches/DirA")
+            let dirB = temp.url.appendingPathComponent("Library/Caches/DirB")
+            let copyA = dirA.appendingPathComponent("same.bin")
+            let copyB = dirB.appendingPathComponent("same.bin")
+            try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+            try payload.write(to: copyA)
+            try payload.write(to: copyB)
+
+            let tree = try await scan(temp)
+            let store = CleanExclusionStore(fileURL: temp.url.appendingPathComponent("exclusions.json"))
+            var mutated: [String] = []
+            let trash = TrashService(
+                log: OperationLog(directory: temp.url.appendingPathComponent("logs")),
+                home: temp.canonicalPath,
+                recycle: { url in
+                    mutated.append(url.path)
+                    try FileManager.default.removeItem(at: url)
+                },
+                removePermanently: { url, _ in
+                    mutated.append(url.path)
+                    try FileManager.default.removeItem(at: url)
+                }
+            )
+            let model = CleanModel(exclusionStore: store, trashService: trash)
+            model.runningOwnersProvider = { [] }
+            model.updateFullDiskAccess(true)
+            model.analyze(tree: tree, applyDefaultChecks: true)
+            await waitUntil { model.phase == .ready && model.isPolicyReadyForSelection }
+            model.startDedupScan()
+            await waitUntil { model.dedupPhase == .ready }
+
+            let group = try #require(model.dedupReport?.groups.first)
+            #expect(group.entries.count == 2)
+            let keepEntryPath = group.entries[group.recommendedKeepIndex].file.path
+            let otherEntryPath = group.entries[group.recommendedKeepIndex == 0 ? 1 : 0].file.path
+
+            // Both L1 directories are checked; neither duplicate checkbox is checked.
+            #expect(model.checkedDuplicatePaths.isEmpty)
+            model.beginReview()
+            #expect(model.reviewItems.count == 1)
+            let remainingDirItem = try #require(model.reviewItems.first)
+            #expect(ProtectedLocations.isSameOrInside(otherEntryPath, remainingDirItem.path))
+            #expect(!remainingDirItem.duplicateEvidences.isEmpty)
+
+            // Now the retained copy inside the dropped directory disappears before execution.
+            try FileManager.default.removeItem(atPath: keepEntryPath)
+            await model.performTrash(permanent: permanent, forceStopRunning: false)
+            #expect(mutated.isEmpty)
+            #expect(FileManager.default.fileExists(atPath: otherEntryPath))
+        }
+    }
+
+    @Test func r5P1ConcurrentFailedAndSucceededPolicyMutationsStayLockedInBothOrders() async throws {
+        for failFirst in [true, false] {
+            let temp = try TemporaryTree()
+            try temp.file("Library/Caches/Alpha/blob.bin", bytes: 16_384)
+            let tree = try await scan(temp)
+            let store = CleanExclusionStore(fileURL: temp.url.appendingPathComponent("exclusions.json"))
+            let trash = TrashService(
+                log: OperationLog(directory: temp.url.appendingPathComponent("logs")),
+                home: temp.canonicalPath
+            )
+            let model = CleanModel(exclusionStore: store, trashService: trash)
+            model.runningOwnersProvider = { [] }
+            model.updateFullDiskAccess(true)
+            model.analyze(tree: tree, applyDefaultChecks: true)
+            await waitUntil { model.phase == .ready && model.isPolicyReadyForSelection }
+
+            if failFirst {
+                model.addExclusion(path: "relative-invalid-path")
+                model.updatePreferences { $0.buildDormantDays = 30 }
+            } else {
+                model.updatePreferences { $0.buildDormantDays = 30 }
+                model.addExclusion(path: "relative-invalid-path")
+            }
+            await waitUntil { model.pendingPolicyMutations == 0 }
+            #expect(model.exclusionStoreError != nil)
+            #expect(!model.isPolicyReadyForSelection)
+            #expect(!model.canExecuteCleanup)
+
+            // Explicit retry recovers cleanly.
+            await model.loadExclusionsIfNeeded(forceReload: true)
+            await waitUntil { model.isPolicyReadyForSelection }
+            #expect(model.exclusionStoreError == nil)
+        }
+    }
 }

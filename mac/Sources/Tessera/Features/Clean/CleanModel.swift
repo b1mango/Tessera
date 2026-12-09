@@ -971,10 +971,15 @@ final class CleanModel {
             self.lastAppliedStoreRevision = committed.revision
             self.exclusions = committed.snapshot
         }
-        self.exclusionStoreError = nil
         self.loadedExclusions = true
         self.checkedPaths = self.checkedPaths.filter { !self.exclusions.intersects($0) }
         self.checkedDuplicatePaths = self.checkedDuplicatePaths.filter { !self.exclusions.intersects($0) }
+        // If any concurrent mutation in the batch failed, preserve the fail-closed lock
+        // until the user explicitly retries via `loadExclusionsIfNeeded(forceReload: true)`.
+        guard self.exclusionStoreError == nil else {
+            self.invalidateOpenReview()
+            return
+        }
         // Only advance `savedPolicyEpoch` and trigger re-analysis once ALL queued mutations
         // have settled, ensuring the published snapshot matches the latest committed state.
         if self.pendingPolicyMutations == 0 {
@@ -1065,42 +1070,56 @@ final class CleanModel {
         if let groups = dedupReport?.groups {
             for group in groups {
                 let groupCheckedByUser = group.entries.contains { checkedDuplicatePaths.contains($0.file.path) }
-                let allCoveredByAudit = group.entries.allSatisfy { entry in
-                    auditPaths.contains(where: { ProtectedLocations.isSameOrInside(entry.file.path, $0) })
-                }
-                if groupCheckedByUser && allCoveredByAudit {
-                    let keepPath = group.entries[group.recommendedKeepIndex].file.path
-                    auditFrozen.removeAll { ProtectedLocations.isSameOrInside(keepPath, $0.path) }
-                    auditPaths.removeAll { ProtectedLocations.isSameOrInside(keepPath, $0) }
+                let keepPath = group.entries[group.recommendedKeepIndex].file.path
+
+                func partitionGroup() -> (
+                    covered: [DedupAuditReport.Entry],
+                    standalone: [DedupAuditReport.Entry],
+                    retained: [DedupAuditReport.Entry]
+                ) {
+                    let covered = group.entries.filter { entry in
+                        auditPaths.contains(where: { ProtectedLocations.isSameOrInside(entry.file.path, $0) })
+                    }
+                    let standalone = group.entries.filter { entry in
+                        checkedDuplicatePaths.contains(entry.file.path)
+                            && !exclusions.intersects(entry.file.path)
+                            && !auditPaths.contains(where: { ProtectedLocations.isSameOrInside(entry.file.path, $0) })
+                            && CleanAuditService.runningOwnerName(forCachePath: entry.file.path, snapshot: liveOwners)
+                                == nil
+                    }
+                    let retained = group.entries.filter { entry in
+                        !checkedDuplicatePaths.contains(entry.file.path)
+                            && !auditPaths.contains(where: { ProtectedLocations.isSameOrInside(entry.file.path, $0) })
+                    }
+                    return (covered, standalone, retained)
                 }
 
-                let coveredByAudit = group.entries.filter { entry in
-                    auditPaths.contains(where: { ProtectedLocations.isSameOrInside(entry.file.path, $0) })
-                }
-                let selectedStandalone = group.entries.filter { entry in
-                    checkedDuplicatePaths.contains(entry.file.path)
-                        && !exclusions.intersects(entry.file.path)
-                        && !auditPaths.contains(where: { ProtectedLocations.isSameOrInside(entry.file.path, $0) })
-                        && CleanAuditService.runningOwnerName(forCachePath: entry.file.path, snapshot: liveOwners) == nil
-                }
-                let retained = group.entries.filter { entry in
-                    !checkedDuplicatePaths.contains(entry.file.path)
-                        && !auditPaths.contains(where: { ProtectedLocations.isSameOrInside(entry.file.path, $0) })
+                var parts = partitionGroup()
+                var droppedAuditToPreserveKeep = false
+                if parts.retained.isEmpty && (!parts.covered.isEmpty || groupCheckedByUser) {
+                    // Remove any audit directory covering the recommended original so >= 1 copy
+                    // stays outside the batch, then RECOMPUTE `covered`/`retained` so every
+                    // remaining directory still in the plan inherits live retained protection!
+                    let beforeCount = auditFrozen.count
+                    auditFrozen.removeAll { ProtectedLocations.isSameOrInside(keepPath, $0.path) }
+                    auditPaths.removeAll { ProtectedLocations.isSameOrInside(keepPath, $0) }
+                    droppedAuditToPreserveKeep = (auditFrozen.count != beforeCount)
+                    parts = partitionGroup()
                 }
 
                 // Bind duplicate-group retained protection to EVERY covered group member
-                // (even when that specific member was not individually checked in the
-                // duplicate list, e.g. 3-copy group where A is checked, B sits inside a
-                // selected audit directory, and C is the sole outside retained copy).
-                if !coveredByAudit.isEmpty && (groupCheckedByUser || retained.isEmpty) {
-                    if retained.isEmpty {
-                        let keepPath = group.entries[group.recommendedKeepIndex].file.path
-                        auditFrozen.removeAll { ProtectedLocations.isSameOrInside(keepPath, $0.path) }
-                        auditPaths.removeAll { ProtectedLocations.isSameOrInside(keepPath, $0) }
+                // whenever this group was touched by duplicate selection OR had a covering
+                // directory removed to preserve its retained original.
+                if !parts.covered.isEmpty && (groupCheckedByUser || droppedAuditToPreserveKeep || parts.retained.isEmpty) {
+                    guard !parts.retained.isEmpty else {
+                        for entry in parts.covered {
+                            auditFrozen.removeAll { ProtectedLocations.isSameOrInside(entry.file.path, $0.path) }
+                            auditPaths.removeAll { ProtectedLocations.isSameOrInside(entry.file.path, $0) }
+                        }
                         continue
                     }
-                    let retainedExpectations = retained.map(DuplicateFileExpectation.init(entry:))
-                    for entry in coveredByAudit {
+                    let retainedExpectations = parts.retained.map(DuplicateFileExpectation.init(entry:))
+                    for entry in parts.covered {
                         if let coveringAuditPath = auditPaths.first(where: {
                             ProtectedLocations.isSameOrInside(entry.file.path, $0)
                         }) {
@@ -1115,9 +1134,9 @@ final class CleanModel {
                     }
                 }
 
-                guard !selectedStandalone.isEmpty, !retained.isEmpty else { continue }
-                let retainedExpectations = retained.map(DuplicateFileExpectation.init(entry:))
-                for entry in selectedStandalone {
+                guard !parts.standalone.isEmpty, !parts.retained.isEmpty else { continue }
+                let retainedExpectations = parts.retained.map(DuplicateFileExpectation.init(entry:))
+                for entry in parts.standalone {
                     let url = URL(fileURLWithPath: entry.file.path)
                     let evidence = DuplicateExecutionEvidence(
                         groupDigest: group.digest,
