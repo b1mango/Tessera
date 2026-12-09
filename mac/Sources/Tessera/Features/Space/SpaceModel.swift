@@ -833,9 +833,10 @@ final class SpaceModel {
         let workGen = workGeneration
         let locGen = locationGeneration
         Task {
+            let clearEpoch = await ScanCacheCoordinator.shared.currentClearEpoch()
             if persist, let rootPath, self.workGeneration == workGen {
                 _ = await ScanCacheCoordinator.shared.saveIfLatest(
-                    tree: tree, rootPath: rootPath, generation: saveGen)
+                    tree: tree, rootPath: rootPath, generation: saveGen, expectedClearEpoch: clearEpoch)
             }
             let result = await Task.detached(priority: .utility) { () -> ([CoreSuggestion], Int) in
                 (tree.suggestions(), tree.noPermissionCount())
@@ -883,9 +884,10 @@ final class SpaceModel {
         cacheSaveGeneration &+= 1
         let saveGen = cacheSaveGeneration
         Task {
+            let clearEpoch = await ScanCacheCoordinator.shared.currentClearEpoch()
             if let rootPath, self.workGeneration == workGen {
                 _ = await ScanCacheCoordinator.shared.saveIfLatest(
-                    tree: next, rootPath: rootPath, generation: saveGen)
+                    tree: next, rootPath: rootPath, generation: saveGen, expectedClearEpoch: clearEpoch)
             }
             let result = await Task.detached(priority: .utility) { () -> ([CoreSuggestion], Int) in
                 (next.suggestions(), next.noPermissionCount())

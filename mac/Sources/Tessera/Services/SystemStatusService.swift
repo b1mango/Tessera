@@ -336,8 +336,20 @@ actor ScanCacheCoordinator {
     private var latestGeneration: [String: UInt64] = [:]
     private var clearEpoch: UInt64 = 0
 
+    func currentClearEpoch() -> UInt64 {
+        clearEpoch
+    }
+
     @discardableResult
-    func saveIfLatest(tree: CoreTree, rootPath: String, generation: UInt64) -> Bool {
+    func saveIfLatest(
+        tree: CoreTree,
+        rootPath: String,
+        generation: UInt64,
+        expectedClearEpoch: UInt64? = nil
+    ) -> Bool {
+        if let expectedClearEpoch, expectedClearEpoch != clearEpoch {
+            return false
+        }
         let key = CoreTree.canonicalPath(rootPath)
         if let current = latestGeneration[key], generation < current {
             return false
@@ -382,14 +394,13 @@ actor ScanCacheCoordinator {
 
     /// Serialized, symlink-safe removal of Tessera-managed regular `.tscache` files only.
     func clearAll(in directory: URL = ScanCache.directory) throws -> Int {
-        clearEpoch &+= 1
-        // Advance every tracked key so any older save cannot win after a clear.
-        for key in latestGeneration.keys {
-            latestGeneration[key] = (latestGeneration[key] ?? 0) &+ 1_000_000
-        }
         let dirFD = SystemStatusService.openNoFollow(path: directory.path, expectDirectory: true)
         if dirFD < 0 {
-            if errno == ENOENT { return 0 }
+            if errno == ENOENT {
+                clearEpoch &+= 1
+                latestGeneration.removeAll()
+                return 0
+            }
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         guard let dir = fdopendir(dirFD) else {
@@ -423,6 +434,10 @@ actor ScanCacheCoordinator {
             }
             removed += 1
         }
+        // Only invalidate prior generations after the clear itself succeeds, and reset
+        // tracked generations cleanly so future scans save normally.
+        clearEpoch &+= 1
+        latestGeneration.removeAll()
         return removed
     }
 }

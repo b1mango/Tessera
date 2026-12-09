@@ -408,4 +408,181 @@ struct M10CleanModelTests {
         #expect(model.report?.l1.count == 1)
         #expect(model.phase == .ready)
     }
+
+    // MARK: - Round 2 Exact Race-Window Regression Tests
+
+    @Test func r2P0MidBatchRetainedRemovalAndPermanentAtomicVersionRollback() async throws {
+        // Part A: Mid-batch mutation during item 1's deletion callback must block item 2 (duplicate copy).
+        for permanent in [false, true] {
+            let temp = try TemporaryTree()
+            try temp.file("Library/Caches/BatchFirst/a.bin", bytes: 4 << 20)
+            let payload = Data((0..<(2 << 20)).map { UInt8(($0 &* 17) & 0xFF) })
+            let keepURL = temp.url.appendingPathComponent("docs/keep.bin")
+            let copyURL = temp.url.appendingPathComponent("Downloads/copy.bin")
+            try FileManager.default.createDirectory(at: keepURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: copyURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try payload.write(to: keepURL)
+            try payload.write(to: copyURL)
+
+            let tree = try await scan(temp)
+            let store = CleanExclusionStore(fileURL: temp.url.appendingPathComponent("exclusions.json"))
+            let keepCanonical = CoreTree.canonicalPath(keepURL.path)
+            let copyCanonical = CoreTree.canonicalPath(copyURL.path)
+            var mutated: [String] = []
+            let onMutate: @MainActor (URL) throws -> Void = { url in
+                mutated.append(url.path)
+                try FileManager.default.removeItem(at: url)
+                // Simulate external deletion of the retained original RIGHT AFTER item 1 succeeds,
+                // BEFORE item 2 (copyURL) gets its turn inside the same TrashService batch!
+                if url.path != copyCanonical, FileManager.default.fileExists(atPath: keepCanonical) {
+                    try FileManager.default.removeItem(atPath: keepCanonical)
+                }
+            }
+            let trash = TrashService(
+                log: OperationLog(directory: temp.url.appendingPathComponent("logs")),
+                home: temp.canonicalPath,
+                recycle: { url in try onMutate(url) },
+                removePermanently: { url, _ in try onMutate(url) }
+            )
+            let model = CleanModel(exclusionStore: store, trashService: trash)
+            model.runningOwnersProvider = { [] }
+            model.updateFullDiskAccess(true)
+            model.analyze(tree: tree, applyDefaultChecks: true)
+            await waitUntil { model.phase == .ready && model.isPolicyReadyForSelection }
+            model.startDedupScan()
+            await waitUntil { model.dedupPhase == .ready }
+            model.checkRecommendedDuplicates()
+            model.beginReview()
+            #expect(model.reviewItems.count == 2)
+
+            await model.performTrash(permanent: permanent, forceStopRunning: false)
+            // Item 1 (4MB cache) succeeded; item 2 (2MB duplicate) MUST have been blocked mid-batch!
+            #expect(!mutated.contains(copyCanonical))
+            #expect(FileManager.default.fileExists(atPath: copyCanonical))
+        }
+
+        // Part B: Direct atomic permanent deletion rolls back when file is rewritten in-place with same inode.
+        let temp = try TemporaryTree()
+        let file = try temp.file("target.bin", bytes: 4096)
+        let canonical = CoreTree.canonicalPath(file.path)
+        let id = try #require(FileIdentity.capture(atPath: canonical))
+        let st = try #require(LibraryScanPaths.metadata(canonical))
+        let staleVersion = FileContentVersion(
+            logicalSize: UInt64(st.st_size),
+            mtimeSeconds: Int64(st.st_mtimespec.tv_sec),
+            mtimeNanoseconds: UInt32(st.st_mtimespec.tv_nsec)
+        )
+        // Rewrite file in-place (preserving inode, changing size).
+        let fh = try FileHandle(forWritingTo: URL(fileURLWithPath: canonical))
+        try fh.truncate(atOffset: 0)
+        try fh.write(contentsOf: Data("new-unique-data".utf8))
+        try fh.close()
+
+        await #expect(throws: TrashRejection.identityChanged) {
+            try await TrashService.removeItemPermanentlyVerified(
+                URL(fileURLWithPath: canonical), expected: id, expectedVersion: staleVersion)
+        }
+        #expect((try? Data(contentsOf: URL(fileURLWithPath: canonical))) == Data("new-unique-data".utf8))
+    }
+
+    @Test func r2P0PolicyMutationWindowAndCachedToLiveWindowBlockReview() async throws {
+        let temp = try TemporaryTree()
+        try temp.file("Library/Caches/Alpha/blob.bin", bytes: 16_384)
+        let tree = try await scan(temp)
+        let store = CleanExclusionStore(fileURL: temp.url.appendingPathComponent("exclusions.json"))
+        let trash = TrashService(
+            log: OperationLog(directory: temp.url.appendingPathComponent("logs")),
+            home: temp.canonicalPath
+        )
+        let model = CleanModel(exclusionStore: store, trashService: trash)
+        model.runningOwnersProvider = { [] }
+        // Before initial policy load finishes, fail closed.
+        #expect(!model.loadedExclusions)
+        #expect(!model.isPolicyReadyForSelection)
+
+        model.updateFullDiskAccess(true)
+        // Cached preview first:
+        model.analyze(tree: tree, isCachedPreview: true, applyDefaultChecks: true)
+        await waitUntil { model.phase == .ready }
+        #expect(model.isShowingCachedPreview)
+
+        // Immediately start live analysis while old cached report is still displayed:
+        // `isShowingCachedPreview` MUST stay true until the live result replaces `report`.
+        model.analyze(tree: tree, isCachedPreview: false, applyDefaultChecks: true)
+        #expect(model.isShowingCachedPreview)
+        #expect(!model.canExecuteCleanup)
+        model.beginReview()
+        #expect(model.reviewPhase == nil)
+        await waitUntil { !model.isShowingCachedPreview && model.totalCheckedCount == 1 }
+
+        // Mutate preferences: synchronously locks review until save + re-analysis completes.
+        model.updatePreferences { $0.buildDormantDays = 30 }
+        #expect(model.pendingPolicyMutations > 0)
+        #expect(!model.isPolicyReadyForSelection)
+        #expect(!model.canExecuteCleanup)
+        model.beginReview()
+        #expect(model.reviewPhase == nil)
+        await waitUntil { model.pendingPolicyMutations == 0 && model.reportPolicyEpoch == model.policyEpoch }
+        #expect(model.isPolicyReadyForSelection)
+    }
+
+    @Test func r2P1ScanCacheClearAllowsSubsequentSaves() async throws {
+        let temp = try TemporaryTree()
+        try temp.file("a.txt", bytes: 4096)
+        let tree = try await scan(temp)
+        let cacheDir = URL(fileURLWithPath: temp.canonicalPath + "/cache")
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+
+        let epochBefore = await ScanCacheCoordinator.shared.currentClearEpoch()
+        _ = await ScanCacheCoordinator.shared.saveIfLatest(
+            tree: tree, rootPath: temp.canonicalPath, generation: 1, expectedClearEpoch: epochBefore)
+        _ = try await ScanCacheCoordinator.shared.clearAll(in: cacheDir)
+        let epochAfter = await ScanCacheCoordinator.shared.currentClearEpoch()
+        #expect(epochAfter != epochBefore)
+
+        // Stale save from before clear is dropped, while a fresh scan at epochAfter succeeds.
+        let staleSaved = await ScanCacheCoordinator.shared.saveIfLatest(
+            tree: tree, rootPath: temp.canonicalPath, generation: 2, expectedClearEpoch: epochBefore)
+        #expect(!staleSaved)
+        let freshSaved = await ScanCacheCoordinator.shared.saveIfLatest(
+            tree: tree, rootPath: temp.canonicalPath, generation: 1, expectedClearEpoch: epochAfter)
+        #expect(freshSaved)
+    }
+
+    @Test func r2P1FdaRevokeClearsFinishedTrashSummaryOnOrdinaryFolder() async throws {
+        let temp = try TemporaryTree()
+        try temp.file("project/Cargo.toml", bytes: 128)
+        let artifact = try temp.file("project/target/app.o", bytes: 16_384)
+        let staleDate = Date(timeIntervalSinceNow: -30 * 86400)
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: artifact.path)
+        try FileManager.default.setAttributes(
+            [.modificationDate: staleDate], ofItemAtPath: artifact.deletingLastPathComponent().path)
+        try temp.file(".Trash/old.txt", bytes: 8192)
+
+        let tree = try await scan(temp)
+        let store = CleanExclusionStore(fileURL: temp.url.appendingPathComponent("exclusions.json"))
+        let trash = TrashService(
+            log: OperationLog(directory: temp.url.appendingPathComponent("logs")),
+            home: temp.canonicalPath,
+            recycle: { url in try FileManager.default.removeItem(at: url) }
+        )
+        let model = CleanModel(exclusionStore: store, trashService: trash)
+        model.runningOwnersProvider = { [] }
+        model.updateFullDiskAccess(true)
+        model.analyze(tree: tree, applyDefaultChecks: true)
+        await waitUntil { model.phase == .ready && model.totalCheckedCount == 1 }
+        model.beginReview()
+        await model.performTrash(permanent: false, forceStopRunning: false)
+        if case .finished(_, _, let summaryBefore) = model.reviewPhase {
+            #expect(summaryBefore != nil)
+        } else {
+            Issue.record("Expected finished review phase with Trash summary before FDA revoke")
+        }
+
+        // Revoking FDA MUST scrub `trashSummary` even when all finished items were ordinary paths.
+        model.updateFullDiskAccess(false)
+        if case .finished(_, _, let summaryAfter) = model.reviewPhase {
+            #expect(summaryAfter == nil)
+        }
+    }
 }

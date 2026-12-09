@@ -85,6 +85,14 @@ struct FileIdentity: Equatable, Sendable {
     }
 }
 
+/// Frozen regular-file size and nanosecond mtime used to detect in-place content
+/// rewrites even when POSIX `(dev, ino)` remains unchanged.
+struct FileContentVersion: Equatable, Sendable {
+    var logicalSize: UInt64
+    var mtimeSeconds: Int64
+    var mtimeNanoseconds: UInt32
+}
+
 /// One application, file or folder to move to the Trash or permanently delete.
 struct TrashTarget: Sendable, Equatable {
     var url: URL
@@ -93,19 +101,24 @@ struct TrashTarget: Sendable, Equatable {
     var bytes: UInt64
     /// Captured when marked or frozen for review; verified right before deletion.
     var expectedIdentity: FileIdentity?
+    /// Optional content version verified right before deletion (and after atomic
+    /// staging during permanent deletion, rolling back on mismatch).
+    var expectedVersion: FileContentVersion?
 
     init(
         url: URL,
         name: String,
         bundleID: String = "",
         bytes: UInt64 = 0,
-        expectedIdentity: FileIdentity? = nil
+        expectedIdentity: FileIdentity? = nil,
+        expectedVersion: FileContentVersion? = nil
     ) {
         self.url = url
         self.name = name
         self.bundleID = bundleID
         self.bytes = bytes
         self.expectedIdentity = expectedIdentity
+        self.expectedVersion = expectedVersion
     }
 
     init(_ record: AppRecord, expectedIdentity: FileIdentity? = nil) {
@@ -238,6 +251,7 @@ struct TrashService {
     /// password once for the batch and preserves Finder «Put Back» metadata.
     var recycleElevated: BatchRecycler?
     var removePermanently: Remover
+    private var usesDefaultPermanentRemover: Bool
 
     init(
         log: OperationLog = OperationLog(),
@@ -247,7 +261,7 @@ struct TrashService {
         recycle: Recycler? = nil,
         recycleBatch: BatchRecycler? = nil,
         recycleElevated: BatchRecycler? = nil,
-        removePermanently: @escaping Remover = TrashService.removeItemPermanentlyVerified
+        removePermanently: Remover? = nil
     ) {
         self.log = log
         self.home = home
@@ -257,7 +271,8 @@ struct TrashService {
         self.recycleBatch = recycleBatch ?? (recycle == nil ? TrashService.recycleBatchWithWorkspace : nil)
         self.recycleElevated =
             recycleElevated ?? (recycle == nil && recycleBatch == nil ? TrashService.recycleWithFinder : nil)
-        self.removePermanently = removePermanently
+        self.usesDefaultPermanentRemover = (removePermanently == nil)
+        self.removePermanently = removePermanently ?? TrashService.removeItemPermanentlyVerified
     }
 
     static func recycleWithWorkspace(_ url: URL) async throws {
@@ -332,6 +347,14 @@ struct TrashService {
     /// 5. Performs recursive `openat(O_NOFOLLOW)` + `fstat` device-check +
     ///    `unlinkat` deletion using the already-verified directory FD.
     static func removeItemPermanentlyVerified(_ url: URL, expected: FileIdentity) async throws {
+        try await removeItemPermanentlyVerified(url, expected: expected, expectedVersion: nil)
+    }
+
+    static func removeItemPermanentlyVerified(
+        _ url: URL,
+        expected: FileIdentity,
+        expectedVersion: FileContentVersion?
+    ) async throws {
         let standardized = url.standardized.path
         let parentURL = URL(fileURLWithPath: standardized).deletingLastPathComponent()
         let parentPath = parentURL.standardized.path
@@ -391,6 +414,16 @@ struct TrashService {
                 (stagedStat.st_mode & S_IFMT) != S_IFDIR
             else {
                 throw rollbackOrReport(TrashRejection.identityChanged)
+            }
+            if let expectedVersion {
+                guard (stagedStat.st_mode & S_IFMT) == S_IFREG,
+                    stagedStat.st_size >= 0,
+                    UInt64(stagedStat.st_size) == expectedVersion.logicalSize,
+                    stagedStat.st_mtimespec.tv_sec == expectedVersion.mtimeSeconds,
+                    stagedStat.st_mtimespec.tv_nsec == expectedVersion.mtimeNanoseconds
+                else {
+                    throw rollbackOrReport(TrashRejection.identityChanged)
+                }
             }
             if unlinkat(parentFD, stagingName, 0) != 0 {
                 let err = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
@@ -990,11 +1023,12 @@ struct TrashService {
         _ targets: [TrashTarget],
         requireIdentity: Bool = false,
         forceStopRunning: Bool = false,
-        shouldContinue: (@MainActor () -> Bool)? = nil
+        shouldContinue: (@MainActor () -> Bool)? = nil,
+        preExecuteCheck: (@MainActor (TrashTarget) -> String?)? = nil
     ) async -> TrashBatchReport {
         await execute(
             targets, action: "trash.item", permanent: false, requireIdentity: requireIdentity,
-            forceStopRunning: forceStopRunning, shouldContinue: shouldContinue)
+            forceStopRunning: forceStopRunning, shouldContinue: shouldContinue, preExecuteCheck: preExecuteCheck)
     }
 
     /// Permanently removes items after explicit double confirmation. Always
@@ -1003,11 +1037,12 @@ struct TrashService {
     func permanentlyDeleteItems(
         _ targets: [TrashTarget],
         forceStopRunning: Bool = false,
-        shouldContinue: (@MainActor () -> Bool)? = nil
+        shouldContinue: (@MainActor () -> Bool)? = nil,
+        preExecuteCheck: (@MainActor (TrashTarget) -> String?)? = nil
     ) async -> TrashBatchReport {
         await execute(
             targets, action: "delete.permanent", permanent: true, requireIdentity: true,
-            forceStopRunning: forceStopRunning, shouldContinue: shouldContinue)
+            forceStopRunning: forceStopRunning, shouldContinue: shouldContinue, preExecuteCheck: preExecuteCheck)
     }
 
     private func execute(
@@ -1016,7 +1051,8 @@ struct TrashService {
         permanent: Bool,
         requireIdentity: Bool,
         forceStopRunning: Bool,
-        shouldContinue: (@MainActor () -> Bool)? = nil
+        shouldContinue: (@MainActor () -> Bool)? = nil,
+        preExecuteCheck: (@MainActor (TrashTarget) -> String?)? = nil
     ) async -> TrashBatchReport {
         struct Pending {
             let index: Int
@@ -1169,6 +1205,16 @@ struct TrashService {
                 continue
             }
 
+            if let rejectionMessage = preExecuteCheck?(target) {
+                outcomes[index].error = rejectionMessage
+                do {
+                    try writeLog(
+                        operationID: operationID, phase: "result", target: target, result: "rejected",
+                        error: rejectionMessage)
+                } catch { recordAuditError(error) }
+                continue
+            }
+
             // Write-ahead intent: if the audit log cannot be written, fail closed and DO NOT delete.
             do {
                 try writeLog(
@@ -1186,7 +1232,10 @@ struct TrashService {
         // Phase 2: Execute verified deletions and immediately persist each result.
         var needsElevation: [Pending] = []
 
-        if !permanent, let batch = recycleBatch, ready.count > 1 {
+        // When a per-item `preExecuteCheck` is supplied, execute strictly item-by-item
+        // so live invariants (retained duplicate copies, live running cache owners,
+        // updated whitelist) are verified immediately before each individual mutation.
+        if !permanent, preExecuteCheck == nil, let batch = recycleBatch, ready.count > 1 {
             // Re-check all identities immediately before the batch call.
             var batchReady: [Pending] = []
             for item in ready {
@@ -1345,9 +1394,23 @@ struct TrashService {
                     } catch { recordAuditError(error) }
                     continue
                 }
+                if let rejectionMessage = preExecuteCheck?(item.target) {
+                    outcomes[item.index].error = rejectionMessage
+                    do {
+                        try writeLog(
+                            operationID: item.operationID, phase: "result", target: item.target,
+                            result: "rejected", error: rejectionMessage)
+                    } catch { recordAuditError(error) }
+                    continue
+                }
                 do {
                     if permanent {
-                        try await removePermanently(item.target.url, item.verifiedIdentity)
+                        if usesDefaultPermanentRemover, let expectedVersion = item.target.expectedVersion {
+                            try await Self.removeItemPermanentlyVerified(
+                                item.target.url, expected: item.verifiedIdentity, expectedVersion: expectedVersion)
+                        } else {
+                            try await removePermanently(item.target.url, item.verifiedIdentity)
+                        }
                     } else {
                         try await recycle(item.target.url)
                     }
@@ -1402,6 +1465,13 @@ struct TrashService {
                             try writeLog(
                                 operationID: item.operationID, phase: "result", target: item.target,
                                 result: "rejected", error: message)
+                        } catch { recordAuditError(error) }
+                    } else if let rejectionMessage = preExecuteCheck?(item.target) {
+                        outcomes[item.index].error = rejectionMessage
+                        do {
+                            try writeLog(
+                                operationID: item.operationID, phase: "result", target: item.target,
+                                result: "rejected", error: rejectionMessage)
                         } catch { recordAuditError(error) }
                     } else {
                         elevatedReady.append(item)

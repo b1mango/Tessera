@@ -128,11 +128,15 @@ final class CleanModel {
     private(set) var dedupSummary: CoreDedupProgress?
     private(set) var dedupReport: DedupAuditReport?
     private(set) var exclusions = CleanExclusionStore.Snapshot()
+    /// True only once `CleanExclusionStore.snapshot()` has succeeded at least once.
+    private(set) var loadedExclusions = false
+    /// Count of in-flight exclusion/preference writes; fails closed until all finish.
+    private(set) var pendingPolicyMutations = 0
     /// Non-nil whenever loading or saving `exclusions.json` failed; fails closed by
     /// blocking destructive actions until resolved.
     private(set) var exclusionStoreError: String?
-    /// True while displaying results from a disk-cached tree snapshot; cleanup actions
-    /// remain read-only until a live scan or FSEvents-refreshed tree verifies current disk state.
+    /// True while displaying results from a disk-cached tree snapshot (and remains true
+    /// until a live analysis actually replaces `report`).
     private(set) var isShowingCachedPreview = false
     private(set) var lastAnalyzedRoot: String?
     private(set) var lastAnalyzedAt: Date?
@@ -175,7 +179,6 @@ final class CleanModel {
     @ObservationIgnored var onRequestOrphansScan: (@MainActor () -> Void)?
 
     @ObservationIgnored private var activated = false
-    @ObservationIgnored private var loadedExclusions = false
     @ObservationIgnored private var analysisTask: Task<Void, Never>?
     @ObservationIgnored private var dedupTask: Task<Void, Never>?
     @ObservationIgnored private var dedupSession: CoreDedupSession?
@@ -184,11 +187,16 @@ final class CleanModel {
     @ObservationIgnored private var fdaEpoch: UInt64 = 0
     /// Monotonic epoch bumped synchronously on every exclusion/preference mutation so
     /// stale review sheets and in-flight batches are immediately invalidated.
-    @ObservationIgnored private var policyEpoch: UInt64 = 0
+    private(set) var policyEpoch: UInt64 = 0
+    /// The `policyEpoch` that produced the currently displayed `report`.
+    private(set) var reportPolicyEpoch: UInt64 = 0
     /// Tracks the active `SpaceModel.locationGeneration` so location switches or
     /// ejected external volumes immediately invalidate stale reports and review sheets.
     @ObservationIgnored private var activeLocationGeneration: UInt64 = 0
     @ObservationIgnored private var currentTreeUserInitiated = false
+    /// Root path currently being analyzed (populated immediately when analysis starts so
+    /// repeated `FDA == false` probes never mistake an in-flight ordinary folder for protected).
+    @ObservationIgnored private var activeAnalysisRoot: String?
     @ObservationIgnored private weak var lastTree: CoreTree?
 
     init(
@@ -208,10 +216,18 @@ final class CleanModel {
         return false
     }
 
-    /// True only when policy is healthy and the displayed report comes from a live,
-    /// freshly verified tree (never a stale disk cache snapshot).
+    /// True only when policy is loaded, idle, matches the currently displayed report,
+    /// and the report was produced from a live (non-cached) tree.
+    var isPolicyReadyForSelection: Bool {
+        loadedExclusions
+            && exclusionStoreError == nil
+            && pendingPolicyMutations == 0
+            && reportPolicyEpoch == policyEpoch
+            && !isShowingCachedPreview
+    }
+
     var canExecuteCleanup: Bool {
-        exclusionStoreError == nil && !isShowingCachedPreview && !isAnalyzing && totalCheckedCount > 0
+        isPolicyReadyForSelection && !isAnalyzing && totalCheckedCount > 0
     }
 
     var allAuditItems: [CleanAuditItem] {
@@ -298,7 +314,9 @@ final class CleanModel {
         activated = true
         Task {
             await loadExclusionsIfNeeded()
-            syncWithSpaceState(applyDefaultChecks: true)
+            if loadedExclusions {
+                syncWithSpaceState(applyDefaultChecks: true)
+            }
         }
     }
 
@@ -324,17 +342,18 @@ final class CleanModel {
         if wasGranted != isNowGranted { fdaEpoch &+= 1 }
 
         if granted == true {
-            if activated, phase == .awaitingAccess || phase == .idle {
+            if activated, loadedExclusions, phase == .awaitingAccess || phase == .idle {
                 syncWithSpaceState(applyDefaultChecks: true)
             }
         } else if granted == false {
-            let rootRequiresFDA = lastAnalyzedRoot.map {
+            let knownRoot = activeAnalysisRoot ?? lastAnalyzedRoot
+            let rootRequiresFDA = knownRoot.map {
                 ProtectedLocations.intersects($0, home: trashService.home)
             } ?? true
 
             if rootRequiresFDA {
                 if wasGranted || report != nil || dedupReport != nil || isAnalyzing {
-                    clearAllAnalysisState()
+                    clearAllAnalysisState(dismissFinishedReview: false)
                     if activated {
                         phase = .awaitingAccess
                     }
@@ -342,11 +361,12 @@ final class CleanModel {
                     phase = .awaitingAccess
                 }
             } else if wasGranted {
-                // Ordinary non-protected folder stays visible, but unconditionally scrub any
-                // FDA-gated data (Trash summary, protected items, in-flight FDA work).
+                // Ordinary non-protected folder stays visible, but unconditionally cancel in-flight
+                // analysis & dedup workers and scrub any FDA-gated data (including Trash summary).
                 analysisGeneration &+= 1
                 analysisTask?.cancel()
                 analysisTask = nil
+                cancelDedupScan(resetReport: false)
                 if let existing = report {
                     let home = trashService.home
                     let l1 = existing.l1.filter { !ProtectedLocations.contains($0.path, home: home) }
@@ -376,25 +396,30 @@ final class CleanModel {
         }
     }
 
-    private func clearAllAnalysisState() {
+    private func clearAllAnalysisState(dismissFinishedReview: Bool = true) {
         analysisGeneration &+= 1
         analysisTask?.cancel()
         analysisTask = nil
         cancelDedupScan(resetReport: true)
         report = nil
         lastTree = nil
+        activeAnalysisRoot = nil
         lastAnalyzedRoot = nil
         isShowingCachedPreview = false
         checkedPaths.removeAll()
         checkedDuplicatePaths.removeAll()
         selection = nil
-        invalidateOpenReview()
+        invalidateOpenReview(dismissFinished: dismissFinishedReview)
         QuickLookService.shared.updateIfVisible(path: nil)
     }
 
-    private func invalidateOpenReview() {
+    private func invalidateOpenReview(dismissFinished: Bool = false) {
         switch reviewPhase {
         case .review, .confirmingPermanent, .confirmingStopRunning:
+            reviewPhase = nil
+            reviewItems = []
+            runningReviewPaths = []
+        case .finished where dismissFinished:
             reviewPhase = nil
             reviewItems = []
             runningReviewPaths = []
@@ -419,9 +444,9 @@ final class CleanModel {
         case .running:
             reviewItems.removeAll { ProtectedLocations.contains($0.path, home: home) }
             runningReviewPaths = runningReviewPaths.filter { !ProtectedLocations.contains($0, home: home) }
-        case .finished(let report, let permanent, _):
+        case .finished(let report, let permanent, let trashSummary):
             let kept = report.items.filter { !ProtectedLocations.contains($0.path, home: home) }
-            if kept.count != report.items.count {
+            if kept.count != report.items.count || trashSummary != nil {
                 if kept.isEmpty && report.auditLogError == nil {
                     reviewPhase = nil
                     reviewItems = []
@@ -491,7 +516,9 @@ final class CleanModel {
         }
 
         let wasCachedPreview = isShowingCachedPreview
-        isShowingCachedPreview = state.isFromCache
+        if state.isFromCache {
+            isShowingCachedPreview = true
+        }
         let isInitialLive = !state.isFromCache && (report == nil || wasCachedPreview || forceDefaultChecks)
 
         analyze(tree: tree, isCachedPreview: state.isFromCache, applyDefaultChecks: isInitialLive)
@@ -537,22 +564,38 @@ final class CleanModel {
         let hasFDA = fullDiskAccess == true
         let installed = installedAppsProvider?() ?? []
         let orphans = orphansProvider?() ?? []
-        let snapshot = exclusions
-        let service = CleanAuditService(
-            trashService: trashService,
-            runningApplications: runningOwnersProvider()
-        )
         let rootPath = tree.rootPath
 
         lastTree = tree
-        isShowingCachedPreview = isCachedPreview
+        activeAnalysisRoot = rootPath
         if isCachedPreview {
+            isShowingCachedPreview = true
             checkedPaths.removeAll()
             invalidateOpenReview()
         }
+        // Note: when transitioning from cached preview -> live tree, keep `isShowingCachedPreview = true`
+        // until the live analysis ACTUALLY replaces `self.report` so the old cached report stays read-only.
         if report == nil { phase = .analyzing }
 
         analysisTask = Task {
+            if !self.loadedExclusions {
+                await self.loadExclusionsIfNeeded()
+                guard !Task.isCancelled,
+                    self.analysisGeneration == gen,
+                    self.fdaEpoch == epoch,
+                    self.activeLocationGeneration == locGen,
+                    self.policyEpoch == polEpoch
+                else { return }
+            }
+            guard self.loadedExclusions && self.exclusionStoreError == nil else {
+                self.phase = .ready
+                return
+            }
+            let snapshot = self.exclusions
+            let service = CleanAuditService(
+                trashService: self.trashService,
+                runningApplications: self.runningOwnersProvider()
+            )
             let detached = Task.detached(priority: .userInitiated) {
                 service.report(
                     tree: tree,
@@ -578,6 +621,8 @@ final class CleanModel {
                 return
             }
             self.report = computed
+            self.reportPolicyEpoch = polEpoch
+            self.isShowingCachedPreview = isCachedPreview
             self.lastAnalyzedRoot = rootPath
             self.lastAnalyzedAt = Date()
             self.phase = .ready
@@ -606,12 +651,12 @@ final class CleanModel {
     }
 
     func canCheck(_ item: CleanAuditItem) -> Bool {
-        !isShowingCachedPreview && exclusionStoreError == nil && !item.isRunningApp
+        isPolicyReadyForSelection && !item.isRunningApp
     }
 
     func setChecked(_ path: String, _ checked: Bool) {
         if checked {
-            guard !isShowingCachedPreview, exclusionStoreError == nil else { return }
+            guard isPolicyReadyForSelection else { return }
             if let item = auditItemByPath[path], item.isRunningApp { return }
             checkedPaths.insert(path)
         } else {
@@ -640,7 +685,7 @@ final class CleanModel {
     }
 
     func selectSafeDefaults() {
-        guard !isShowingCachedPreview, exclusionStoreError == nil else { return }
+        guard isPolicyReadyForSelection else { return }
         checkedDuplicatePaths.removeAll()
         checkedPaths = Set((report?.l1 ?? []).filter(\.defaultSelected).map(\.path))
     }
@@ -661,7 +706,7 @@ final class CleanModel {
     // MARK: Duplicate Detection (M9 APFS Clone-Aware)
 
     func startDedupScan() {
-        guard exclusionStoreError == nil else { return }
+        guard loadedExclusions && exclusionStoreError == nil && pendingPolicyMutations == 0 else { return }
         guard let tree = lastTree, !tree.isSynthetic else {
             syncWithSpaceState(applyDefaultChecks: false)
             return
@@ -766,10 +811,14 @@ final class CleanModel {
     }
 
     /// Strict safety invariant: at least ONE copy in every duplicate group MUST stay
-    /// outside both `checkedDuplicatePaths` AND any currently checked L1/L2 ancestor directory.
+    /// outside both `checkedDuplicatePaths` AND any currently checked L1/L2 ancestor directory,
+    /// and a duplicate copy inside a running app's cache cannot be selected.
     func canCheckDuplicate(path: String, in group: DedupAuditReport.Group) -> Bool {
-        guard !isShowingCachedPreview, exclusionStoreError == nil else { return false }
+        guard isPolicyReadyForSelection else { return false }
         if checkedDuplicatePaths.contains(path) { return true }
+        if CleanAuditService.runningOwnerName(forCachePath: path, snapshot: runningOwnersProvider()) != nil {
+            return false
+        }
         let remaining = group.entries.filter { entry in
             entry.file.path != path
                 && !checkedDuplicatePaths.contains(entry.file.path)
@@ -796,19 +845,24 @@ final class CleanModel {
     }
 
     func checkRecommendedDuplicates() {
-        guard !isShowingCachedPreview, exclusionStoreError == nil, let groups = dedupReport?.groups else { return }
+        guard isPolicyReadyForSelection, let groups = dedupReport?.groups else { return }
+        let liveOwners = runningOwnersProvider()
         var next = Set<String>()
         for group in groups {
             guard group.entries.count >= 2 else { continue }
-            // Ensure at least one uncovered copy remains; prefer recommendedKeepIndex if uncovered.
-            let uncoveredIndices = group.entries.indices.filter { !isCoveredByCheckedAuditItem(group.entries[$0].file.path) }
+            let uncoveredIndices = group.entries.indices.filter {
+                !isCoveredByCheckedAuditItem(group.entries[$0].file.path)
+            }
             guard uncoveredIndices.count >= 2 else { continue }
             let retainedIndex =
                 uncoveredIndices.contains(group.recommendedKeepIndex)
                 ? group.recommendedKeepIndex
                 : uncoveredIndices[0]
             for index in uncoveredIndices where index != retainedIndex {
-                next.insert(group.entries[index].file.path)
+                let candidatePath = group.entries[index].file.path
+                if CleanAuditService.runningOwnerName(forCachePath: candidatePath, snapshot: liveOwners) == nil {
+                    next.insert(candidatePath)
+                }
             }
         }
         checkedDuplicatePaths = next
@@ -827,57 +881,71 @@ final class CleanModel {
     func addExclusions(paths rawPaths: [String]) {
         guard !rawPaths.isEmpty else { return }
         policyEpoch &+= 1
+        pendingPolicyMutations += 1
         invalidateOpenReview()
+        cancelDedupScan(resetReport: true)
         let epoch = policyEpoch
         Task {
             do {
                 let saved = try await exclusionStore.addPaths(rawPaths)
-                self.applySavedExclusions(saved, policyEpoch: epoch)
+                self.finishPolicyMutation(saved: saved, error: nil, policyEpoch: epoch)
             } catch {
-                self.exclusionStoreError = error.localizedDescription
-                self.invalidateOpenReview()
+                self.finishPolicyMutation(saved: nil, error: error, policyEpoch: epoch)
             }
         }
     }
 
     func removeExclusion(path rawPath: String) {
         policyEpoch &+= 1
+        pendingPolicyMutations += 1
         invalidateOpenReview()
+        cancelDedupScan(resetReport: true)
         let epoch = policyEpoch
         Task {
             do {
                 let saved = try await exclusionStore.removePath(rawPath)
-                self.applySavedExclusions(saved, policyEpoch: epoch)
+                self.finishPolicyMutation(saved: saved, error: nil, policyEpoch: epoch)
             } catch {
-                self.exclusionStoreError = error.localizedDescription
-                self.invalidateOpenReview()
+                self.finishPolicyMutation(saved: nil, error: error, policyEpoch: epoch)
             }
         }
     }
 
     func updatePreferences(_ mutate: @escaping @Sendable (inout CleanPreferences) -> Void) {
         policyEpoch &+= 1
+        pendingPolicyMutations += 1
         invalidateOpenReview()
+        cancelDedupScan(resetReport: true)
         let epoch = policyEpoch
         Task {
             do {
                 let saved = try await exclusionStore.updatePreferences(mutate)
-                self.applySavedExclusions(saved, policyEpoch: epoch)
+                self.finishPolicyMutation(saved: saved, error: nil, policyEpoch: epoch)
             } catch {
-                self.exclusionStoreError = error.localizedDescription
-                self.invalidateOpenReview()
+                self.finishPolicyMutation(saved: nil, error: error, policyEpoch: epoch)
             }
         }
     }
 
-    private func applySavedExclusions(_ saved: CleanExclusionStore.Snapshot, policyEpoch: UInt64) {
+    private func finishPolicyMutation(saved: CleanExclusionStore.Snapshot?, error: Error?, policyEpoch: UInt64) {
+        pendingPolicyMutations = max(0, pendingPolicyMutations - 1)
+        if let error {
+            self.exclusionStoreError = error.localizedDescription
+            self.invalidateOpenReview()
+            return
+        }
+        guard let saved else { return }
         self.exclusions = saved
         self.exclusionStoreError = nil
         self.loadedExclusions = true
         self.checkedPaths = self.checkedPaths.filter { !saved.intersects($0) }
         self.checkedDuplicatePaths = self.checkedDuplicatePaths.filter { !saved.intersects($0) }
-        if self.policyEpoch == policyEpoch, let tree = self.lastTree, !tree.isSynthetic {
-            self.analyze(tree: tree, isCachedPreview: self.isShowingCachedPreview, applyDefaultChecks: false)
+        if self.policyEpoch == policyEpoch && self.pendingPolicyMutations == 0 {
+            if let tree = self.lastTree, !tree.isSynthetic {
+                self.analyze(tree: tree, isCachedPreview: self.isShowingCachedPreview, applyDefaultChecks: false)
+            } else {
+                self.reportPolicyEpoch = policyEpoch
+            }
         }
     }
 
@@ -952,20 +1020,35 @@ final class CleanModel {
 
         // Step 2: Merge duplicate targets ONLY when at least ONE copy of that group stays
         // completely outside BOTH `checkedDuplicatePaths` AND `auditPaths` directory coverage.
+        // Also guard against the cross-directory path where selected audit directories cover
+        // ALL copies of a duplicate group when the user checked an entry of that group: drop
+        // the conflicting duplicate entries AND any audit directory covering the group's
+        // recommended original so the last copy is never wiped out.
         var dupFrozen: [CleanReviewItem] = []
         if let groups = dedupReport?.groups {
             for group in groups {
+                let groupCheckedByUser = group.entries.contains { checkedDuplicatePaths.contains($0.file.path) }
+                let allCoveredByAudit = group.entries.allSatisfy { entry in
+                    auditPaths.contains(where: { ProtectedLocations.isSameOrInside(entry.file.path, $0) })
+                }
+                if groupCheckedByUser && allCoveredByAudit {
+                    // Drop any audit directory that covers the recommended original so >= 1 copy stays intact.
+                    let keepPath = group.entries[group.recommendedKeepIndex].file.path
+                    auditFrozen.removeAll { ProtectedLocations.isSameOrInside(keepPath, $0.path) }
+                    auditPaths.removeAll { ProtectedLocations.isSameOrInside(keepPath, $0) }
+                }
+
                 let selectedEntries = group.entries.filter { entry in
                     checkedDuplicatePaths.contains(entry.file.path)
                         && !exclusions.intersects(entry.file.path)
                         && !auditPaths.contains(where: { ProtectedLocations.isSameOrInside(entry.file.path, $0) })
+                        && CleanAuditService.runningOwnerName(forCachePath: entry.file.path, snapshot: liveOwners) == nil
                 }
                 guard !selectedEntries.isEmpty else { continue }
                 let retained = group.entries.filter { entry in
                     !checkedDuplicatePaths.contains(entry.file.path)
                         && !auditPaths.contains(where: { ProtectedLocations.isSameOrInside(entry.file.path, $0) })
                 }
-                // Hard P0 invariant: if every copy in this group would be removed by the combined batch, skip the group.
                 guard !retained.isEmpty else { continue }
                 let retainedExpectations = retained.map(DuplicateFileExpectation.init(entry:))
                 for entry in selectedEntries {
@@ -1012,7 +1095,7 @@ final class CleanModel {
     }
 
     func requestPermanentDeleteConfirmation() {
-        guard reviewPhase == .review, !reviewItems.isEmpty, exclusionStoreError == nil, !isShowingCachedPreview else {
+        guard reviewPhase == .review, !reviewItems.isEmpty, isPolicyReadyForSelection else {
             return
         }
         reviewPhase = .confirmingPermanent
@@ -1024,7 +1107,7 @@ final class CleanModel {
     }
 
     func confirmTrash(permanent: Bool = false) {
-        guard exclusionStoreError == nil, !isShowingCachedPreview else {
+        guard isPolicyReadyForSelection else {
             invalidateOpenReview()
             return
         }
@@ -1039,7 +1122,14 @@ final class CleanModel {
                 url: URL(fileURLWithPath: $0.path),
                 name: $0.name,
                 bytes: $0.bytes,
-                expectedIdentity: $0.identity
+                expectedIdentity: $0.identity,
+                expectedVersion: $0.duplicateEvidence.map {
+                    FileContentVersion(
+                        logicalSize: $0.target.logicalSize,
+                        mtimeSeconds: $0.target.mtimeSeconds,
+                        mtimeNanoseconds: $0.target.mtimeNanoseconds
+                    )
+                }
             )
         }
         runningReviewPaths = TrashService.runningPaths(of: targets)
@@ -1061,7 +1151,7 @@ final class CleanModel {
     }
 
     func performTrash(permanent: Bool, forceStopRunning: Bool) async {
-        guard exclusionStoreError == nil, !isShowingCachedPreview else {
+        guard isPolicyReadyForSelection else {
             invalidateOpenReview()
             return
         }
@@ -1072,64 +1162,21 @@ final class CleanModel {
         let batchEpoch = fdaEpoch
         let batchPolicyEpoch = policyEpoch
         let batchLocationGen = activeLocationGeneration
-        let liveOwners = runningOwnersProvider()
-        let latestExclusions = exclusions
+        let itemByPath = Dictionary(uniqueKeysWithValues: frozen.map { ($0.path, $0) })
 
-        // Pre-mutation live verification gate (applies identically to Trash and permanent delete):
-        // 1) Re-check latest whitelist policy;
-        // 2) Re-check live running cache owners;
-        // 3) For duplicate items, verify BOTH target content version AND >= 1 outside retained copy live on disk.
-        var skippedResults: [TrashItemResult] = []
-        var eligibleTargets: [TrashTarget] = []
-
-        for item in frozen {
-            if latestExclusions.intersects(item.path) {
-                skippedResults.append(
-                    TrashItemResult(
-                        path: item.path, name: item.name, bytes: item.bytes,
-                        error: L10n.string("clean.error.excludedByPolicy")
+        let targets = frozen.map { item in
+            TrashTarget(
+                url: URL(fileURLWithPath: item.path),
+                name: item.name,
+                bytes: item.bytes,
+                expectedIdentity: item.identity,
+                expectedVersion: item.duplicateEvidence.map {
+                    FileContentVersion(
+                        logicalSize: $0.target.logicalSize,
+                        mtimeSeconds: $0.target.mtimeSeconds,
+                        mtimeNanoseconds: $0.target.mtimeNanoseconds
                     )
-                )
-                continue
-            }
-            if !item.isDuplicate && item.tier == .rebuildable,
-                let runningOwner = CleanAuditService.runningOwnerName(forCachePath: item.path, snapshot: liveOwners)
-            {
-                skippedResults.append(
-                    TrashItemResult(
-                        path: item.path, name: item.name, bytes: item.bytes,
-                        error: L10n.format("clean.error.runningCacheSkipped", runningOwner)
-                    )
-                )
-                continue
-            }
-            if let evidence = item.duplicateEvidence {
-                guard evidence.target.matchesLiveDisk() else {
-                    skippedResults.append(
-                        TrashItemResult(
-                            path: item.path, name: item.name, bytes: item.bytes,
-                            error: L10n.string("clean.error.duplicateChanged")
-                        )
-                    )
-                    continue
                 }
-                guard evidence.retainedCopies.contains(where: { $0.matchesLiveDisk() }) else {
-                    skippedResults.append(
-                        TrashItemResult(
-                            path: item.path, name: item.name, bytes: item.bytes,
-                            error: L10n.string("clean.error.duplicateRetainedMissing")
-                        )
-                    )
-                    continue
-                }
-            }
-            eligibleTargets.append(
-                TrashTarget(
-                    url: URL(fileURLWithPath: item.path),
-                    name: item.name,
-                    bytes: item.bytes,
-                    expectedIdentity: item.identity
-                )
             )
         }
 
@@ -1137,30 +1184,67 @@ final class CleanModel {
             guard let self else { return false }
             return self.fdaEpoch == batchEpoch
                 && self.policyEpoch == batchPolicyEpoch
-                && self.activeLocationGeneration == batchLocationGen
+                && self.reportPolicyEpoch == batchPolicyEpoch
+                && self.pendingPolicyMutations == 0
+                && self.loadedExclusions
                 && self.exclusionStoreError == nil
+                && self.activeLocationGeneration == batchLocationGen
         }
 
-        let executedReport: TrashBatchReport
-        if eligibleTargets.isEmpty {
-            executedReport = TrashBatchReport(items: [])
-        } else {
-            executedReport =
-                permanent
-                ? await trashService.permanentlyDeleteItems(
-                    eligibleTargets, forceStopRunning: forceStopRunning, shouldContinue: continueBatch)
-                : await trashService.trashItems(
-                    eligibleTargets,
-                    requireIdentity: true,
-                    forceStopRunning: forceStopRunning,
-                    shouldContinue: continueBatch
-                )
+        // Executed immediately before EVERY single item mutation inside `TrashService`
+        // (Phase 1, Phase 2 per-item loop, and Phase 2b elevated retry) so no TOCTOU gap
+        // exists between batch start and an individual item's turn to be deleted.
+        let perItemLiveGate: @MainActor (TrashTarget) -> String? = { [weak self] target in
+            guard let self else { return L10n.string("trash.error.permissionChanged") }
+            guard continueBatch() else {
+                return L10n.string("trash.error.permissionChanged")
+            }
+            let path = target.url.path
+            if self.exclusions.intersects(path) {
+                return L10n.string("clean.error.excludedByPolicy")
+            }
+            // Check live running cache owner for ANY path under Library/Caches (including duplicates).
+            let liveOwners = self.runningOwnersProvider()
+            if let runningOwner = CleanAuditService.runningOwnerName(forCachePath: path, snapshot: liveOwners) {
+                return L10n.format("clean.error.runningCacheSkipped", runningOwner)
+            }
+            if let evidence = itemByPath[path]?.duplicateEvidence {
+                guard evidence.target.matchesLiveDisk() else {
+                    return L10n.string("clean.error.duplicateChanged")
+                }
+                guard evidence.retainedCopies.contains(where: { $0.matchesLiveDisk() }) else {
+                    return L10n.string("clean.error.duplicateRetainedMissing")
+                }
+            }
+            return nil
         }
 
-        let combinedReport = TrashBatchReport(
-            items: executedReport.items + skippedResults,
-            auditLogError: executedReport.auditLogError
-        )
+        let executedReport =
+            permanent
+            ? await trashService.permanentlyDeleteItems(
+                targets,
+                forceStopRunning: forceStopRunning,
+                shouldContinue: continueBatch,
+                preExecuteCheck: perItemLiveGate
+            )
+            : await trashService.trashItems(
+                targets,
+                requireIdentity: true,
+                forceStopRunning: forceStopRunning,
+                shouldContinue: continueBatch,
+                preExecuteCheck: perItemLiveGate
+            )
+
+        // If location switched or an external volume disconnected while deleting, do NOT
+        // mutate the new location's state or surface a stale result sheet over the new location.
+        guard self.activeLocationGeneration == batchLocationGen else {
+            if case .running = self.reviewPhase {
+                self.reviewPhase = nil
+                self.reviewItems = []
+                self.runningReviewPaths = []
+            }
+            return
+        }
 
         let removed = executedReport.succeeded.map { LibraryScanPaths.standardized($0.path) }
         if !removed.isEmpty {
@@ -1196,7 +1280,7 @@ final class CleanModel {
                 }
                 dedupReport = DedupAuditReport(groups: prunedGroups)
             }
-            if fdaEpoch == batchEpoch && activeLocationGeneration == batchLocationGen {
+            if fdaEpoch == batchEpoch {
                 onTriggerSpaceRefresh?()
                 onRefreshSystemStatus?()
                 onRequestOrphansScan?()
@@ -1209,15 +1293,22 @@ final class CleanModel {
             TrashSummary.read(home: home, hasFullDiskAccess: hasFDA)
         }.value
 
+        guard self.activeLocationGeneration == batchLocationGen else {
+            self.reviewPhase = nil
+            self.reviewItems = []
+            self.runningReviewPaths = []
+            return
+        }
+
         if fdaEpoch != batchEpoch {
-            let filtered = combinedReport.items.filter { !ProtectedLocations.contains($0.path, home: home) }
-            if filtered.isEmpty && combinedReport.auditLogError == nil {
+            let filtered = executedReport.items.filter { !ProtectedLocations.contains($0.path, home: home) }
+            if filtered.isEmpty && executedReport.auditLogError == nil {
                 reviewPhase = nil
                 reviewItems = []
                 runningReviewPaths = []
             } else {
                 reviewPhase = .finished(
-                    report: TrashBatchReport(items: filtered, auditLogError: combinedReport.auditLogError),
+                    report: TrashBatchReport(items: filtered, auditLogError: executedReport.auditLogError),
                     permanent: permanent,
                     trashSummary: nil
                 )
@@ -1225,7 +1316,7 @@ final class CleanModel {
             return
         }
 
-        reviewPhase = .finished(report: combinedReport, permanent: permanent, trashSummary: freshTrash)
+        reviewPhase = .finished(report: executedReport, permanent: permanent, trashSummary: freshTrash)
     }
 
     func dismissReview() {
