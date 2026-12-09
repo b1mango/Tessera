@@ -145,9 +145,7 @@ struct RootView: View {
                 .inspectorColumnWidth(min: 260, ideal: 300, max: 420)
             }
             .toolbar { toolbar }
-            .blur(radius: model.showsSettings ? 6 : 0)
             .allowsHitTesting(!model.showsSettings)
-            .animation(reduceMotion ? nil : TesseraMotion.smooth, value: model.showsSettings)
 
             if model.showsSettings {
                 SettingsModalOverlay(model: model)
@@ -242,12 +240,15 @@ struct RootView: View {
             if model.permissions.isScanning && !model.permissions.hasScanned {
                 return L10n.string("permissions.scanning")
             }
-            return L10n.format(
-                "permissions.subtitle.counts",
-                Format.count(model.permissions.totalCount),
-                Format.count(model.permissions.orphanCount),
-                Format.count(model.permissions.highRiskDormantCount)
-            )
+            let dormantCount = model.permissions.revocableDormantEntries.count
+            if dormantCount > 0 {
+                return L10n.format(
+                    "permissions.subtitle.activeDormant",
+                    Format.count(model.permissions.activeAppCount),
+                    Format.count(dormantCount)
+                )
+            }
+            return L10n.format("permissions.subtitle.activeOnly", Format.count(model.permissions.activeAppCount))
         }
     }
 

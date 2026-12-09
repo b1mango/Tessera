@@ -62,6 +62,13 @@ final class AppsModel {
     var resetTCCBeforeUninstall = false
     /// Optional status feedback after launching a bundled uninstaller.
     private(set) var bundledUninstallerResult: CommandActionResult?
+    /// Disclosure flags for the simplified uninstall sheet (stored on `@Observable`
+    /// instead of `@State` for CLT toolchain compatibility).
+    var leftoverDetailsExpanded = false
+    var maybeRelatedExpanded = false
+    var advancedOptionsExpanded = false
+    var resultDetailsExpanded = false
+
     /// Additional command results from the most recent uninstall execution.
     private(set) var lastTCCResetResults: [CommandActionResult] = []
     private(set) var lastCaskResults: [CommandActionResult] = []
@@ -543,6 +550,10 @@ final class AppsModel {
         forgetPkgReceipts = true
         resetTCCBeforeUninstall = false
         bundledUninstallerResult = nil
+        leftoverDetailsExpanded = false
+        maybeRelatedExpanded = false
+        advancedOptionsExpanded = false
+        resultDetailsExpanded = false
         lastTCCResetResults = []
         lastCaskResults = []
         lastPkgForgetResults = []
@@ -696,6 +707,30 @@ final class AppsModel {
             selectedLeftoverPaths.insert(item.path)
         } else {
             selectedLeftoverPaths.remove(item.path)
+        }
+    }
+
+    var highLeftovers: [AppLeftoverItem] {
+        planLeftovers.filter { $0.confidence == .high }
+    }
+
+    var maybeRelatedLeftovers: [AppLeftoverItem] {
+        planLeftovers.filter { $0.confidence != .high }
+    }
+
+    var allHighLeftoversSelected: Bool {
+        let verified = highLeftovers.filter { !isLeftoverUnverified($0) }
+        return !verified.isEmpty && verified.allSatisfy { selectedLeftoverPaths.contains($0.path) }
+    }
+
+    func setAllHighLeftoversSelected(_ selected: Bool) {
+        guard trashPhase == .review else { return }
+        for item in highLeftovers where !isLeftoverUnverified(item) {
+            if selected {
+                selectedLeftoverPaths.insert(item.path)
+            } else {
+                selectedLeftoverPaths.remove(item.path)
+            }
         }
     }
 
@@ -1339,6 +1374,10 @@ final class AppsModel {
         brewCaskSelectedAppPaths = []
         runningCandidatePaths = []
         bundledUninstallerResult = nil
+        leftoverDetailsExpanded = false
+        maybeRelatedExpanded = false
+        advancedOptionsExpanded = false
+        resultDetailsExpanded = false
         lastTCCResetResults = []
         lastCaskResults = []
         lastPkgForgetResults = []

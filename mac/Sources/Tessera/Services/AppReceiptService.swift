@@ -610,6 +610,10 @@ struct AppReceiptService: Sendable {
     }
 
     static func run(_ executable: String, _ arguments: [String]) throws -> CommandOutput {
+        try run(executable, arguments, timeoutSeconds: 20)
+    }
+
+    static func run(_ executable: String, _ arguments: [String], timeoutSeconds: TimeInterval) throws -> CommandOutput {
         let process = Process()
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -620,8 +624,31 @@ struct AppReceiptService: Sendable {
         process.standardOutput = pipe
         process.standardError = pipe
         try process.run()
+
+        // Guard against a wedged subprocess (e.g. hung tccd/pkgutil) blocking indefinitely.
+        final class TimeoutFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func mark() { lock.withLock { value = true } }
+            var timedOut: Bool { lock.withLock { value } }
+        }
+        let flag = TimeoutFlag()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + timeoutSeconds)
+        timer.setEventHandler {
+            flag.mark()
+            if process.isRunning {
+                process.terminate()
+            }
+        }
+        timer.resume()
+        defer { timer.cancel() }
+
         let output = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        if flag.timedOut {
+            return CommandOutput(status: -1, output: output, error: "Command timed out after \(Int(timeoutSeconds))s")
+        }
         let error = process.terminationStatus == 0 ? "" : String(decoding: output, as: UTF8.self)
         return CommandOutput(status: process.terminationStatus, output: output, error: error)
     }

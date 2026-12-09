@@ -140,4 +140,54 @@ struct UpdateCheckServiceTests {
         let logged = try OperationLog(directory: logDir).entries()
         #expect(logged.count == 24) // 12 write-ahead intents + 12 results
     }
+
+    @Test("Input-control whole-service resets are hard-blocked and excluded from batch revocation")
+    @MainActor
+    func inputControlSafetyGate() async throws {
+        let logDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tessera-tcc-guard-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: logDir) }
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func inc() { lock.withLock { value += 1 } }
+            var count: Int { lock.withLock { value } }
+        }
+        let counter = Counter()
+        let resetService = TCCResetService(
+            log: OperationLog(directory: logDir),
+            runner: { _, _ in
+                counter.inc()
+                return AppReceiptService.CommandOutput(status: 0, output: Data(), error: "")
+            }
+        )
+
+        for service in ["Accessibility", "ListenEvent", "PostEvent"] {
+            let result = await resetService.resetWholeService(service)
+            #expect(!result.succeeded, "Whole-service reset of \(service) must be hard-blocked")
+        }
+        #expect(counter.count == 0)
+
+        let model = PermissionsModel(resetService: resetService, fullDiskAccess: true)
+        let accEntry = TCCEntry(
+            id: "acc", scope: .system, rawService: "kTCCServiceAccessibility",
+            descriptor: TCCServiceDescriptor.forService("kTCCServiceAccessibility"),
+            client: "com.vendor.helper", clientType: 0, authState: .allowed,
+            lastModified: nil, indirectObject: nil, appName: "Helper", appPath: "/Applications/Helper.app",
+            appLastUsedDate: nil, clientStatus: .installed, isHighRiskDormant: true,
+            isApple: false, isTessera: false
+        )
+        let camEntry = TCCEntry(
+            id: "cam", scope: .user, rawService: "kTCCServiceCamera",
+            descriptor: TCCServiceDescriptor.forService("kTCCServiceCamera"),
+            client: "com.vendor.cam", clientType: 0, authState: .allowed,
+            lastModified: nil, indirectObject: nil, appName: "Cam", appPath: "/Applications/Cam.app",
+            appLastUsedDate: nil, clientStatus: .installed, isHighRiskDormant: true,
+            isApple: false, isTessera: false
+        )
+        #expect(accEntry.descriptor.isInputControl)
+        #expect(!model.canBatchReset(accEntry))
+        #expect(model.canBatchReset(camEntry))
+    }
 }

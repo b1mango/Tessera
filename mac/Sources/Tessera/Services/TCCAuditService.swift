@@ -117,6 +117,20 @@ struct TCCServiceDescriptor: Sendable, Hashable, Identifiable {
         })
     }()
 
+    /// True for keyboard/mouse/event-tap control services where revoking an active
+    /// utility can immediately interrupt input tools. Never auto-selected in batch revokes.
+    var isInputControl: Bool {
+        guard let resetName else { return false }
+        return Self.blockedWholeServiceResets.contains(resetName)
+    }
+
+    /// Whole-service resets for HID / event-tap services (`Accessibility`, `ListenEvent`,
+    /// `PostEvent`) simultaneously strip permissions from every active input helper on macOS
+    /// and can wedge the global mouse/keyboard event stream until reboot. Never allow them.
+    static let blockedWholeServiceResets: Set<String> = [
+        "Accessibility", "ListenEvent", "PostEvent",
+    ]
+
     static let allowedResetServices: Set<String> = Set(known.values.compactMap(\.resetName))
 
     static func forService(_ rawService: String) -> Self {
@@ -1291,10 +1305,12 @@ struct TCCResetService {
     }
 
     private func reset(service: String, bundleID: String?, action: String, allowAll: Bool) async -> CommandActionResult {
+        let isWholeService = bundleID == nil
         let validService = TCCServiceDescriptor.allowedResetServices.contains(service)
             || (allowAll && bundleID != nil && service == "All")
+        let blockedWholeService = isWholeService && TCCServiceDescriptor.blockedWholeServiceResets.contains(service)
         let validID = bundleID.map(TCCAuditService.validBundleID) ?? true
-        let safeService = validService ? service : nil
+        let safeService = (validService && !blockedWholeService) ? service : nil
         let safeID = validID ? bundleID : nil
         let arguments = ["reset"] + [safeService, safeID].compactMap { $0 }
         let target = [safeService, safeID].compactMap { $0 }.joined(separator: " ")
@@ -1303,7 +1319,7 @@ struct TCCResetService {
             title: title, command: ([Self.executable] + arguments).joined(separator: " "), succeeded: false)
 
         let rejection: String?
-        if !validService {
+        if !validService || blockedWholeService {
             rejection = L10n.string("tcc.error.resetService")
         } else if !validID {
             rejection = L10n.string("tcc.error.resetBundleID")

@@ -30,6 +30,22 @@ enum LeftoverKind: String, Sendable, CaseIterable {
     case httpStorages, webKit, logs, cookies, launchAgent, launchDaemon, privilegedHelper, pkgReceipt, zapRule, other
 
     var title: String { L10n.string("leftover.kind.\(rawValue)") }
+
+    /// Plain-language 5-bucket label for beginner-friendly uninstall review rows.
+    var plainCategoryTitle: String {
+        switch self {
+        case .preferences, .savedState:
+            L10n.string("leftover.plain.settings")
+        case .caches, .httpStorages, .webKit, .cookies, .logs:
+            L10n.string("leftover.plain.cache")
+        case .applicationSupport, .containers, .groupContainers, .applicationScripts, .zapRule, .other:
+            L10n.string("leftover.plain.data")
+        case .launchAgent, .launchDaemon, .privilegedHelper:
+            L10n.string("leftover.plain.background")
+        case .pkgReceipt:
+            L10n.string("leftover.plain.receipt")
+        }
+    }
 }
 
 struct AppLeftoverItem: Sendable, Identifiable, Hashable {

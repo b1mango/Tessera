@@ -72,11 +72,12 @@ enum PermissionsActionSheet: Equatable, Sendable {
 @MainActor
 @Observable
 final class PermissionsModel {
-    var viewMode: PermissionsViewMode = .byService
+    var viewMode: PermissionsViewMode = .byApp
     var filter: PermissionsFilter = .all
     var searchText = ""
     var selectedEntryID: String?
     var checkedEntryIDs: Set<String> = []
+    var uninstalledHistoryExpanded = false
 
     private(set) var report = TCCAuditReport()
     private(set) var hasScanned = false
@@ -211,8 +212,8 @@ final class PermissionsModel {
             if let selected = self.selectedEntryID, !validIDs.contains(selected) {
                 self.selectedEntryID = nil
             }
-            let revocableIDs = Set(result.entries.filter(\.canResetClient).map(\.id))
-            self.checkedEntryIDs.formIntersection(revocableIDs)
+            let batchableIDs = Set(result.entries.filter { $0.canResetClient && !$0.descriptor.isInputControl }.map(\.id))
+            self.checkedEntryIDs.formIntersection(batchableIDs)
         }
     }
 
@@ -272,21 +273,83 @@ final class PermissionsModel {
         return report.entries.first { $0.id == selectedEntryID }
     }
 
+    var activeEntries: [TCCEntry] {
+        visibleEntries.filter { !$0.isOrphan }
+    }
+
+    var orphanEntries: [TCCEntry] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return report.entries.filter { entry in
+            guard entry.isOrphan else { return false }
+            guard !query.isEmpty else { return true }
+            return (entry.appName?.localizedCaseInsensitiveContains(query) == true)
+                || entry.client.localizedCaseInsensitiveContains(query)
+                || entry.descriptor.title.localizedCaseInsensitiveContains(query)
+                || entry.rawService.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    var activeServiceGroups: [TCCServiceGroup] {
+        let grouped = Dictionary(grouping: activeEntries, by: \.rawService)
+        return grouped.values.compactMap { entries -> TCCServiceGroup? in
+            guard let first = entries.first else { return nil }
+            return TCCServiceGroup(descriptor: first.descriptor, entries: entries)
+        }.sorted { lhs, rhs in
+            if lhs.dormantCount != rhs.dormantCount { return lhs.dormantCount > rhs.dormantCount }
+            if lhs.descriptor.isHighRisk != rhs.descriptor.isHighRisk { return lhs.descriptor.isHighRisk }
+            return lhs.descriptor.title.localizedStandardCompare(rhs.descriptor.title) == .orderedAscending
+        }
+    }
+
+    var activeAppGroups: [TCCAppGroup] {
+        let grouped = Dictionary(grouping: activeEntries) { "\($0.clientType):\($0.client.lowercased())" }
+        return grouped.compactMap { key, entries -> TCCAppGroup? in
+            guard let first = entries.first else { return nil }
+            let title = first.appName ?? first.client
+            let subtitle = first.appName != nil ? first.client : (first.clientType == 1 ? L10n.string("permissions.clientType.binary") : first.client)
+            return TCCAppGroup(
+                id: key,
+                title: title,
+                subtitle: subtitle,
+                isOrphan: false,
+                isApple: entries.contains(where: \.isApple),
+                isTessera: entries.contains(where: \.isTessera),
+                entries: entries
+            )
+        }.sorted { lhs, rhs in
+            if lhs.dormantCount != rhs.dormantCount { return lhs.dormantCount > rhs.dormantCount }
+            if lhs.isApple != rhs.isApple { return !lhs.isApple }
+            if lhs.entries.count != rhs.entries.count { return lhs.entries.count > rhs.entries.count }
+            return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+        }
+    }
+
+    var activeAppCount: Int {
+        Set(report.entries.filter { !$0.isOrphan }.map { "\($0.clientType):\($0.client.lowercased())" }).count
+    }
+
     var totalCount: Int { report.entries.count }
     var allowedCount: Int { report.entries.lazy.filter { $0.authState == .allowed || $0.authState == .limited }.count }
     var orphanCount: Int { report.entries.lazy.filter(\.isOrphan).count }
     var highRiskDormantCount: Int { report.entries.lazy.filter(\.isHighRiskDormant).count }
 
+    /// Input-control permissions (`Accessibility`, `ListenEvent`, `PostEvent`) are
+    /// excluded from batch revocation and require explicit single-item confirmation
+    /// so keyboard/mouse helpers are never accidentally disabled in bulk.
+    func canBatchReset(_ entry: TCCEntry) -> Bool {
+        entry.canResetClient && !entry.descriptor.isInputControl
+    }
+
     var checkedRevocableEntries: [TCCEntry] {
-        report.entries.filter { checkedEntryIDs.contains($0.id) && $0.canResetClient }
+        report.entries.filter { checkedEntryIDs.contains($0.id) && canBatchReset($0) }
     }
 
     var revocableDormantEntries: [TCCEntry] {
-        report.entries.filter { $0.isHighRiskDormant && $0.canResetClient }
+        report.entries.filter { $0.isHighRiskDormant && canBatchReset($0) }
     }
 
     func toggleChecked(_ entry: TCCEntry) {
-        guard entry.canResetClient else { return }
+        guard canBatchReset(entry) else { return }
         if checkedEntryIDs.contains(entry.id) {
             checkedEntryIDs.remove(entry.id)
         } else {
@@ -362,7 +425,8 @@ final class PermissionsModel {
     func requestResetWholeService(_ descriptor: TCCServiceDescriptor) {
         guard activeSheet == nil, !isExecutingReset,
             let resetName = descriptor.resetName,
-            TCCServiceDescriptor.allowedResetServices.contains(resetName)
+            TCCServiceDescriptor.allowedResetServices.contains(resetName),
+            !TCCServiceDescriptor.blockedWholeServiceResets.contains(resetName)
         else { return }
         let serviceEntries = report.entries.filter { $0.rawService == descriptor.rawService }
         let orphans = serviceEntries.filter(\.isOrphan).count

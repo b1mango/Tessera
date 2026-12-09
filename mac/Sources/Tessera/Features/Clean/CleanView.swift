@@ -199,7 +199,6 @@ struct CleanView: View {
                         Label(L10n.string("clean.action.reviewAndTrash"), systemImage: "trash")
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(.red)
                     .controlSize(.large)
                     .disabled(!clean.canExecuteCleanup)
                 }
@@ -912,12 +911,7 @@ struct CleanView: View {
     }
 
     private func badge(_ text: String, tint: Color) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .medium))
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-            .foregroundStyle(tint)
+        TesseraBadge(text: text, tint: tint)
     }
 
     private func dedupStageText(_ stage: CoreDedupProgress.Stage) -> String {

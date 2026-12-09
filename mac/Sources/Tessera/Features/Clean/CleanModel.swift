@@ -180,6 +180,7 @@ final class CleanModel {
     private(set) var runningReviewPaths: Set<String> = []
     private(set) var reviewPhase: CleanReviewPhase?
     private(set) var trashProgress: TrashProgress?
+    var resultDetailsExpanded = false
 
     private(set) var fullDiskAccess: Bool?
 
@@ -1314,6 +1315,7 @@ final class CleanModel {
             return $0.path < $1.path
         }
         reviewItems = frozen
+        resultDetailsExpanded = false
         reviewPhase = .review
     }
 
@@ -1636,6 +1638,7 @@ final class CleanModel {
         reviewItems = []
         runningReviewPaths = []
         trashProgress = nil
+        resultDetailsExpanded = false
     }
 
     // MARK: Filtering & Grouping Helpers

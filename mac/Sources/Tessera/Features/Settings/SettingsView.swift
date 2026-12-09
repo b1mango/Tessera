@@ -87,7 +87,7 @@ struct SettingsDialogView: View {
                     lineWidth: 0.75
                 )
         )
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.48 : 0.20), radius: 28, y: 12)
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.10), radius: 14, y: 6)
     }
 
     // MARK: Left Navigation Rail
@@ -112,7 +112,7 @@ struct SettingsDialogView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 9) {
+                    HStack(spacing: 8) {
                         Image(systemName: tab.symbol)
                             .font(.system(size: 13))
                             .frame(width: 18)
@@ -122,7 +122,7 @@ struct SettingsDialogView: View {
                             .foregroundStyle(isSelected ? .primary : .secondary)
                         Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -647,8 +647,8 @@ struct SettingsDialogView: View {
             Spacer(minLength: 12)
             control()
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 
     private var cardSurface: some View {

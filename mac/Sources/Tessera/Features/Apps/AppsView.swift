@@ -119,13 +119,12 @@ struct AppsView: View {
             Spacer(minLength: 8)
             Button(L10n.string("apps.batch.clear")) { apps.uncheckAll() }
                 .buttonStyle(.borderless)
-            Button(role: .destructive) {
+            Button {
                 apps.beginTrashReview()
             } label: {
                 Label(L10n.string("apps.batch.trash"), systemImage: "trash")
             }
             .buttonStyle(.borderedProminent)
-            .tint(.red)
         }
         .controlSize(.small)
         .padding(.horizontal, 14)

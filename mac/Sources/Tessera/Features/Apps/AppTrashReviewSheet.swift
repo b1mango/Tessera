@@ -1,25 +1,39 @@
 import AppKit
 import SwiftUI
 
-/// M5 Complete Uninstall Review Sheet:
-/// shows apps + 3-tier confidence associated leftovers (only High checked by default),
-/// install-source smart options (bundled uninstaller, Homebrew Cask, `.pkg` receipt forget),
-/// running-app stop confirmation, and full per-item + command execution results.
+/// Minimalist, beginner-friendly Complete Uninstall Review Sheet (`560×520`).
+/// Follows `ui-guide` Track A: hero total freed size as the single focal highlight,
+/// associated settings/caches collapsed by default with one master switch, plain-language
+/// categories, advanced options tucked into a calm disclosure, and recoverable Trash footer.
 struct AppTrashReviewSheet: View {
     let apps: AppsModel
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var stageKey: String {
+        switch apps.trashPhase {
+        case .finished: "finished"
+        case .running: "running"
+        case .review, .confirmingStopRunning, nil: "review"
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             switch apps.trashPhase {
             case .finished(let report):
                 result(report)
+                    .transition(.opacity)
             case .running:
-                review(running: true)
+                runningView
+                    .transition(.opacity)
             case .review, .confirmingStopRunning, nil:
-                review(running: false)
+                review
+                    .transition(.opacity)
             }
         }
-        .frame(width: 680, height: 580)
+        .frame(width: 560, height: 520)
+        .animation(reduceMotion ? nil : TesseraMotion.emphasized, value: stageKey)
         .alert(
             stopRunningTitle,
             isPresented: Binding(
@@ -46,428 +60,604 @@ struct AppTrashReviewSheet: View {
         return L10n.format("trash.stopRunning.titleMany", Format.count(names.count))
     }
 
-    // MARK: Review
+    // MARK: 4-Layer Minimalist Review
 
-    private func review(running: Bool) -> some View {
+    private var review: some View {
         VStack(alignment: .leading, spacing: 0) {
-            reviewHeader
+            heroHeader
+
             Divider()
-            if apps.isScanningPlans {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(L10n.string("uninstall.review.scanning"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 10)
-                .background(.bar)
-                Divider()
-            }
-            sourceOptionsBar(running: running)
-            List {
-                Section(L10n.format("uninstall.review.section.apps", Format.count(apps.trashCandidates.count))) {
-                    ForEach(apps.trashCandidates) { record in
-                        candidateRow(record)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if apps.trashCandidates.count > 1 {
+                        multiAppCard
+                    }
+
+                    leftoversCard
+
+                    if let bundled = apps.detectedBundledUninstallers.first {
+                        bundledUninstallerBar(bundled)
+                    }
+
+                    if let result = apps.bundledUninstallerResult {
+                        bundledUninstallerFeedback(result)
+                    }
+
+                    if hasAdvancedOptions {
+                        advancedOptionsDisclosure
                     }
                 }
-                if !apps.isScanningPlans {
-                    let high = apps.leftovers(for: .high)
-                    let medium = apps.leftovers(for: .medium)
-                    let low = apps.leftovers(for: .low)
-                    if high.isEmpty && medium.isEmpty && low.isEmpty {
-                        Section {
-                            Text(L10n.string("uninstall.review.noLeftovers"))
-                                .font(.system(size: 12))
+                .padding(20)
+            }
+
+            Divider()
+
+            reviewFooter(running: false)
+        }
+    }
+
+    // Layer 1: Hero Summary Header
+
+    private var heroHeader: some View {
+        let appBytes = apps.trashCandidates.reduce(UInt64(0)) { $0 &+ $1.sizeBytes }
+        let selectedDataBytes = apps.selectedLeftoversBytes
+        let totalBytes = appBytes &+ selectedDataBytes
+
+        return HStack(alignment: .top, spacing: 16) {
+            if apps.trashCandidates.count == 1, let single = apps.trashCandidates.first {
+                Image(nsImage: apps.icon(for: single))
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 56, height: 56)
+            } else {
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.system(size: 28))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 56, height: 56)
+                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(headerTitle)
+                    .font(TesseraFont.section)
+                    .lineLimit(1)
+
+                Text(Format.bytes(totalBytes))
+                    .font(TesseraFont.hero)
+                    .monospacedDigit()
+                    .contentTransition(reduceMotion ? .identity : .numericText(value: Double(totalBytes)))
+                    .animation(reduceMotion ? nil : TesseraMotion.emphasized, value: totalBytes)
+
+                if apps.isScanningPlans {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(L10n.string("uninstall.review.scanning"))
+                            .font(TesseraFont.meta)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text(
+                        L10n.format(
+                            "uninstall.review.sizeBreakdown",
+                            Format.bytes(appBytes),
+                            Format.bytes(selectedDataBytes)
+                        )
+                    )
+                    .font(TesseraFont.meta)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                }
+
+                if !apps.runningCandidatePaths.isEmpty {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 6, height: 6)
+                        Text(L10n.string("uninstall.review.runningHint"))
+                            .font(TesseraFont.meta)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(20)
+    }
+
+    private var headerTitle: String {
+        if apps.trashCandidates.count == 1, let single = apps.trashCandidates.first {
+            return L10n.format("uninstall.review.titleSingle", single.name)
+        }
+        return L10n.format("uninstall.review.titleMulti", Format.count(apps.trashCandidates.count))
+    }
+
+    private var multiAppCard: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(apps.trashCandidates.enumerated()), id: \.element.id) { idx, record in
+                HStack(spacing: 10) {
+                    Image(nsImage: apps.icon(for: record))
+                        .resizable()
+                        .frame(width: 20, height: 20)
+                    Text(record.name)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                    if apps.runningCandidatePaths.contains(record.path) {
+                        Circle().fill(Color.orange).frame(width: 6, height: 6)
+                    }
+                    if apps.isCandidateUnverified(record) {
+                        TesseraBadge(text: L10n.string("trash.review.unverifiedBadge"))
+                    }
+                    Spacer(minLength: 8)
+                    Text(Format.bytes(record.sizeBytes))
+                        .font(TesseraFont.meta)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .help(record.path)
+                if idx < apps.trashCandidates.count - 1 {
+                    Divider().padding(.leading, 40)
+                }
+            }
+        }
+        .background(cardSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(cardBorder)
+    }
+
+    // Layer 2: Collapsible Associated Data Card (collapsed by default)
+
+    @ViewBuilder
+    private var leftoversCard: some View {
+        let high = apps.highLeftovers
+        let maybeRelated = apps.maybeRelatedLeftovers
+        let highBytes = high.reduce(UInt64(0)) { $0 &+ $1.sizeBytes }
+
+        if apps.isScanningPlans {
+            EmptyView()
+        } else if high.isEmpty && maybeRelated.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle")
+                    .foregroundStyle(.secondary)
+                Text(L10n.string("uninstall.review.noLeftovers"))
+                    .font(TesseraFont.meta)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(12)
+            .background(cardSurface)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(cardBorder)
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 10) {
+                    if !high.isEmpty {
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { apps.allHighLeftoversSelected },
+                                set: { apps.setAllHighLeftoversSelected($0) }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(.checkbox)
+                    }
+
+                    Text(L10n.string("uninstall.review.includeDataToggle"))
+                        .font(.system(size: 13, weight: .medium))
+
+                    Spacer(minLength: 8)
+
+                    Text(
+                        L10n.format(
+                            "uninstall.review.dataCountBytes",
+                            Format.count(high.count),
+                            Format.bytes(highBytes)
+                        )
+                    )
+                    .font(TesseraFont.meta)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+
+                    Button {
+                        if reduceMotion {
+                            apps.leftoverDetailsExpanded.toggle()
+                        } else {
+                            withAnimation(TesseraMotion.emphasized) {
+                                apps.leftoverDetailsExpanded.toggle()
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(
+                                L10n.string(
+                                    apps.leftoverDetailsExpanded
+                                        ? "uninstall.review.hideDetails"
+                                        : "uninstall.review.showDetails"
+                                )
+                            )
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .rotationEffect(.degrees(apps.leftoverDetailsExpanded ? 90 : 0))
+                        }
+                        .font(TesseraFont.meta)
+                        .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+
+                if apps.leftoverDetailsExpanded {
+                    if !high.isEmpty {
+                        Divider()
+                        VStack(spacing: 0) {
+                            ForEach(Array(high.enumerated()), id: \.element.id) { idx, item in
+                                compactLeftoverRow(item, showReason: false)
+                                if idx < high.count - 1 {
+                                    Divider().padding(.leading, 36)
+                                }
+                            }
+                        }
+                    }
+
+                    if !maybeRelated.isEmpty {
+                        Divider()
+                        DisclosureGroup(
+                            isExpanded: Binding(
+                                get: { apps.maybeRelatedExpanded },
+                                set: { apps.maybeRelatedExpanded = $0 }
+                            )
+                        ) {
+                            VStack(spacing: 0) {
+                                ForEach(Array(maybeRelated.enumerated()), id: \.element.id) { idx, item in
+                                    compactLeftoverRow(item, showReason: true)
+                                    if idx < maybeRelated.count - 1 {
+                                        Divider().padding(.leading, 36)
+                                    }
+                                }
+                            }
+                            .padding(.top, 4)
+                        } label: {
+                            Text(L10n.format("uninstall.review.maybeRelated", Format.count(maybeRelated.count)))
+                                .font(TesseraFont.meta)
                                 .foregroundStyle(.secondary)
                         }
-                    } else {
-                        if !high.isEmpty {
-                            Section(L10n.format("uninstall.review.section.high", Format.count(high.count))) {
-                                ForEach(high) { leftoverRow($0, running: running) }
-                            }
-                        }
-                        if !medium.isEmpty {
-                            Section(L10n.format("uninstall.review.section.medium", Format.count(medium.count))) {
-                                ForEach(medium) { leftoverRow($0, running: running) }
-                            }
-                        }
-                        if !low.isEmpty {
-                            Section(L10n.format("uninstall.review.section.low", Format.count(low.count))) {
-                                ForEach(low) { leftoverRow($0, running: running) }
-                            }
-                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
                     }
                 }
             }
-            .listStyle(.inset)
-            Divider()
-            reviewFooter(running: running)
+            .background(cardSurface)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(cardBorder)
         }
     }
 
-    private var reviewHeader: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label(
-                L10n.format(
-                    "uninstall.review.title",
-                    Format.count(apps.trashCandidates.count),
-                    Format.bytes(apps.trashCandidatesBytes)
-                ),
-                systemImage: "trash"
-            )
-            .font(.system(size: 15, weight: .semibold))
-            .monospacedDigit()
-            Text(
-                L10n.format(
-                    "uninstall.review.subtitle",
-                    Format.count(apps.selectedLeftovers.count),
-                    Format.bytes(apps.selectedLeftoversBytes)
+    private func compactLeftoverRow(_ item: AppLeftoverItem, showReason: Bool) -> some View {
+        let unverified = apps.isLeftoverUnverified(item)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { apps.isLeftoverSelected(item) },
+                        set: { apps.setLeftoverSelected(item, $0) }
+                    )
                 )
-            )
-            .font(.system(size: 12))
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-            if !apps.runningCandidatePaths.isEmpty {
-                Label(
-                    L10n.format("trash.review.running", Format.count(apps.runningCandidatePaths.count)),
-                    systemImage: "exclamationmark.triangle.fill"
-                )
-                .font(.system(size: 12))
-                .foregroundStyle(.orange)
+                .labelsHidden()
+                .toggleStyle(.checkbox)
+                .disabled(unverified)
+
+                Image(systemName: item.kind == .preferences ? "doc.text" : "folder")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16)
+
+                Text(item.name)
+                    .font(TesseraFont.body)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                TesseraBadge(text: item.kind.plainCategoryTitle)
+
+                if item.requiresAdmin {
+                    TesseraBadge(text: L10n.string("space.trash.review.elevationBadge"))
+                }
+
+                Spacer(minLength: 8)
+
+                if unverified {
+                    Text(L10n.string("trash.review.unverifiedBadge"))
+                        .font(TesseraFont.caption)
+                        .foregroundStyle(.tertiary)
+                } else {
+                    Text(Format.bytes(item.sizeBytes))
+                        .font(TesseraFont.meta)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
             }
-            if apps.matchedAnyZapRule {
-                Text(L10n.string("uninstall.review.zapAttribution"))
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
+
+            if showReason {
+                Text(item.reasonText)
+                    .font(TesseraFont.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.leading, 44)
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 16)
+        .opacity(unverified ? 0.55 : 1.0)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .help(item.path)
+        .contextMenu {
+            Button(L10n.string("action.revealInFinder")) { FinderService.reveal(item.path) }
+            Button(L10n.string("action.copyPath")) { FinderService.copyPath(item.path) }
+        }
     }
 
-    @ViewBuilder private func sourceOptionsBar(running: Bool) -> some View {
-        let uninstallers = apps.detectedBundledUninstallers
+    // Layer 3: Bundled Uninstaller & Collapsed Advanced Options
+
+    private func bundledUninstallerBar(_ entry: (app: AppRecord, path: String)) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "wrench.and.screwdriver")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+            Text(L10n.string("uninstall.review.bundledCompact"))
+                .font(TesseraFont.meta)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Spacer(minLength: 8)
+            Button(L10n.string("apps.action.openUninstaller")) {
+                apps.launchBundledUninstaller(at: entry.path, forApp: entry.app)
+            }
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(cardSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(cardBorder)
+    }
+
+    private func bundledUninstallerFeedback(_ result: CommandActionResult) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let error = result.error {
+                Text(error).font(TesseraFont.caption).foregroundStyle(.red)
+            }
+            if let logError = result.auditLogError {
+                Label(L10n.format("trash.result.auditLogFailed", logError), systemImage: "exclamationmark.triangle.fill")
+                    .font(TesseraFont.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private var hasAdvancedOptions: Bool {
+        !apps.detectedHomebrewCasks.isEmpty
+            || !apps.detectedPkgReceiptIDs.isEmpty
+            || !apps.resettableTCCAppCandidates.isEmpty
+    }
+
+    private var advancedOptionsDisclosure: some View {
         let casks = apps.detectedHomebrewCasks
         let receipts = apps.detectedPkgReceiptIDs
         let tccCandidates = apps.resettableTCCAppCandidates
-        if !uninstallers.isEmpty || !casks.isEmpty || !receipts.isEmpty || !tccCandidates.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(uninstallers, id: \.path) { entry in
-                    HStack(spacing: 10) {
-                        Image(systemName: "wrench.and.screwdriver.fill")
-                            .foregroundStyle(Color.accentColor)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(L10n.format("uninstall.review.bundledBanner", (entry.path as NSString).lastPathComponent))
-                                .font(.system(size: 12, weight: .medium))
-                            Text(L10n.string("uninstall.review.bundledHint"))
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 8)
-                        Button(L10n.string("apps.action.openUninstaller")) {
-                            apps.launchBundledUninstaller(at: entry.path, forApp: entry.app)
-                        }
-                        .controlSize(.small)
-                        .disabled(running)
-                    }
-                }
-                if let result = apps.bundledUninstallerResult {
-                    if let error = result.error {
-                        Text(error)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.red)
-                    }
-                    if let logError = result.auditLogError {
-                        Label(
-                            L10n.format("trash.result.auditLogFailed", logError),
-                            systemImage: "exclamationmark.triangle.fill"
-                        )
-                        .font(.system(size: 11))
-                        .foregroundStyle(.orange)
-                    }
-                }
+
+        return DisclosureGroup(
+            isExpanded: Binding(
+                get: { apps.advancedOptionsExpanded },
+                set: { apps.advancedOptionsExpanded = $0 }
+            )
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
                 ForEach(casks, id: \.app.path) { entry in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Toggle(
-                            L10n.format("uninstall.review.brewToggle", entry.token),
-                            isOn: Binding(
-                                get: { apps.isBrewCaskSelected(for: entry.app) },
-                                set: { apps.setBrewCaskSelected(for: entry.app, $0) }
-                            )
+                    Toggle(
+                        L10n.string("uninstall.review.brewToggleClean"),
+                        isOn: Binding(
+                            get: { apps.isBrewCaskSelected(for: entry.app) },
+                            set: { apps.setBrewCaskSelected(for: entry.app, $0) }
                         )
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 12))
-                        .disabled(running || apps.isCandidateUnverified(entry.app))
-                        if apps.isBrewCaskSelected(for: entry.app) {
-                            Text(L10n.string("uninstall.review.brewHint"))
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .padding(.leading, 18)
-                        }
-                    }
+                    )
+                    .toggleStyle(.checkbox)
+                    .font(TesseraFont.meta)
+                    .disabled(apps.isCandidateUnverified(entry.app))
+                    .help("brew uninstall --cask \(entry.token)")
                 }
+
                 if !receipts.isEmpty {
                     Toggle(
-                        L10n.format("uninstall.review.pkgForgetToggle", Format.count(receipts.count)),
+                        L10n.format("uninstall.review.pkgForgetToggleClean", Format.count(receipts.count)),
                         isOn: Binding(
                             get: { apps.forgetPkgReceipts },
                             set: { apps.forgetPkgReceipts = $0 }
                         )
                     )
                     .toggleStyle(.checkbox)
-                    .font(.system(size: 12))
-                    .disabled(running)
+                    .font(TesseraFont.meta)
                 }
+
                 if !tccCandidates.isEmpty {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Toggle(
-                            L10n.format("uninstall.review.tccResetToggle", Format.count(tccCandidates.count)),
-                            isOn: Binding(
-                                get: { apps.resetTCCBeforeUninstall },
-                                set: { apps.resetTCCBeforeUninstall = $0 }
-                            )
+                    Toggle(
+                        L10n.string("uninstall.review.tccResetToggleClean"),
+                        isOn: Binding(
+                            get: { apps.resetTCCBeforeUninstall },
+                            set: { apps.resetTCCBeforeUninstall = $0 }
                         )
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 12))
-                        .disabled(running)
-                        if apps.resetTCCBeforeUninstall {
-                            Text(L10n.string("uninstall.review.tccResetHint"))
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .padding(.leading, 18)
-                        }
-                    }
+                    )
+                    .toggleStyle(.checkbox)
+                    .font(TesseraFont.meta)
+                    .help(L10n.string("uninstall.review.tccResetHintClean"))
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 10)
-            .background(.bar)
-            Divider()
-        }
-    }
-
-    private func candidateRow(_ record: AppRecord) -> some View {
-        HStack(spacing: 10) {
-            Image(nsImage: apps.icon(for: record))
-                .resizable()
-                .frame(width: 32, height: 32)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(record.name)
-                        .font(.system(size: 13, weight: .medium))
-                        .lineLimit(1)
-                    badge(record.installSource.title, color: .secondary)
-                    if apps.runningCandidatePaths.contains(record.path) {
-                        badge(L10n.string("trash.review.runningBadge"), color: .orange)
-                    }
-                    if apps.isCandidateUnverified(record) {
-                        badge(L10n.string("trash.review.unverifiedBadge"), color: .red)
-                    }
-                }
-                Text(record.path)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-            }
-            Spacer(minLength: 8)
-            Text(Format.bytes(record.sizeBytes))
-                .font(.system(size: 12))
-                .monospacedDigit()
+            .padding(.top, 8)
+            .padding(.leading, 4)
+        } label: {
+            Text(L10n.string("uninstall.review.moreOptions"))
+                .font(TesseraFont.meta)
                 .foregroundStyle(.secondary)
         }
-        .padding(.vertical, 3)
+        .padding(.horizontal, 4)
     }
 
-    private func leftoverRow(_ item: AppLeftoverItem, running: Bool) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Toggle(
-                "",
-                isOn: Binding(
-                    get: { apps.isLeftoverSelected(item) },
-                    set: { apps.setLeftoverSelected(item, $0) }
-                )
-            )
-            .labelsHidden()
-            .toggleStyle(.checkbox)
-            .padding(.top, 2)
-            .disabled(running || apps.isLeftoverUnverified(item))
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(item.name)
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
-                    badge(item.kind.title, color: confidenceColor(item.confidence))
-                    if item.requiresAdmin {
-                        badge(L10n.string("space.trash.review.elevationBadge"), color: .orange)
-                    }
-                    if apps.isLeftoverUnverified(item) {
-                        badge(L10n.string("trash.review.unverifiedBadge"), color: .red)
-                    }
-                }
-                Text(item.reasonText)
-                    .font(.system(size: 11))
-                    .foregroundStyle(item.confidence == .low ? .orange : .secondary)
-                    .lineLimit(2)
-                Text(item.path)
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-            }
-            Spacer(minLength: 6)
-            Button {
-                FinderService.reveal(item.path)
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.borderless)
-            .help(L10n.string("action.revealInFinder"))
-            Text(Format.bytes(item.sizeBytes))
-                .font(.system(size: 11.5))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-                .frame(minWidth: 56, alignment: .trailing)
-        }
-        .padding(.vertical, 2)
-    }
+    // Layer 4: Calm Footer
 
     private func reviewFooter(running: Bool) -> some View {
-        let totalSelectedCount = apps.trashCandidates.count + apps.selectedLeftovers.count
-        return HStack {
-            if running {
-                ProgressView().controlSize(.small)
-                Text(L10n.string("trash.review.working"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+        let appCount = apps.trashCandidates.count
+        let confirmLabel = appCount == 1
+            ? L10n.string("uninstall.review.confirmSingle")
+            : L10n.format("uninstall.review.confirmMulti", Format.count(appCount))
+
+        return HStack(spacing: 12) {
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.system(size: 11))
+                Text(L10n.string("trash.footer.recoverable"))
             }
+            .font(TesseraFont.meta)
+            .foregroundStyle(.secondary)
+
             Spacer()
+
             Button(L10n.string("action.cancel")) { apps.dismissTrashFlow() }
                 .keyboardShortcut(.cancelAction)
                 .disabled(running)
-            Button(role: .destructive) {
+
+            Button {
                 apps.confirmTrash()
             } label: {
-                Text(L10n.format("uninstall.review.confirm", Format.count(totalSelectedCount)))
+                Text(confirmLabel)
             }
             .buttonStyle(.borderedProminent)
-            .tint(.red)
-            .disabled(running || apps.isScanningPlans || !apps.hasVerifiedTrashCandidates)
+            .disabled(running || apps.isScanningPlans || apps.trashCandidates.isEmpty)
         }
         .padding(16)
     }
 
-    private func badge(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .medium))
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
-            .foregroundStyle(color)
-    }
+    // MARK: Running Progress
 
-    private func confidenceColor(_ confidence: LeftoverConfidence) -> Color {
-        switch confidence {
-        case .high: .green
-        case .medium: .blue
-        case .low: .orange
+    private var runningView: some View {
+        let totalBytes = apps.trashCandidatesBytes
+        let primaryLabel = apps.trashCandidates.count == 1
+            ? (apps.trashCandidates.first?.name ?? "")
+            : L10n.format("uninstall.review.titleMulti", Format.count(apps.trashCandidates.count))
+
+        return VStack(spacing: 0) {
+            OperationProgressView(
+                primaryMetric: Format.bytes(totalBytes),
+                primaryNumericValue: Double(totalBytes),
+                subtitle: primaryLabel,
+                statusText: L10n.string("trash.review.working"),
+                countText: nil,
+                currentItem: "",
+                fraction: nil,
+                tint: .accentColor
+            )
+            Divider()
+            reviewFooter(running: true)
         }
     }
 
-    // MARK: Result
+    // MARK: Result (Failures expanded first, successes collapsed)
 
     private func result(_ report: TrashBatchReport) -> some View {
+        let failures = report.failed
+        let successes = report.succeeded
         let commandResults = apps.lastTCCResetResults + apps.lastCaskResults + apps.lastPkgForgetResults
-        let hasFailure = !report.failed.isEmpty || commandResults.contains(where: { !$0.succeeded })
+        let failedCommands = commandResults.filter { !$0.succeeded }
+        let hasFailure = !failures.isEmpty || !failedCommands.isEmpty
+
         return VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 Label(
-                    L10n.format(
-                        "trash.result.title",
-                        Format.count(report.succeeded.count + commandResults.filter(\.succeeded).count),
-                        Format.bytes(report.freedBytes)
-                    ),
+                    L10n.format("trash.result.title", Format.count(successes.count), Format.bytes(report.freedBytes)),
                     systemImage: hasFailure ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
                 )
-                .font(.system(size: 15, weight: .semibold))
+                .font(TesseraFont.section)
                 .monospacedDigit()
                 .foregroundStyle(hasFailure ? Color.orange : Color.green)
+
                 Text(L10n.string(hasFailure ? "trash.result.someFailed" : "trash.result.allDone"))
-                    .font(.system(size: 12))
+                    .font(TesseraFont.meta)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+
                 if let logError = report.auditLogError {
                     Label(L10n.format("trash.result.auditLogFailed", logError), systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5))
+                        .font(TesseraFont.meta)
                         .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(20)
+
             Divider()
-            List {
-                if !report.items.isEmpty {
-                    ForEach(report.items) { item in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Image(systemName: item.succeeded ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                                .foregroundStyle(item.succeeded ? Color.green : Color.red)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.name).font(.system(size: 13, weight: .medium))
-                                Text(item.path)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                if let error = item.error {
-                                    Text(error)
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.red)
-                                        .fixedSize(horizontal: false, vertical: true)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if !failures.isEmpty || !failedCommands.isEmpty {
+                        VStack(spacing: 0) {
+                            ForEach(Array(failures.enumerated()), id: \.element.id) { idx, item in
+                                resultRow(title: item.name, subtitle: item.error ?? item.path, bytes: item.bytes, succeeded: false)
+                                if idx < failures.count - 1 || !failedCommands.isEmpty {
+                                    Divider().padding(.leading, 32)
                                 }
                             }
-                            Spacer(minLength: 8)
-                            Text(Format.bytes(item.bytes))
-                                .font(.system(size: 12))
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
+                            ForEach(Array(failedCommands.enumerated()), id: \.element.id) { idx, cmd in
+                                resultRow(title: cmd.title, subtitle: cmd.error ?? cmd.command, bytes: nil, succeeded: false)
+                                if idx < failedCommands.count - 1 {
+                                    Divider().padding(.leading, 32)
+                                }
+                            }
                         }
-                        .padding(.vertical, 3)
+                        .background(cardSurface)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(cardBorder)
                     }
-                }
-                if !commandResults.isEmpty {
-                    Section(L10n.string("uninstall.result.commandsTitle")) {
-                        ForEach(commandResults) { cmd in
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Image(systemName: cmd.succeeded ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                                    .foregroundStyle(cmd.succeeded ? Color.green : Color.red)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(cmd.title).font(.system(size: 12.5, weight: .medium))
-                                    Text(cmd.command)
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
-                                    if let error = cmd.error {
-                                        Text(error)
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.red)
-                                            .fixedSize(horizontal: false, vertical: true)
+
+                    let succeededTotal = successes.count + commandResults.filter(\.succeeded).count
+                    if succeededTotal > 0 {
+                        DisclosureGroup(
+                            isExpanded: Binding(
+                                get: { apps.resultDetailsExpanded },
+                                set: { apps.resultDetailsExpanded = $0 }
+                            )
+                        ) {
+                            VStack(spacing: 0) {
+                                ForEach(Array(successes.enumerated()), id: \.element.id) { idx, item in
+                                    resultRow(title: item.name, subtitle: item.path, bytes: item.bytes, succeeded: true)
+                                    if idx < successes.count - 1 || !commandResults.filter(\.succeeded).isEmpty {
+                                        Divider().padding(.leading, 32)
+                                    }
+                                }
+                                let okCmds = commandResults.filter(\.succeeded)
+                                ForEach(Array(okCmds.enumerated()), id: \.element.id) { idx, cmd in
+                                    resultRow(title: cmd.title, subtitle: cmd.command, bytes: nil, succeeded: true)
+                                    if idx < okCmds.count - 1 {
+                                        Divider().padding(.leading, 32)
                                     }
                                 }
                             }
-                            .padding(.vertical, 2)
+                            .background(cardSurface)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(cardBorder)
+                            .padding(.top, 6)
+                        } label: {
+                            Text(L10n.format("trash.result.succeededToggle", Format.count(succeededTotal)))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
+                .padding(16)
             }
-            .listStyle(.inset)
+
             Divider()
+
             HStack {
                 Button(L10n.string("trash.result.openLog")) {
                     FinderService.reveal(apps.trashService.log.fileURL.path)
@@ -476,8 +666,48 @@ struct AppTrashReviewSheet: View {
                 Spacer()
                 Button(L10n.string("trash.result.done")) { apps.dismissTrashFlow() }
                     .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
             }
             .padding(16)
         }
+    }
+
+    private func resultRow(title: String, subtitle: String, bytes: UInt64?, succeeded: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: succeeded ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(succeeded ? Color.green : Color.red)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(succeeded ? TesseraFont.mono : TesseraFont.caption)
+                    .foregroundStyle(succeeded ? Color.secondary : Color.red)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            if let bytes {
+                Text(Format.bytes(bytes))
+                    .font(TesseraFont.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    // MARK: Styling
+
+    private var cardSurface: some View {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(Color(nsColor: .controlBackgroundColor))
+    }
+
+    private var cardBorder: some View {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.08), lineWidth: 0.5)
     }
 }
