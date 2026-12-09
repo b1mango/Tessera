@@ -1435,10 +1435,87 @@ struct TrashService {
             }
         }
 
-        // Phase 2b: Escalate permission-blocked Trash items through Finder in a
-        // single batch so Touch ID / administrator authentication prompts once.
+        // Phase 2b: Escalate permission-blocked Trash items through Finder.
+        // When `preExecuteCheck` is supplied, submit one item at a time so each
+        // item is re-verified immediately before Finder acts on it; otherwise batch
+        // so Touch ID / administrator authentication prompts once.
         if !permanent, let elevated = recycleElevated, !needsElevation.isEmpty {
-            if let shouldContinue, !shouldContinue() {
+            if let preExecuteCheck {
+                for item in needsElevation {
+                    if let shouldContinue, !shouldContinue() {
+                        let message = L10n.string("trash.error.permissionChanged")
+                        outcomes[item.index].error = message
+                        do {
+                            try writeLog(
+                                operationID: item.operationID, phase: "result", target: item.target,
+                                result: "rejected", error: message)
+                        } catch { recordAuditError(error) }
+                        continue
+                    }
+                    if let rejection = rejection(for: item.target.url, resolveLinks: true) {
+                        outcomes[item.index].error = rejection.message
+                        do {
+                            try writeLog(
+                                operationID: item.operationID, phase: "result", target: item.target,
+                                result: "rejected", error: rejection.message)
+                        } catch { recordAuditError(error) }
+                        continue
+                    }
+                    if FileIdentity.capture(atPath: item.target.url.path) != item.verifiedIdentity {
+                        let message = TrashRejection.identityChanged.message
+                        outcomes[item.index].error = message
+                        do {
+                            try writeLog(
+                                operationID: item.operationID, phase: "result", target: item.target,
+                                result: "rejected", error: message)
+                        } catch { recordAuditError(error) }
+                        continue
+                    }
+                    if let rejectionMessage = preExecuteCheck(item.target) {
+                        outcomes[item.index].error = rejectionMessage
+                        do {
+                            try writeLog(
+                                operationID: item.operationID, phase: "result", target: item.target,
+                                result: "rejected", error: rejectionMessage)
+                        } catch { recordAuditError(error) }
+                        continue
+                    }
+                    do {
+                        try await elevated([item.target.url])
+                        do {
+                            try writeLog(
+                                operationID: item.operationID, phase: "result", target: item.target,
+                                result: "success", error: nil)
+                        } catch { recordAuditError(error) }
+                    } catch {
+                        let message = Self.describeError(error)
+                        switch FileIdentity.probe(atPath: item.target.url.path) {
+                        case .absent:
+                            do {
+                                try writeLog(
+                                    operationID: item.operationID, phase: "result", target: item.target,
+                                    result: "success", error: nil)
+                            } catch { recordAuditError(error) }
+                        case .present:
+                            outcomes[item.index].error = message
+                            do {
+                                try writeLog(
+                                    operationID: item.operationID, phase: "result", target: item.target,
+                                    result: "failed", error: message)
+                            } catch { recordAuditError(error) }
+                        case .inaccessible(let err):
+                            let probeMessage = Self.describeError(
+                                NSError(domain: NSPOSIXErrorDomain, code: Int(err)))
+                            outcomes[item.index].error = probeMessage
+                            do {
+                                try writeLog(
+                                    operationID: item.operationID, phase: "result", target: item.target,
+                                    result: "failed", error: probeMessage)
+                            } catch { recordAuditError(error) }
+                        }
+                    }
+                }
+            } else if let shouldContinue, !shouldContinue() {
                 let message = L10n.string("trash.error.permissionChanged")
                 for item in needsElevation {
                     outcomes[item.index].error = message
@@ -1465,13 +1542,6 @@ struct TrashService {
                             try writeLog(
                                 operationID: item.operationID, phase: "result", target: item.target,
                                 result: "rejected", error: message)
-                        } catch { recordAuditError(error) }
-                    } else if let rejectionMessage = preExecuteCheck?(item.target) {
-                        outcomes[item.index].error = rejectionMessage
-                        do {
-                            try writeLog(
-                                operationID: item.operationID, phase: "result", target: item.target,
-                                result: "rejected", error: rejectionMessage)
                         } catch { recordAuditError(error) }
                     } else {
                         elevatedReady.append(item)

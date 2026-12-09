@@ -832,8 +832,8 @@ final class SpaceModel {
         let saveGen = cacheSaveGeneration
         let workGen = workGeneration
         let locGen = locationGeneration
+        let clearEpoch = ScanCacheClearEpoch.current()
         Task {
-            let clearEpoch = await ScanCacheCoordinator.shared.currentClearEpoch()
             if persist, let rootPath, self.workGeneration == workGen {
                 _ = await ScanCacheCoordinator.shared.saveIfLatest(
                     tree: tree, rootPath: rootPath, generation: saveGen, expectedClearEpoch: clearEpoch)
@@ -883,8 +883,8 @@ final class SpaceModel {
         let rootPath = next.rootPath
         cacheSaveGeneration &+= 1
         let saveGen = cacheSaveGeneration
+        let clearEpoch = ScanCacheClearEpoch.current()
         Task {
-            let clearEpoch = await ScanCacheCoordinator.shared.currentClearEpoch()
             if let rootPath, self.workGeneration == workGen {
                 _ = await ScanCacheCoordinator.shared.saveIfLatest(
                     tree: next, rootPath: rootPath, generation: saveGen, expectedClearEpoch: clearEpoch)

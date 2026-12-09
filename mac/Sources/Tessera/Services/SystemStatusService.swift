@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import os
 
 /// Capacity of one mounted volume.
 struct VolumeSnapshot: Sendable, Equatable {
@@ -328,16 +329,33 @@ enum ScanCache {
     }
 }
 
+/// Synchronous lock-protected epoch for scan cache clears so callers can bind
+/// a tree snapshot to the current clear epoch BEFORE scheduling an async save task.
+enum ScanCacheClearEpoch {
+    private static let state = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+
+    static func current() -> UInt64 {
+        state.withLock { $0 }
+    }
+
+    @discardableResult
+    static func advance() -> UInt64 {
+        state.withLock { value in
+            value &+= 1
+            return value
+        }
+    }
+}
+
 /// Serializes cache writes and clears per canonical root path and drops stale
 /// snapshots so a slow background save from an earlier scan can never overwrite
 /// a newer cache or race with «Clear Cache».
 actor ScanCacheCoordinator {
     static let shared = ScanCacheCoordinator()
     private var latestGeneration: [String: UInt64] = [:]
-    private var clearEpoch: UInt64 = 0
 
     func currentClearEpoch() -> UInt64 {
-        clearEpoch
+        ScanCacheClearEpoch.current()
     }
 
     @discardableResult
@@ -347,7 +365,7 @@ actor ScanCacheCoordinator {
         generation: UInt64,
         expectedClearEpoch: UInt64? = nil
     ) -> Bool {
-        if let expectedClearEpoch, expectedClearEpoch != clearEpoch {
+        if let expectedClearEpoch, expectedClearEpoch != ScanCacheClearEpoch.current() {
             return false
         }
         let key = CoreTree.canonicalPath(rootPath)
@@ -397,7 +415,7 @@ actor ScanCacheCoordinator {
         let dirFD = SystemStatusService.openNoFollow(path: directory.path, expectDirectory: true)
         if dirFD < 0 {
             if errno == ENOENT {
-                clearEpoch &+= 1
+                ScanCacheClearEpoch.advance()
                 latestGeneration.removeAll()
                 return 0
             }
@@ -436,7 +454,7 @@ actor ScanCacheCoordinator {
         }
         // Only invalidate prior generations after the clear itself succeeds, and reset
         // tracked generations cleanly so future scans save normally.
-        clearEpoch &+= 1
+        ScanCacheClearEpoch.advance()
         latestGeneration.removeAll()
         return removed
     }

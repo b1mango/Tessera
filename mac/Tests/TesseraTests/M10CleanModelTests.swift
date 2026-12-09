@@ -585,4 +585,130 @@ struct M10CleanModelTests {
             #expect(summaryAfter == nil)
         }
     }
+
+    // MARK: - Round 3 Final Gate Regression Tests
+
+    @Test func r3P0AuditDirectoryInheritsDuplicateRetainedProtection() async throws {
+        for permanent in [false, true] {
+            let temp = try TemporaryTree()
+            let payload = Data((0..<(2 << 20)).map { UInt8(($0 &* 29) & 0xFF) })
+            let cacheDir = temp.url.appendingPathComponent("Library/Caches/DupHost")
+            let insideCopy = cacheDir.appendingPathComponent("copy.bin")
+            let outsideKeep = temp.url.appendingPathComponent("docs/original.bin")
+            try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: outsideKeep.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try payload.write(to: insideCopy)
+            try payload.write(to: outsideKeep)
+
+            let tree = try await scan(temp)
+            let store = CleanExclusionStore(fileURL: temp.url.appendingPathComponent("exclusions.json"))
+            var mutated: [String] = []
+            let trash = TrashService(
+                log: OperationLog(directory: temp.url.appendingPathComponent("logs")),
+                home: temp.canonicalPath,
+                recycle: { url in
+                    mutated.append(url.path)
+                    try FileManager.default.removeItem(at: url)
+                },
+                removePermanently: { url, _ in
+                    mutated.append(url.path)
+                    try FileManager.default.removeItem(at: url)
+                }
+            )
+            let model = CleanModel(exclusionStore: store, trashService: trash)
+            model.runningOwnersProvider = { [] }
+            model.updateFullDiskAccess(true)
+            model.analyze(tree: tree, applyDefaultChecks: false)
+            await waitUntil { model.phase == .ready && model.isPolicyReadyForSelection }
+            model.startDedupScan()
+            await waitUntil { model.dedupPhase == .ready }
+
+            let group = try #require(model.dedupReport?.groups.first)
+            let insidePath = CoreTree.canonicalPath(insideCopy.path)
+            let outsidePath = CoreTree.canonicalPath(outsideKeep.path)
+            let cacheDirPath = CoreTree.canonicalPath(cacheDir.path)
+
+            // User checks BOTH the duplicate copy inside `cacheDir` AND `cacheDir` itself!
+            model.setDuplicateChecked(insidePath, in: group, true)
+            model.setChecked(cacheDirPath, true)
+            model.beginReview()
+            let reviewItem = try #require(model.reviewItems.first { $0.path == cacheDirPath })
+            #expect(!reviewItem.duplicateEvidences.isEmpty)
+
+            // Now the outside retained original disappears before execution.
+            try FileManager.default.removeItem(atPath: outsidePath)
+            await model.performTrash(permanent: permanent, forceStopRunning: false)
+            // Deleting `cacheDir` MUST be blocked so `insideCopy` (now the last surviving copy) is preserved!
+            #expect(mutated.isEmpty)
+            #expect(FileManager.default.fileExists(atPath: insidePath))
+        }
+    }
+
+    @Test func r3P1StaleSnapshotAnalysisDuringPolicyMutationCannotUnlockNewEpoch() async throws {
+        let temp = try TemporaryTree()
+        try temp.file("Library/Caches/One/blob.bin", bytes: 16_384)
+        let tree = try await scan(temp)
+        let store = CleanExclusionStore(fileURL: temp.url.appendingPathComponent("exclusions.json"))
+        let trash = TrashService(
+            log: OperationLog(directory: temp.url.appendingPathComponent("logs")),
+            home: temp.canonicalPath
+        )
+        let model = CleanModel(exclusionStore: store, trashService: trash)
+        model.runningOwnersProvider = { [] }
+        model.updateFullDiskAccess(true)
+        model.analyze(tree: tree, applyDefaultChecks: true)
+        await waitUntil { model.phase == .ready && model.isPolicyReadyForSelection }
+
+        // Start a policy mutation and immediately trigger a tree analysis before the write finishes.
+        model.updatePreferences { $0.buildDormantDays = 60 }
+        let targetEpoch = model.policyEpoch
+        #expect(model.savedPolicyEpoch < targetEpoch)
+        model.analyze(tree: tree, applyDefaultChecks: false)
+        // Must remain locked until the saved policy epoch catches up AND re-analysis finishes.
+        #expect(!model.isPolicyReadyForSelection)
+        await waitUntil {
+            model.pendingPolicyMutations == 0
+                && model.savedPolicyEpoch == targetEpoch
+                && model.reportPolicyEpoch == targetEpoch
+        }
+        #expect(model.isPolicyReadyForSelection)
+    }
+
+    @Test func r3P1OrdinaryRootFdaRevokeCancelsDedupAndClearsFinishedTrashSummary() async throws {
+        let temp = try TemporaryTree()
+        let fakeHome = try TemporaryTree()
+        try temp.file("project/Cargo.toml", bytes: 128)
+        let artifact = try temp.file("project/target/app.o", bytes: 16_384)
+        let staleDate = Date(timeIntervalSinceNow: -30 * 86400)
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: artifact.path)
+        try FileManager.default.setAttributes(
+            [.modificationDate: staleDate], ofItemAtPath: artifact.deletingLastPathComponent().path)
+        try fakeHome.file(".Trash/item.bin", bytes: 8192)
+
+        let tree = try await scan(temp)
+        let store = CleanExclusionStore(fileURL: temp.url.appendingPathComponent("exclusions.json"))
+        let trash = TrashService(
+            log: OperationLog(directory: temp.url.appendingPathComponent("logs")),
+            home: fakeHome.canonicalPath,
+            recycle: { url in try FileManager.default.removeItem(at: url) }
+        )
+        let model = CleanModel(exclusionStore: store, trashService: trash)
+        model.runningOwnersProvider = { [] }
+        model.updateFullDiskAccess(true)
+        model.analyze(tree: tree, applyDefaultChecks: true)
+        await waitUntil { model.phase == .ready && model.totalCheckedCount == 1 }
+        model.beginReview()
+        await model.performTrash(permanent: false, forceStopRunning: false)
+        model.startDedupScan()
+
+        // Revoke FDA on an ordinary non-protected root (temp != fakeHome):
+        // ordinary report stays, dedup is cancelled cleanly, and finished trashSummary is cleared.
+        model.updateFullDiskAccess(false)
+        #expect(!model.isRunningDedup)
+        #expect(model.report != nil)
+        #expect(model.report?.trash == nil)
+        if case .finished(_, _, let summaryAfter) = model.reviewPhase {
+            #expect(summaryAfter == nil)
+        }
+    }
 }
