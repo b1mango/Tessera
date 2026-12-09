@@ -1,36 +1,28 @@
-# A slash-separated pattern matches a complete directory-path suffix.
-# Single-component patterns match the directory name. First match wins.
-
-[[rules]]
-id = "xcode-derived-data"
-name_zh = "Xcode 派生数据"
-name_en = "Xcode Derived Data"
-category = 1
-match_patterns = ["Library/Developer/Xcode/DerivedData", "DerivedData"]
-reason_zh = "Xcode 在这里保存编译中间产物和索引。"
-reason_en = "Xcode stores build intermediates and indexes here."
-regenerable = true
-regenerate_how_zh = "重新构建项目，Xcode 会重新生成文件和索引。"
-regenerate_how_en = "Rebuild the project to regenerate these files and indexes."
-cleanable = true
+version = 2
 
 [[rules]]
 id = "project-builds"
-name_zh = "项目构建产物"
-name_en = "Project build artifacts"
+name_zh = "Rust / Maven 构建产物"
+name_en = "Rust / Maven build output"
 category = 1
-match_patterns = ["target", ".build", ".next", ".gradle/caches", "CMakeFiles"]
+match_patterns = ["target"]
 reason_zh = "这些目录通常由构建工具生成，复核时请确认不含手工保存的文件。"
 reason_en = "Build tools usually generate these directories. Check for manually saved files before removing them."
 regenerable = true
 regenerate_how_zh = "使用项目原有的构建命令重新构建。"
 regenerate_how_en = "Run the project's usual build command again."
 cleanable = true
+tier = 1
+anchor_siblings = ["Cargo.toml", "pom.xml"]
+min_dormant_days = 14
+expand_children = false
+consequence_zh = "下次使用时需要重新生成或下载。"
+consequence_en = "The next use requires rebuilding or downloading this data."
 
 [[rules]]
 id = "javascript-dependencies"
-name_zh = "JavaScript 项目依赖"
-name_en = "JavaScript project dependencies"
+name_zh = "JavaScript 依赖"
+name_en = "JavaScript dependencies"
 category = 1
 match_patterns = ["node_modules"]
 reason_zh = "每个工作区可能保存独立的依赖副本。"
@@ -39,32 +31,202 @@ regenerable = true
 regenerate_how_zh = "在有清单及锁文件的项目中重新执行包管理器的安装命令。"
 regenerate_how_en = "Reinstall with the project's package manager using its manifest and lockfile."
 cleanable = true
+tier = 1
+anchor_siblings = ["package.json"]
+min_dormant_days = 14
+expand_children = false
+consequence_zh = "下次使用时需要重新生成或下载。"
+consequence_en = "The next use requires rebuilding or downloading this data."
 
 [[rules]]
-id = "package-caches"
-name_zh = "包管理器缓存"
-name_en = "Package manager caches"
-category = 2
-match_patterns = [".npm/_cacache", ".cache/pip", ".cache/uv", ".cargo/registry/cache", ".cargo/registry/src", "Library/Caches/Homebrew", "Library/Caches/pnpm", "Library/Caches/Yarn", ".pnpm-store", "go/pkg/mod/cache"]
-reason_zh = "包管理器缓存下载内容，可能保留旧版本。"
-reason_en = "Package managers cache downloads and may retain older versions."
+id = "js-build"
+name_zh = "JavaScript 构建产物"
+name_en = "JavaScript build output"
+category = 1
+match_patterns = [".next", ".nuxt", ".turbo"]
+reason_zh = "这些目录通常由构建工具生成，复核时请确认不含手工保存的文件。"
+reason_en = "Build tools usually generate these directories. Check for manually saved files before removing them."
 regenerable = true
-regenerate_how_zh = "下次安装依赖时包管理器会重新下载，可能需要联网。"
-regenerate_how_en = "The package manager downloads these files again during installation and may need network access."
+regenerate_how_zh = "使用项目原有的构建命令重新构建。"
+regenerate_how_en = "Run the project's usual build command again."
 cleanable = true
+tier = 1
+anchor_siblings = ["package.json"]
+min_dormant_days = 14
+expand_children = false
+consequence_zh = "下次使用时需要重新生成或下载。"
+consequence_en = "The next use requires rebuilding or downloading this data."
 
 [[rules]]
-id = "user-library-caches"
-name_zh = "应用缓存"
-name_en = "Application caches"
+id = "swift-build"
+name_zh = "Swift 构建产物"
+name_en = "Swift build output"
+category = 1
+match_patterns = [".build"]
+reason_zh = "这些目录通常由构建工具生成，复核时请确认不含手工保存的文件。"
+reason_en = "Build tools usually generate these directories. Check for manually saved files before removing them."
+regenerable = true
+regenerate_how_zh = "使用项目原有的构建命令重新构建。"
+regenerate_how_en = "Run the project's usual build command again."
+cleanable = true
+tier = 1
+anchor_siblings = ["Package.swift"]
+min_dormant_days = 14
+expand_children = false
+consequence_zh = "下次使用时需要重新生成或下载。"
+consequence_en = "The next use requires rebuilding or downloading this data."
+
+[[rules]]
+id = "gradle-build"
+name_zh = "Gradle 构建产物"
+name_en = "Gradle build output"
+category = 1
+match_patterns = ["build", ".gradle"]
+reason_zh = "这些目录通常由构建工具生成，复核时请确认不含手工保存的文件。"
+reason_en = "Build tools usually generate these directories. Check for manually saved files before removing them."
+regenerable = true
+regenerate_how_zh = "使用项目原有的构建命令重新构建。"
+regenerate_how_en = "Run the project's usual build command again."
+cleanable = true
+tier = 1
+anchor_siblings = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
+min_dormant_days = 14
+expand_children = false
+consequence_zh = "下次使用时需要重新生成或下载。"
+consequence_en = "The next use requires rebuilding or downloading this data."
+
+[[rules]]
+id = "cmake-build"
+name_zh = "CMake 构建产物"
+name_en = "CMake build output"
+category = 1
+match_patterns = ["CMakeFiles"]
+reason_zh = "这些目录通常由构建工具生成，复核时请确认不含手工保存的文件。"
+reason_en = "Build tools usually generate these directories. Check for manually saved files before removing them."
+regenerable = true
+regenerate_how_zh = "使用项目原有的构建命令重新构建。"
+regenerate_how_en = "Run the project's usual build command again."
+cleanable = true
+tier = 1
+anchor_siblings = ["CMakeCache.txt"]
+min_dormant_days = 14
+expand_children = false
+consequence_zh = "下次使用时需要重新生成或下载。"
+consequence_en = "The next use requires rebuilding or downloading this data."
+
+[[rules]]
+id = "python-cache"
+name_zh = "Python 工具缓存"
+name_en = "Python tool caches"
 category = 2
-match_patterns = ["Library/Caches", "Library/Containers/Data/Library/Caches", ".cache", "__pycache__", ".pytest_cache"]
+match_patterns = ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"]
 reason_zh = "应用与工具把临时生成的数据留在缓存目录中。"
 reason_en = "Applications and tools store temporary generated data here."
 regenerable = true
 regenerate_how_zh = "再次启动应用或重新运行工具时会重建所需缓存。"
 regenerate_how_en = "Reopen the application or rerun the tool to rebuild any needed cache."
 cleanable = true
+tier = 1
+anchor_siblings = ["pyproject.toml", "setup.py", "requirements.txt", "*.py"]
+min_dormant_days = 14
+expand_children = false
+consequence_zh = "下次使用时需要重新生成或下载。"
+consequence_en = "The next use requires rebuilding or downloading this data."
+
+[[rules]]
+id = "xcode-derived-data"
+name_zh = "Xcode 派生数据"
+name_en = "Xcode derived data"
+category = 1
+match_patterns = ["Library/Developer/Xcode/DerivedData", "Library/Developer/Xcode/UserData/Previews"]
+reason_zh = "Xcode 在这里保存编译中间产物和索引。"
+reason_en = "Xcode stores build intermediates and indexes here."
+regenerable = true
+regenerate_how_zh = "重新构建项目，Xcode 会重新生成文件和索引。"
+regenerate_how_en = "Rebuild the project to regenerate these files and indexes."
+cleanable = true
+tier = 1
+anchor_siblings = []
+min_dormant_days = 14
+expand_children = false
+consequence_zh = "下次使用时需要重新生成或下载。"
+consequence_en = "The next use requires rebuilding or downloading this data."
+
+[[rules]]
+id = "package-caches"
+name_zh = "包管理器下载缓存"
+name_en = "Package download caches"
+category = 2
+match_patterns = ["Library/Caches/Homebrew", ".npm/_cacache", "Library/Caches/pnpm", ".pnpm-store", "Library/Caches/Yarn", ".cache/pip", ".cache/uv", ".cargo/registry/cache", ".cargo/registry/src", "go/pkg/mod/cache", ".gradle/caches", "Library/Caches/CocoaPods"]
+reason_zh = "包管理器缓存下载内容，可能保留旧版本。"
+reason_en = "Package managers cache downloads and may retain older versions."
+regenerable = true
+regenerate_how_zh = "下次安装依赖时包管理器会重新下载，可能需要联网。"
+regenerate_how_en = "The package manager downloads these files again during installation and may need network access."
+cleanable = true
+tier = 1
+anchor_siblings = []
+min_dormant_days = 0
+expand_children = false
+consequence_zh = "下次使用时需要重新生成或下载。"
+consequence_en = "The next use requires rebuilding or downloading this data."
+
+[[rules]]
+id = "browser-cache"
+name_zh = "浏览器页面缓存"
+name_en = "Browser resource caches"
+category = 2
+match_patterns = ["Library/Caches/Google/Chrome/Cache/Cache_Data", "Library/Caches/Google/Chrome/Code Cache", "Library/Caches/Google/Chrome/*/Cache/Cache_Data", "Library/Caches/Google/Chrome/*/Code Cache", "Library/Caches/Microsoft Edge/Cache/Cache_Data", "Library/Caches/Microsoft Edge/Code Cache", "Library/Caches/Microsoft Edge/*/Cache/Cache_Data", "Library/Caches/Microsoft Edge/*/Code Cache", "Library/Caches/company.thebrowser.Browser/Cache/Cache_Data", "Library/Caches/company.thebrowser.Browser/Code Cache", "Library/Caches/company.thebrowser.Browser/*/Cache/Cache_Data", "Library/Caches/company.thebrowser.Browser/*/Code Cache", "Library/Caches/BraveSoftware/Brave-Browser/Cache/Cache_Data", "Library/Caches/BraveSoftware/Brave-Browser/Code Cache", "Library/Caches/BraveSoftware/Brave-Browser/*/Cache/Cache_Data", "Library/Caches/BraveSoftware/Brave-Browser/*/Code Cache"]
+reason_zh = "应用与工具把临时生成的数据留在缓存目录中。"
+reason_en = "Applications and tools store temporary generated data here."
+regenerable = true
+regenerate_how_zh = "再次启动应用或重新运行工具时会重建所需缓存。"
+regenerate_how_en = "Reopen the application or rerun the tool to rebuild any needed cache."
+cleanable = true
+tier = 1
+anchor_siblings = []
+min_dormant_days = 0
+expand_children = false
+consequence_zh = "下次使用时需要重新生成或下载。"
+consequence_en = "The next use requires rebuilding or downloading this data."
+
+[[rules]]
+id = "user-library-caches"
+name_zh = "应用缓存"
+name_en = "Application caches"
+category = 2
+match_patterns = ["Library/Caches"]
+reason_zh = "应用与工具把临时生成的数据留在缓存目录中。"
+reason_en = "Applications and tools store temporary generated data here."
+regenerable = true
+regenerate_how_zh = "再次启动应用或重新运行工具时会重建所需缓存。"
+regenerate_how_en = "Reopen the application or rerun the tool to rebuild any needed cache."
+cleanable = true
+tier = 1
+anchor_siblings = []
+min_dormant_days = 0
+expand_children = true
+consequence_zh = "下次使用时需要重新生成或下载。"
+consequence_en = "The next use requires rebuilding or downloading this data."
+
+[[rules]]
+id = "old-logs"
+name_zh = "旧日志与诊断报告"
+name_en = "Old logs and diagnostics"
+category = 2
+match_patterns = ["Library/Logs", "Library/Logs/DiagnosticReports"]
+reason_zh = "此项日志已达到沉睡阈值。"
+reason_en = "These logs meet the inactivity threshold."
+regenerable = false
+regenerate_how_zh = "后续运行会产生新日志。"
+regenerate_how_en = "Future runs create new logs."
+cleanable = true
+tier = 1
+anchor_siblings = []
+min_dormant_days = 7
+expand_children = true
+consequence_zh = "历史诊断记录将丢失。"
+consequence_en = "Past diagnostic history will be lost."
 
 [[rules]]
 id = "xcode-archives"
@@ -72,9 +234,72 @@ name_zh = "Xcode 归档"
 name_en = "Xcode archives"
 category = 1
 match_patterns = ["Library/Developer/Xcode/Archives"]
-reason_zh = "归档可能包含发布版本和符号文件，复核前应确认备份及后续用途。"
-reason_en = "Archives can contain released builds and debug symbols. Check backups and future needs before removing them."
+reason_zh = "此位置保存大型开发资源，须逐项确认。"
+reason_en = "These development assets require individual review."
 regenerable = false
-regenerate_how_zh = "重新构建无法保证还原原有归档及其符号文件。"
-regenerate_how_en = "A new build cannot guarantee recovery of the original archive or its symbols."
+regenerate_how_zh = "优先从备份恢复。"
+regenerate_how_en = "Restore from a backup if needed."
 cleanable = false
+tier = 2
+anchor_siblings = []
+min_dormant_days = 0
+expand_children = false
+consequence_zh = "历史发布版本和符号文件可能丢失。"
+consequence_en = "Release archives and debug symbols may be lost."
+
+[[rules]]
+id = "device-support"
+name_zh = "设备与模拟器资源"
+name_en = "Device and Simulator resources"
+category = 1
+match_patterns = ["Library/Developer/Xcode/iOS DeviceSupport", "Library/Developer/CoreSimulator/Caches"]
+reason_zh = "此位置保存大型开发资源，须逐项确认。"
+reason_en = "These development assets require individual review."
+regenerable = false
+regenerate_how_zh = "优先从备份恢复。"
+regenerate_how_en = "Restore from a backup if needed."
+cleanable = false
+tier = 2
+anchor_siblings = []
+min_dormant_days = 0
+expand_children = false
+consequence_zh = "下次调试需要重新准备。"
+consequence_en = "Debugging may require additional setup."
+
+[[rules]]
+id = "ai-models"
+name_zh = "本地模型"
+name_en = "Local models"
+category = 1
+match_patterns = [".ollama/models", ".cache/huggingface"]
+reason_zh = "此位置保存大型开发资源，须逐项确认。"
+reason_en = "These development assets require individual review."
+regenerable = false
+regenerate_how_zh = "优先从备份恢复。"
+regenerate_how_en = "Restore from a backup if needed."
+cleanable = false
+tier = 2
+anchor_siblings = []
+min_dormant_days = 0
+expand_children = false
+consequence_zh = "本地模型和修改可能丢失。"
+consequence_en = "Offline models and modifications may be lost."
+
+[[rules]]
+id = "vm-data"
+name_zh = "虚拟机数据"
+name_en = "Virtual machine data"
+category = 1
+match_patterns = ["Library/Containers/com.docker.docker/Data/vms", ".orbstack/data"]
+reason_zh = "此位置保存大型开发资源，须逐项确认。"
+reason_en = "These development assets require individual review."
+regenerable = false
+regenerate_how_zh = "优先从备份恢复。"
+regenerate_how_en = "Restore from a backup if needed."
+cleanable = false
+tier = 2
+anchor_siblings = []
+min_dormant_days = 0
+expand_children = false
+consequence_zh = "容器、镜像和用户卷可能丢失。"
+consequence_en = "Containers, images and user volumes may be lost."

@@ -732,10 +732,275 @@ unsafe fn write_output<T>(out: *mut T, value: T) {
     }
 }
 
+pub struct TsCleanPlan(crate::clean::CleanPlan);
+
+#[repr(C)]
+pub struct TsCleanOptions {
+    pub large_file_min_bytes: u64,
+    pub large_file_limit: usize,
+    pub excluded_paths: *const *const c_char,
+    pub excluded_count: usize,
+    pub now_unix: u32,
+    /// UINT32_MAX uses the bundled dormancy rule.
+    pub dormant_days_override: u32,
+}
+#[repr(C)]
+pub struct TsCleanItem {
+    pub anchor: TsStr,
+    pub alloc_size: u64,
+    pub rule_index: usize,
+    pub node_id: u32,
+    pub dormant_days: u32,
+}
+#[repr(C)]
+pub struct TsCleanRule {
+    pub id: TsStr,
+    pub name_zh: TsStr,
+    pub name_en: TsStr,
+    pub reason_zh: TsStr,
+    pub reason_en: TsStr,
+    pub consequence_zh: TsStr,
+    pub consequence_en: TsStr,
+    pub regenerate_how_zh: TsStr,
+    pub regenerate_how_en: TsStr,
+    pub tier: u8,
+    pub category: u8,
+    pub reserved: [u8; 6],
+}
+#[repr(C)]
+pub struct TsLargeFile {
+    pub alloc_size: u64,
+    pub node_id: u32,
+    pub mtime: u32,
+}
+#[repr(C)]
+pub struct TsCleanSummary {
+    pub skipped_active_count: u64,
+    pub skipped_active_bytes: u64,
+}
+
+/// Strings in output records remain borrowed until ts_clean_plan_free. A NULL options pointer uses defaults.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_clean_plan_compute(
+    tree: *const TsTree,
+    options: *const TsCleanOptions,
+) -> *mut TsCleanPlan {
+    // SAFETY: Non-null handles and options are live, aligned inputs for this call.
+    let (Some(tree), raw) = (unsafe { tree.as_ref() }, unsafe { options.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    let mut config = crate::clean::CleanOptions::default();
+    if let Some(raw) = raw {
+        config.now_unix = raw.now_unix;
+        config.dormant_days_override =
+            (raw.dormant_days_override != u32::MAX).then_some(raw.dormant_days_override);
+        config.large_file_min_bytes = raw.large_file_min_bytes;
+        config.large_file_limit = raw.large_file_limit;
+        if raw.excluded_count > 0 {
+            if raw.excluded_paths.is_null()
+                || raw.excluded_count > isize::MAX as usize / size_of::<*const c_char>()
+            {
+                return ptr::null_mut();
+            }
+            // SAFETY: Caller lends an initialized array of excluded_count C string pointers.
+            for &p in unsafe { std::slice::from_raw_parts(raw.excluded_paths, raw.excluded_count) }
+            {
+                // SAFETY: A non-null element is a NUL-terminated path borrowed for this call.
+                let Some(path) = (unsafe { c_path(p) }) else {
+                    return ptr::null_mut();
+                };
+                if !path.is_absolute() {
+                    return ptr::null_mut();
+                }
+                config
+                    .excluded_paths
+                    .push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Box::into_raw(Box::new(TsCleanPlan(crate::clean::analyze(
+        &tree.0, &config,
+    ))))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_clean_plan_free(plan: *mut TsCleanPlan) {
+    if !plan.is_null() {
+        // SAFETY: Caller transfers the unique handle returned by compute exactly once.
+        drop(unsafe { Box::from_raw(plan) });
+    }
+}
+/// Built-in guard shared by supplemental Swift audit sources.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_clean_supplemental_path_allowed(path: *const c_char) -> bool {
+    // SAFETY: The caller lends a NUL-terminated string, or NULL.
+    unsafe { c_path(path) }.is_some_and(crate::clean::supplemental_allowed)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_clean_plan_item_count(plan: *const TsCleanPlan) -> usize {
+    // SAFETY: A non-null plan is live for the call.
+    unsafe { plan.as_ref() }.map_or(0, |p| p.0.items.len())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_clean_plan_item(
+    plan: *const TsCleanPlan,
+    index: usize,
+    out: *mut TsCleanItem,
+) -> bool {
+    // SAFETY: A non-null plan is live and out points to writable, disjoint storage.
+    let Some(p) = (unsafe { plan.as_ref() }) else {
+        return false;
+    };
+    let Some(v) = p.0.items.get(index) else {
+        return false;
+    };
+    // SAFETY: A non-null output pointer is aligned and writable, possibly uninitialized.
+    unsafe {
+        write_output(
+            out,
+            TsCleanItem {
+                node_id: v.node_id,
+                alloc_size: v.alloc_size,
+                rule_index: v.rule_index,
+                dormant_days: v.dormant_days,
+                anchor: v.anchor.as_deref().map_or(TsStr::EMPTY, TsStr::borrowed),
+            },
+        );
+    }
+    !out.is_null()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_clean_plan_rule_count(plan: *const TsCleanPlan) -> usize {
+    // SAFETY: A non-null plan is live for the call.
+    unsafe { plan.as_ref() }.map_or(0, |_p| crate::clean::RULES.len())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_clean_plan_rule(
+    plan: *const TsCleanPlan,
+    index: usize,
+    out: *mut TsCleanRule,
+) -> bool {
+    // SAFETY: A non-null plan is live and out points to writable, disjoint storage.
+    let Some(_p) = (unsafe { plan.as_ref() }) else {
+        return false;
+    };
+    let Some(v) = crate::clean::RULES.get(index) else {
+        return false;
+    };
+    // SAFETY: A non-null output pointer is aligned and writable, possibly uninitialized.
+    unsafe {
+        write_output(
+            out,
+            TsCleanRule {
+                id: TsStr::borrowed(&v.base.id),
+                name_zh: TsStr::borrowed(&v.base.name_zh),
+                name_en: TsStr::borrowed(&v.base.name_en),
+                reason_zh: TsStr::borrowed(&v.base.reason_zh),
+                reason_en: TsStr::borrowed(&v.base.reason_en),
+                regenerate_how_zh: TsStr::borrowed(&v.base.regenerate_how_zh),
+                regenerate_how_en: TsStr::borrowed(&v.base.regenerate_how_en),
+                consequence_zh: TsStr::borrowed(&v.consequence_zh),
+                consequence_en: TsStr::borrowed(&v.consequence_en),
+                tier: v.tier,
+                category: v.base.category as u8,
+                reserved: [0; 6],
+            },
+        );
+    }
+    !out.is_null()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_clean_plan_large_file_count(plan: *const TsCleanPlan) -> usize {
+    // SAFETY: A non-null plan is live for the call.
+    unsafe { plan.as_ref() }.map_or(0, |p| p.0.large_files.len())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_clean_plan_large_file(
+    plan: *const TsCleanPlan,
+    index: usize,
+    out: *mut TsLargeFile,
+) -> bool {
+    // SAFETY: A non-null plan is live and out points to writable, disjoint storage.
+    let Some(p) = (unsafe { plan.as_ref() }) else {
+        return false;
+    };
+    let Some(v) = p.0.large_files.get(index) else {
+        return false;
+    };
+    // SAFETY: A non-null output pointer is aligned and writable, possibly uninitialized.
+    unsafe {
+        write_output(
+            out,
+            TsLargeFile {
+                node_id: v.node_id,
+                alloc_size: v.alloc_size,
+                mtime: v.mtime,
+            },
+        );
+    }
+    !out.is_null()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_clean_plan_summary(
+    plan: *const TsCleanPlan,
+    out: *mut TsCleanSummary,
+) -> bool {
+    // SAFETY: A non-null plan is live and out points to writable, disjoint storage.
+    let Some(p) = (unsafe { plan.as_ref() }) else {
+        return false;
+    };
+    // SAFETY: A non-null output pointer is aligned and writable, possibly uninitialized.
+    unsafe {
+        write_output(
+            out,
+            TsCleanSummary {
+                skipped_active_count: p.0.skipped_active_count,
+                skipped_active_bytes: p.0.skipped_active_bytes,
+            },
+        );
+    }
+    !out.is_null()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn clean_plan_accepts_null_and_checks_bounds() {
+        use std::mem::MaybeUninit;
+        assert!(ts_clean_plan_compute(ptr::null(), ptr::null()).is_null());
+        assert_eq!(ts_clean_plan_item_count(ptr::null()), 0);
+        assert_eq!(ts_clean_plan_large_file_count(ptr::null()), 0);
+        assert_eq!(ts_clean_plan_rule_count(ptr::null()), 0);
+        ts_clean_plan_free(ptr::null_mut());
+        let tree = ts_tree_demo_create();
+        let plan = ts_clean_plan_compute(tree, ptr::null());
+        ts_tree_free(tree);
+        assert!(!plan.is_null());
+        assert!(ts_clean_plan_rule_count(plan) > 0);
+        assert!(ts_clean_plan_rule(
+            plan,
+            0,
+            MaybeUninit::uninit().as_mut_ptr()
+        ));
+        assert!(!ts_clean_plan_rule(
+            plan,
+            usize::MAX,
+            MaybeUninit::uninit().as_mut_ptr()
+        ));
+        assert!(!ts_clean_plan_item(
+            plan,
+            usize::MAX,
+            MaybeUninit::uninit().as_mut_ptr()
+        ));
+        assert!(!ts_clean_plan_large_file(
+            plan,
+            usize::MAX,
+            MaybeUninit::uninit().as_mut_ptr()
+        ));
+        assert!(!ts_clean_plan_summary(plan, ptr::null_mut()));
+        ts_clean_plan_free(plan);
+    }
     #[test]
     fn ffi_tree_search_copies_sorted_results_up_to_capacity() {
         let tree = ts_tree_demo_create();

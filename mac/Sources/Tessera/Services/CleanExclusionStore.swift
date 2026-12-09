@@ -1,0 +1,55 @@
+import Foundation
+
+struct CleanPreferences: Codable, Equatable, Sendable {
+  var buildDormantDays: UInt32 = 14
+  var largeFileMinMB: UInt32 = 500
+  var duplicateMinMB: UInt32 = 1
+  var downloadInstallerMinDays: UInt32 = 7
+}
+
+actor CleanExclusionStore {
+  struct Snapshot: Codable, Equatable, Sendable {
+    var excludedPaths: [String] = []
+    var preferences = CleanPreferences()
+
+    func intersects(_ path: String) -> Bool {
+      let spelling = LibraryScanPaths.standardized(path)
+      return excludedPaths.contains {
+        ProtectedLocations.isSameOrInside(spelling, $0)
+          || ProtectedLocations.isSameOrInside($0, spelling)
+      }
+    }
+  }
+  static let defaultURL = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/com.b1mango.tessera/exclusions.json")
+  let fileURL: URL
+  private let defaults: Snapshot
+  init(fileURL: URL = defaultURL, defaults: Snapshot = Snapshot()) {
+    self.fileURL = fileURL
+    self.defaults = defaults
+  }
+  func snapshot() throws -> Snapshot {
+    do {
+      return try normalized(JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: fileURL)))
+    } catch let error as NSError
+      where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError
+    { return try normalized(defaults) }
+  }
+  private func normalized(_ snapshot: Snapshot) throws -> Snapshot {
+    var paths: Set<String> = []
+    for path in snapshot.excludedPaths {
+      guard path.hasPrefix("/"), !path.utf8.contains(0) else {
+        throw CocoaError(.fileReadInvalidFileName)
+      }
+      paths.insert(LibraryScanPaths.standardized(path))
+      if let canonical = CoreTree.strictCanonicalPath(path) { paths.insert(canonical) }
+    }
+    return Snapshot(excludedPaths: paths.sorted(), preferences: snapshot.preferences)
+  }
+  func save(_ snapshot: Snapshot) throws {
+    let data = try JSONEncoder().encode(normalized(snapshot))
+    try FileManager.default.createDirectory(
+      at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try data.write(to: fileURL, options: .atomic)
+  }
+}

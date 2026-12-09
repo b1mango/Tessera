@@ -65,7 +65,8 @@ struct RuleFile {
     rules: Vec<Rule>,
 }
 
-const RULE_SOURCE: &str = include_str!("../../../../rules/suggestions.toml");
+// Positional rule IDs are persisted in legacy space snapshots.
+const RULE_SOURCE: &str = include_str!("../../../../rules/space-hints.toml");
 static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     toml::from_str::<RuleFile>(RULE_SOURCE).map_or_else(
         |error| panic!("invalid bundled suggestion rules: {error}"),

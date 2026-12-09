@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod classify;
+pub mod clean;
 mod error;
 #[allow(unsafe_code)]
 mod ffi;

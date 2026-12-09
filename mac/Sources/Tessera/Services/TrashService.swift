@@ -1459,3 +1459,22 @@ struct TrashService {
         Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(date)
     }
 }
+
+extension TrashService {
+    /// Freeze immutable policy inputs on the main actor, then validate audit rows off it.
+    struct ValidationContext: Sendable {
+        let home: String
+        let selfBundle, auditLog: URL
+    }
+    var validationContext: ValidationContext { .init(home: home, selfBundle: selfBundle, auditLog: log.fileURL) }
+
+    nonisolated static func validate(_ path: String, context: ValidationContext) -> FileIdentity? {
+        guard let id = FileIdentity.capture(atPath: path), !id.isSymlink,
+            let metadata = LibraryScanPaths.metadata(path), metadata.st_flags & UInt32(SF_DATALESS) == 0,
+            CoreTree.strictCanonicalPath(path) == LibraryScanPaths.standardized(path),
+            rejection(for: URL(fileURLWithPath: path), home: context.home, selfBundle: context.selfBundle,
+                      auditLogURL: context.auditLog) == nil,
+            FileIdentity.capture(atPath: path) == id else { return nil }
+        return id
+    }
+}

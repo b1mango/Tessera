@@ -1,0 +1,594 @@
+//! Read-only cleanup eligibility. Snapshot IDs remain stable for the life of the tree.
+use crate::{
+    NodeKind, Tree,
+    classify::{Category, Rule},
+    tree::{DATALESS, HARDLINK_DUPLICATE, NO_PERMISSION},
+};
+use serde::Deserialize;
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
+    path::{Component, Path, PathBuf},
+    sync::LazyLock,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Deserialize)]
+pub struct CleanRule {
+    #[serde(flatten)]
+    pub base: Rule,
+    pub tier: u8,
+    pub anchor_siblings: Vec<String>,
+    pub min_dormant_days: u32,
+    pub expand_children: bool,
+    pub consequence_zh: String,
+    pub consequence_en: String,
+}
+#[derive(Deserialize)]
+struct Catalog {
+    version: u8,
+    rules: Vec<CleanRule>,
+}
+pub static RULES: LazyLock<Vec<CleanRule>> = LazyLock::new(|| {
+    let file: Catalog = toml::from_str(include_str!("../../../../rules/suggestions.toml"))
+        .expect("bundled cleanup rules");
+    assert_eq!(file.version, 2);
+    file.rules
+});
+#[derive(Deserialize)]
+struct Safety {
+    names: Vec<String>,
+    prefixes: Vec<String>,
+    persistent: Vec<String>,
+    review_only: Vec<String>,
+    browser_roots: Vec<String>,
+}
+static SAFETY: LazyLock<Safety> = LazyLock::new(|| {
+    toml::from_str(&include_str!("../../../../rules/safety-exclusions.toml").to_lowercase())
+        .expect("bundled safety exclusions")
+});
+
+pub struct CleanOptions {
+    pub now_unix: u32,
+    pub dormant_days_override: Option<u32>,
+    pub large_file_min_bytes: u64,
+    pub large_file_limit: usize,
+    pub excluded_paths: Vec<String>,
+}
+impl Default for CleanOptions {
+    fn default() -> Self {
+        Self {
+            now_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs().min(u64::from(u32::MAX)) as u32),
+            dormant_days_override: None,
+            large_file_min_bytes: 500 << 20,
+            large_file_limit: 200,
+            excluded_paths: vec![],
+        }
+    }
+}
+#[derive(Debug)]
+pub struct CleanItem {
+    pub node_id: u32,
+    pub rule_index: usize,
+    pub alloc_size: u64,
+    pub dormant_days: u32,
+    pub anchor: Option<String>,
+}
+#[derive(Debug)]
+pub struct LargeFileEntry {
+    pub node_id: u32,
+    pub alloc_size: u64,
+    pub mtime: u32,
+}
+#[derive(Default)]
+pub struct CleanPlan {
+    pub items: Vec<CleanItem>,
+    pub large_files: Vec<LargeFileEntry>,
+    pub skipped_active_count: u64,
+    pub skipped_active_bytes: u64,
+}
+
+fn normalized(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            _ => out.push(part.as_os_str().to_string_lossy().to_lowercase()),
+        }
+    }
+    out
+}
+fn inside(path: &Path, patterns: &[String]) -> bool {
+    path.ancestors()
+        .any(|p| patterns.iter().any(|s| p.ends_with(s)))
+}
+fn protected_name(name: &str) -> bool {
+    SAFETY.names.iter().any(|n| n == name) || SAFETY.prefixes.iter().any(|p| name.starts_with(p))
+}
+fn package(name: &str) -> bool {
+    name == ".git"
+        || [
+            ".app",
+            ".photoslibrary",
+            ".musiclibrary",
+            ".tvlibrary",
+            ".xcodeproj",
+            ".xcworkspace",
+            ".framework",
+            ".bundle",
+            ".kext",
+            ".pkg",
+        ]
+        .iter()
+        .any(|s| name.ends_with(s))
+}
+/// Supplemental sources (e.g. M6 leftovers) do not get the narrowly scoped VM exception.
+pub(crate) fn supplemental_allowed(path: &Path) -> bool {
+    let p = normalized(path);
+    p.is_absolute()
+        && !p
+            .iter()
+            .any(|c| protected_name(&c.to_string_lossy()) || package(&c.to_string_lossy()))
+        && !inside(&p, &SAFETY.persistent)
+        && !browser_region(&p)
+}
+fn browser_region(path: &Path) -> bool {
+    inside(path, &SAFETY.browser_roots)
+        || SAFETY.browser_roots.iter().any(|root| {
+            Path::new(root)
+                .ancestors()
+                .take_while(|p| *p != Path::new("library/caches"))
+                .any(|p| path.ends_with(p))
+        })
+}
+fn matches(path: &Path, pattern: &str) -> bool {
+    let mut parts = path.iter().rev();
+    pattern.rsplit('/').all(|s| {
+        parts
+            .next()
+            .is_some_and(|p| s == "*" || p.eq_ignore_ascii_case(s))
+    })
+}
+fn rule_for(path: &Path) -> Option<usize> {
+    // All catalog patterns end in a literal component. Avoid testing every rule for every file.
+    static BY_NAME: LazyLock<HashMap<String, Vec<(usize, &'static str)>>> = LazyLock::new(|| {
+        let mut index = HashMap::<String, Vec<(usize, &'static str)>>::new();
+        for (i, rule) in RULES.iter().enumerate() {
+            for pattern in &rule.base.match_patterns {
+                if let Some(name) = pattern.rsplit('/').next() {
+                    index
+                        .entry(name.to_ascii_lowercase())
+                        .or_default()
+                        .push((i, pattern));
+                }
+            }
+        }
+        index
+    });
+    BY_NAME
+        .get(path.file_name()?.to_str()?)?
+        .iter()
+        .find_map(|&(i, pattern)| matches(path, pattern).then_some(i))
+}
+fn anchor(tree: &Tree, id: u32, rule: &CleanRule) -> Option<String> {
+    let parent = tree.node(id)?.parent()?;
+    tree.children(parent).find_map(|(_, n)| {
+        let name = tree.node_name(n)?;
+        (n.kind() == NodeKind::File
+            && n.flags & (DATALESS | NO_PERMISSION) == 0
+            && rule.anchor_siblings.iter().any(|p| {
+                p.strip_prefix('*').map_or_else(
+                    || name.eq_ignore_ascii_case(p),
+                    |ext| {
+                        name.get(name.len().saturating_sub(ext.len())..)
+                            .is_some_and(|s| s.eq_ignore_ascii_case(ext))
+                    },
+                )
+            }))
+        .then(|| name.to_owned())
+    })
+}
+
+pub fn analyze(tree: &Tree, options: &CleanOptions) -> CleanPlan {
+    let nodes = tree.nodes();
+    let mut plan = CleanPlan::default();
+    if nodes.is_empty() || tree.incomplete || tree.names_lossy || !tree.root_path().is_absolute() {
+        return plan;
+    }
+    let excludes: Vec<_> = options
+        .excluded_paths
+        .iter()
+        .filter(|p| Path::new(p).is_absolute())
+        .map(|p| normalized(Path::new(p)))
+        .collect();
+    let mut newest: Vec<_> = nodes.iter().map(|n| n.mtime).collect();
+    for (id, n) in nodes.iter().enumerate().rev() {
+        if let Some(parent) = n.parent() {
+            newest[parent as usize] = newest[parent as usize].max(newest[id]);
+        }
+    }
+    let mut blocked = vec![false; nodes.len()];
+    let mut shadow = vec![false; nodes.len()];
+    let mut review_only = vec![false; nodes.len()];
+    let mut candidates = HashMap::new();
+    let mut large = BinaryHeap::new();
+    // DFS maintains one normalized path, even on multi-million-node snapshots.
+    enum Visit {
+        Enter(u32),
+        Leave,
+    }
+    let mut path = normalized(tree.root_path());
+    let mut stack = vec![Visit::Enter(0)];
+    while let Some(visit) = stack.pop() {
+        let Visit::Enter(id) = visit else {
+            path.pop();
+            continue;
+        };
+        let n = &nodes[id as usize];
+        if id != 0 {
+            let name = tree.name(id).unwrap_or("");
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                blocked[id as usize] = true;
+                continue;
+            }
+            path.push(name.to_lowercase());
+            stack.push(Visit::Leave);
+        }
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let invalid = n.flags & (DATALESS | NO_PERMISSION) != 0
+            || !matches!(n.kind(), NodeKind::File | NodeKind::Directory)
+            || matches!(
+                Category::try_from(n.category),
+                Ok(Category::System | Category::Sync)
+            )
+            || protected_name(name)
+            || (n.kind() == NodeKind::Directory && package(name))
+            || excludes.iter().any(|p| path.starts_with(p))
+            || (id == 0
+                && path.iter().any(|c| {
+                    protected_name(&c.to_string_lossy()) || package(&c.to_string_lossy())
+                }));
+        if invalid {
+            blocked[id as usize] = true;
+            continue;
+        }
+        let dir = n.kind() == NodeKind::Directory;
+        if !dir && n.alloc_size == 0 {
+            continue;
+        }
+        // Persistent roots only admit the explicitly catalogued, confirm-only VM subtree.
+        let persistent = inside(&path, &SAFETY.persistent);
+        let vm = inside(&path, &SAFETY.review_only);
+        if persistent && !vm {
+            blocked[id as usize] = true;
+            if !SAFETY.review_only.iter().any(|s| {
+                Path::new(s)
+                    .ancestors()
+                    .take_while(|p| !p.as_os_str().is_empty())
+                    .any(|p| path.ends_with(p))
+            }) {
+                continue;
+            }
+        }
+        if dir {
+            stack.extend(tree.children(id).map(|(child, _)| Visit::Enter(child)));
+        }
+        if n.alloc_size == 0 || (persistent && !vm) {
+            continue;
+        }
+        let in_browser = browser_region(&path);
+        if !dir
+            && !persistent
+            && !in_browser
+            && n.flags & HARDLINK_DUPLICATE == 0
+            && n.alloc_size >= options.large_file_min_bytes
+            && options.large_file_limit > 0
+        {
+            large.push(Reverse((n.alloc_size, Reverse(id))));
+            if large.len() > options.large_file_limit {
+                large.pop();
+            }
+        }
+        let exact = dir.then(|| rule_for(&path)).flatten();
+        let inherited_review = n.parent().map_or_else(
+            || {
+                path.ancestors()
+                    .skip(1)
+                    .any(|p| rule_for(p).is_some_and(|i| RULES[i].tier == 2))
+            },
+            |p| review_only[p as usize],
+        );
+        review_only[id as usize] = inherited_review || exact.is_some_and(|i| RULES[i].tier == 2);
+        if inherited_review {
+            continue;
+        }
+        if exact.is_some_and(|i| RULES[i].expand_children) {
+            continue;
+        }
+        let selected = exact.or_else(|| {
+            path.parent()
+                .and_then(rule_for)
+                .filter(|&i| RULES[i].expand_children)
+        });
+        let Some(index) = selected else { continue };
+        let rule = &RULES[index];
+        if (in_browser && rule.base.id != "browser-cache")
+            || (persistent
+                && !(rule.base.id == "vm-data"
+                    && SAFETY.review_only.iter().any(|p| path.ends_with(p))))
+        {
+            continue;
+        }
+        if excludes.iter().any(|p| p.starts_with(&path)) {
+            blocked[id as usize] = true;
+            continue;
+        }
+        let anchored = !rule.anchor_siblings.is_empty();
+        let evidence = anchored.then(|| anchor(tree, id, rule)).flatten();
+        if anchored && evidence.is_none() {
+            blocked[id as usize] = true;
+            continue;
+        }
+        let days = options.now_unix.saturating_sub(newest[id as usize]) / 86400;
+        let threshold = if anchored && rule.min_dormant_days > 0 {
+            options
+                .dormant_days_override
+                .unwrap_or(rule.min_dormant_days)
+        } else {
+            rule.min_dormant_days
+        };
+        if days < threshold || (threshold > 0 && newest[id as usize] == 0) {
+            blocked[id as usize] = true;
+            shadow[id as usize] = true;
+            if anchored {
+                plan.skipped_active_count += 1;
+                plan.skipped_active_bytes = plan.skipped_active_bytes.saturating_add(n.alloc_size);
+            }
+            continue;
+        }
+        candidates.insert(
+            id,
+            CleanItem {
+                node_id: id,
+                rule_index: index,
+                alloc_size: n.alloc_size,
+                dormant_days: days,
+                anchor: evidence,
+            },
+        );
+    }
+    // A protected descendant vetoes enclosing candidates, including broad cache expansions.
+    for (id, n) in nodes.iter().enumerate().rev() {
+        if let Some(p) = n.parent()
+            && (blocked[id]
+                || candidates
+                    .get(&(id as u32))
+                    .is_some_and(|c| RULES[c.rule_index].tier == 2))
+        {
+            blocked[p as usize] = true;
+        }
+    }
+    for (id, n) in nodes.iter().enumerate() {
+        if n.parent().is_some_and(|p| shadow[p as usize]) {
+            shadow[id] = true;
+            continue;
+        }
+        if !blocked[id]
+            && let Some(c) = candidates.remove(&(id as u32))
+        {
+            shadow[id] = true;
+            plan.items.push(c);
+        }
+    }
+    plan.large_files = large
+        .into_sorted_vec()
+        .into_iter()
+        .map(|Reverse((alloc_size, Reverse(node_id)))| LargeFileEntry {
+            node_id,
+            alloc_size,
+            mtime: nodes[node_id as usize].mtime,
+        })
+        .collect();
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TreeBuilder;
+    const NOW: u32 = 100 * 86400;
+    struct Fixture(TreeBuilder);
+    impl Fixture {
+        fn new(root: &str) -> Self {
+            Self(TreeBuilder::new(root.into(), "root").unwrap())
+        }
+        fn dir(&mut self, parent: u32, name: &str) -> u32 {
+            self.0
+                .add_node(parent, name, 0, 0, 0, 86400, NodeKind::Directory, 9, false)
+                .unwrap()
+        }
+        fn file(&mut self, parent: u32, name: &str, size: u64, mtime: u32) -> u32 {
+            self.0
+                .add_node(parent, name, size, size, 1, mtime, NodeKind::File, 9, false)
+                .unwrap()
+        }
+    }
+    fn options() -> CleanOptions {
+        CleanOptions {
+            now_unix: NOW,
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn anchors_and_max_descendant_mtime() {
+        let mut f = Fixture::new("/home/me");
+        for (i, anchor, mtime) in [
+            ("plain", None, 1),
+            ("idle", Some("cArGo.ToMl"), 1),
+            ("active", Some("pom.xml"), NOW),
+        ] {
+            let p = f.dir(0, i);
+            if let Some(a) = anchor {
+                f.file(p, a, 1, 1);
+            }
+            let t = f.dir(p, "target");
+            let sub = f.dir(t, "nested");
+            f.file(sub, "file", 77, mtime);
+        }
+        let t = f.0.finish();
+        let plan = analyze(&t, &options());
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].anchor.as_deref(), Some("cArGo.ToMl"));
+        assert_eq!(
+            (plan.skipped_active_count, plan.skipped_active_bytes),
+            (1, 77)
+        );
+        assert_eq!(
+            analyze(
+                &t,
+                &CleanOptions {
+                    dormant_days_override: Some(0),
+                    ..options()
+                }
+            )
+            .items
+            .len(),
+            2
+        );
+    }
+    #[test]
+    fn expanded_cache_respects_descendant_exclusions() {
+        let mut f = Fixture::new("/home/me/Library/Caches");
+        let good = f.dir(0, "Tool");
+        f.file(good, "cache", 9, 1);
+        for name in [
+            "com.apple.Foo",
+            "CloudKit",
+            "com.spotify.client",
+            "secret",
+            "Secret2",
+        ] {
+            let d = f.dir(0, name);
+            f.file(d, "data", 8, 1);
+        }
+        let parent = f.dir(0, "outer");
+        f.file(parent, "WeChat", 10, 1);
+        let tree = f.0.finish();
+        let p = analyze(
+            &tree,
+            &CleanOptions {
+                excluded_paths: vec!["/HOME/me/Library/Caches/../Caches/SECRET/data".into()],
+                ..options()
+            },
+        );
+        let names: Vec<_> = p
+            .items
+            .iter()
+            .map(|i| tree.name(i.node_id).unwrap())
+            .collect();
+        assert_eq!(names, ["Tool", "Secret2"]);
+    }
+    #[test]
+    fn browser_expands_only_pure_caches() {
+        let mut f = Fixture::new("/u/Library/Caches");
+        let google = f.dir(0, "Google");
+        let chrome = f.dir(google, "Chrome");
+        let profile = f.dir(chrome, "Default");
+        f.file(profile, "Bookmarks", 20, 1);
+        let cache = f.dir(profile, "Cache");
+        let data = f.dir(cache, "Cache_Data");
+        f.file(data, "a", 8, 1);
+        let code = f.dir(profile, "Code Cache");
+        f.file(code, "b", 6, 1);
+        let p = analyze(&f.0.finish(), &options());
+        assert_eq!(
+            p.items.iter().map(|i| i.node_id).collect::<Vec<_>>(),
+            [data, code]
+        );
+    }
+    #[test]
+    fn large_files_ignore_packages_protected_nodes_and_sort_before_limit() {
+        let mut f = Fixture::new("/u");
+        for name in [
+            "Editor.app",
+            "p.photoslibrary",
+            ".git",
+            "CloudStorage",
+            "exclude",
+        ] {
+            let dir = f.dir(0, name);
+            f.file(dir, "data", 300, 1);
+        }
+        let a = f.file(0, "A", 90, 1);
+        f.file(0, "B", 80, 1);
+        let c = f.file(0, "C", 100, 1);
+        let dup = f.file(0, "hardlink", 200, 1);
+        let mut tree = f.0.finish();
+        tree.nodes[dup as usize].flags |= HARDLINK_DUPLICATE;
+        let p = analyze(
+            &tree,
+            &CleanOptions {
+                large_file_min_bytes: 80,
+                large_file_limit: 2,
+                excluded_paths: vec!["/u/EXCLUDE".into()],
+                ..options()
+            },
+        );
+        assert_eq!(
+            p.large_files.iter().map(|i| i.node_id).collect::<Vec<_>>(),
+            [c, a]
+        );
+    }
+    #[test]
+    fn review_only_subtree_cannot_supply_rebuildable_items() {
+        let mut f = Fixture::new("/u/Library/Caches");
+        let tool = f.dir(0, "tool");
+        let ollama = f.dir(tool, ".ollama");
+        let models = f.dir(ollama, "models");
+        let target = f.dir(models, "target");
+        f.file(models, "Cargo.toml", 1, 1);
+        f.file(target, "output", 44, 1);
+        f.file(models, "CloudKit", 1, 1);
+        let pkg = f.file(0, "installer.pkg", 100, 1);
+        let p = analyze(
+            &f.0.finish(),
+            &CleanOptions {
+                large_file_min_bytes: 80,
+                ..options()
+            },
+        );
+        assert!(
+            !p.items
+                .iter()
+                .any(|i| [models, target, tool].contains(&i.node_id))
+        );
+        assert!(p.large_files.iter().any(|i| i.node_id == pkg));
+    }
+    #[test]
+    fn logs_and_l2() {
+        let mut f = Fixture::new("/u/Library/Logs");
+        let diag = f.dir(0, "DiagnosticReports");
+        let old = f.file(diag, "old", 22, 1);
+        f.file(diag, "recent", 33, NOW);
+        let p = analyze(
+            &f.0.finish(),
+            &CleanOptions {
+                dormant_days_override: Some(0),
+                ..options()
+            },
+        );
+        assert_eq!(p.items.len(), 1);
+        assert_eq!(p.items[0].node_id, old);
+        let mut f = Fixture::new("/u/Library/Containers/com.docker.docker/Data");
+        let vm = f.dir(0, "vms");
+        f.file(vm, "disk", 800, 1);
+        let p = analyze(&f.0.finish(), &options());
+        assert_eq!(p.items.len(), 1);
+        assert_eq!(RULES[p.items[0].rule_index].tier, 2);
+    }
+}
