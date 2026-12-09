@@ -9,7 +9,7 @@ import SwiftUI
 /// the window re-checks automatically (`didBecomeActiveNotification`).
 struct FullDiskAccessGuideCard: View {
     enum Context {
-        case permissions, space
+        case permissions, space, clean
     }
 
     let system: SystemStatusModel
@@ -28,6 +28,22 @@ struct FullDiskAccessGuideCard: View {
     }
 
     private var granted: Bool { system.hasFullDiskAccess == true }
+
+    private var titleKey: String {
+        switch context {
+        case .permissions: "fda.card.missing"
+        case .space: "fda.guide.space.title"
+        case .clean: "fda.guide.clean.title"
+        }
+    }
+
+    private var bodyKey: String {
+        switch context {
+        case .permissions: "fda.card.missingBody"
+        case .space: "fda.guide.space.body"
+        case .clean: "fda.guide.clean.body"
+        }
+    }
 
     // MARK: Granted
 
@@ -61,9 +77,9 @@ struct FullDiskAccessGuideCard: View {
                     .font(.system(size: 24))
                     .foregroundStyle(Color.orange)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(L10n.string(context == .space ? "fda.guide.space.title" : "fda.card.missing"))
+                    Text(L10n.string(titleKey))
                         .font(.system(size: 14, weight: .semibold))
-                    Text(L10n.string(context == .space ? "fda.guide.space.body" : "fda.card.missingBody"))
+                    Text(L10n.string(bodyKey))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

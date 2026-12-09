@@ -18,8 +18,13 @@ struct SpaceView: View {
             ZStack(alignment: .bottom) {
                 if space.isAwaitingAccess {
                     accessGate
+                } else if case .volumeDisconnected(let path) = space.phase {
+                    disconnectedVolumeView(path: path)
                 } else {
                     canvas
+                    if space.isCurrentFocusEmptyDirectory {
+                        emptyDirectoryOverlay
+                    }
                     statusOverlay
                 }
             }
@@ -124,6 +129,19 @@ struct SpaceView: View {
             if SpaceLocation.codeDirectoryExists {
                 Button(SpaceLocation.code.title) { space.load(.code) }
             }
+            if !space.externalVolumes.isEmpty {
+                Divider()
+                Section(L10n.string("space.location.externalVolumes")) {
+                    ForEach(space.externalVolumes, id: \.path) { url in
+                        Button {
+                            space.load(.folder(url.path))
+                        } label: {
+                            Label(FileManager.default.displayName(atPath: url.path), systemImage: "externaldrive")
+                        }
+                    }
+                }
+            }
+            Divider()
             Button(L10n.string("space.location.choose")) { space.chooseFolder() }
             Divider()
             Button(SpaceLocation.demo.title) { space.load(.demo) }
@@ -140,9 +158,39 @@ struct SpaceView: View {
         case .home: "house"
         case .startupDisk: "internaldrive"
         case .code: "chevron.left.forwardslash.chevron.right"
-        case .folder: "folder"
+        case .folder(let path):
+            ProtectedLocations.isSameOrInside(path, "/Volumes") ? "externaldrive" : "folder"
         case .demo: "square.grid.3x3"
         }
+    }
+
+    private func disconnectedVolumeView(path: String) -> some View {
+        ContentUnavailableView {
+            Label(L10n.string("space.volume.disconnectedTitle"), systemImage: "externaldrive.badge.xmark")
+        } description: {
+            Text(L10n.format("space.volume.disconnectedBody", path))
+        } actions: {
+            Button(L10n.string("space.location.home")) {
+                space.load(.home)
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var emptyDirectoryOverlay: some View {
+        ContentUnavailableView {
+            Label(L10n.string("space.emptyDir.title"), systemImage: "folder")
+        } description: {
+            Text(L10n.string("space.emptyDir.body"))
+        } actions: {
+            if space.canGoUp {
+                Button(L10n.string("action.goUp")) { space.goUp() }
+            }
+        }
+        .padding(24)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var navigationButtons: some View {
@@ -327,7 +375,7 @@ struct SpaceView: View {
                 }
                 .buttonStyle(.link)
             }
-        case .idle, .ready, .awaitingAccess:
+        case .idle, .ready, .awaitingAccess, .volumeDisconnected:
             EmptyView()
         }
     }
@@ -660,6 +708,37 @@ struct SpaceInspectorView: View {
                     }
                     Section {
                         Text(L10n.string("space.check.explanation"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let snapshots = check.apfsSnapshots {
+                    Section(L10n.string("space.check.snapshots")) {
+                        row("space.check.snapshotCount", Format.count(snapshots.count))
+                        ForEach(snapshots.prefix(8)) { snap in
+                            LabeledContent(Format.dateTime(snap.date)) {
+                                Text(L10n.string("space.check.snapshotLocal"))
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        if snapshots.count > 8 {
+                            Text(L10n.format("space.check.snapshotMore", Format.count(snapshots.count - 8)))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        Button(L10n.string("space.check.openDiskUtility")) {
+                            let url = URL(fileURLWithPath: "/System/Applications/Utilities/Disk Utility.app")
+                            NSWorkspace.shared.open(url)
+                        }
+                        .controlSize(.small)
+                        Text(L10n.string("space.check.snapshotsHint"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                } else if check.apfsSnapshotsFailed {
+                    Section(L10n.string("space.check.snapshots")) {
+                        Text(L10n.string("space.check.snapshotsUnavailable"))
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }

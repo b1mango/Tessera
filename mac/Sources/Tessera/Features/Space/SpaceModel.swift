@@ -94,6 +94,8 @@ struct SpaceCheck: Equatable, Sendable {
     var files: UInt32
     var noPermissionDirectories: Int?
     var volume: VolumeSnapshot?
+    var apfsSnapshots: [APFSLocalSnapshot]?
+    var apfsSnapshotsFailed = false
 
     /// Used space on the volume that the scan does not cover.
     var unaccountedBytes: UInt64? {
@@ -147,6 +149,8 @@ final class SpaceModel {
         /// Waiting for Full Disk Access; nothing is read, so macOS shows no
         /// per-folder consent prompts. The view shows the one-time guide.
         case awaitingAccess
+        /// An external volume being viewed or scanned was ejected/unmounted.
+        case volumeDisconnected(String)
         case failed(String)
     }
 
@@ -186,6 +190,7 @@ final class SpaceModel {
     private(set) var backStack: [SpaceNodeRef] = []
     private(set) var forwardStack: [SpaceNodeRef] = []
     private(set) var resetZoomRequest = 0
+    private(set) var externalVolumes: [URL] = []
 
     /// 0 shows every level; otherwise the number of levels below the focus.
     var depthLimit: Int {
@@ -222,6 +227,8 @@ final class SpaceModel {
     @ObservationIgnored var trashService: TrashService
     @ObservationIgnored var appSnapshotProvider: (@MainActor () -> (apps: [AppRecord], footprints: [String: AppFootprintSummary]))?
     @ObservationIgnored var onRequestAppsReload: (@MainActor () -> Void)?
+    @ObservationIgnored var onTreeUpdated: (@MainActor (CoreTree?, Bool, Bool, SpaceLocation) -> Void)?
+    @ObservationIgnored private var volumeSubscription: ExternalVolumeMonitor.Subscription?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var focusRef = SpaceNodeRef.root
     @ObservationIgnored private var selectedRef: SpaceNodeRef?
@@ -257,6 +264,54 @@ final class SpaceModel {
         self.depthLimit = min(max(depth, 0), Self.maxDepthSetting)
         self.visualStyle =
             TreemapVisualStyle(rawValue: defaults.string(forKey: Self.visualStyleKey) ?? "") ?? .glass
+        self.externalVolumes = ExternalVolumeMonitor.mounted()
+        self.volumeSubscription = ExternalVolumeMonitor.Subscription { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleExternalVolumesChanged()
+            }
+        }
+    }
+
+    var isCurrentFocusEmptyDirectory: Bool {
+        guard phase == .ready, viewMode == .folders, let detail = focusDetail else { return false }
+        return detail.info.isDirectory && !detail.info.hasChildren
+    }
+
+    func refreshExternalVolumes() {
+        externalVolumes = ExternalVolumeMonitor.mounted()
+    }
+
+    private func handleExternalVolumesChanged() {
+        let mounted = ExternalVolumeMonitor.mounted()
+        externalVolumes = mounted
+        guard viewMode == .folders, case .folder(let path) = location else { return }
+        guard ProtectedLocations.isSameOrInside(path, "/Volumes") else { return }
+        let stillMounted = mounted.contains { ProtectedLocations.isSameOrInside(path, $0.path) }
+            || FileManager.default.fileExists(atPath: path)
+        if !stillMounted {
+            stopWork()
+            resetNavigation()
+            QuickLookService.shared.updateIfVisible(path: nil)
+            tree = nil
+            treeVersion += 1
+            suggestions = []
+            check = nil
+            progress = nil
+            phase = .volumeDisconnected(path)
+            notifyTreeUpdated()
+        }
+    }
+
+    func triggerRefreshAfterExternalMutation() {
+        if let watcher {
+            watcher.triggerRefresh()
+        } else if location != .demo, phase == .ready {
+            rescan()
+        }
+    }
+
+    private func notifyTreeUpdated() {
+        onTreeUpdated?(tree, isScanning, isAwaitingAccess, location)
     }
 
     var hasTree: Bool { treeVersion > 0 && tree != nil }
@@ -357,6 +412,7 @@ final class SpaceModel {
                     if activated || phase != .idle || hadVisibleProtectedState {
                         phase = .awaitingAccess
                     }
+                    notifyTreeUpdated()
                 }
             } else if viewMode == .byApp, wasGranted {
                 // Synchronously rebuild the aggregated by-app tree using already-scrubbed
@@ -586,6 +642,7 @@ final class SpaceModel {
                 || (!userInitiated && currentRootRequiresFDA)
         {
             phase = .awaitingAccess
+            notifyTreeUpdated()
             return
         }
 
@@ -615,6 +672,7 @@ final class SpaceModel {
                 self.cacheDate = ScanCache.modificationDate(of: cacheURL)
                 self.install(cached)
                 self.phase = .ready
+                self.notifyTreeUpdated()
                 self.finishTree(cached, persist: false)
             } else {
                 self.startScan()
@@ -704,11 +762,14 @@ final class SpaceModel {
         case .complete:
             phase = .ready
             lastRefresh = Date()
+            notifyTreeUpdated()
             if let tree { finishTree(tree, persist: true) }
         case .failed:
             phase = .failed(session.errorMessage ?? L10n.string("space.error.generic"))
+            notifyTreeUpdated()
         case .cancelled:
             phase = tree == nil ? .idle : .ready
+            notifyTreeUpdated()
         case .running:
             break
         }
@@ -734,6 +795,18 @@ final class SpaceModel {
             self.suggestions = result.0
             self.check?.noPermissionDirectories = result.1
             if persist, let rootPath { self.cacheDate = ScanCache.modificationDate(of: ScanCache.url(forRoot: rootPath)) }
+
+            if let rootPath, !ProtectedLocations.isSameOrInside(rootPath, "/Volumes") {
+                do {
+                    let snapshots = try await APFSSnapshotService.list()
+                    guard self.workGeneration == workGen, self.tree === tree else { return }
+                    self.check?.apfsSnapshots = snapshots
+                    self.check?.apfsSnapshotsFailed = false
+                } catch {
+                    guard self.workGeneration == workGen, self.tree === tree else { return }
+                    self.check?.apfsSnapshotsFailed = true
+                }
+            }
         }
         guard watch, rootPath != nil, watcher == nil, location != .demo else { return }
         let token = UUID()
@@ -751,6 +824,7 @@ final class SpaceModel {
         }
         install(next)
         lastRefresh = Date()
+        notifyTreeUpdated()
         let rootPath = next.rootPath
         cacheSaveGeneration &+= 1
         let saveGen = cacheSaveGeneration
@@ -848,7 +922,9 @@ final class SpaceModel {
                 logicalBytes: root.logicalSize,
                 files: root.fileCount,
                 noPermissionDirectories: check?.noPermissionDirectories,
-                volume: volume ?? check?.volume
+                volume: volume ?? check?.volume,
+                apfsSnapshots: check?.apfsSnapshots,
+                apfsSnapshotsFailed: check?.apfsSnapshotsFailed ?? false
             )
         }
     }

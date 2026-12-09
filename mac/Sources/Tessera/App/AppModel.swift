@@ -4,14 +4,15 @@ import Observation
 
 /// Top-level sections in the sidebar.
 enum AppSection: String, CaseIterable, Identifiable, Sendable {
-    case apps, space, permissions
+    case clean, space, apps, permissions
 
     var id: String { rawValue }
     var title: String { L10n.string("section.\(rawValue)") }
     var symbol: String {
         switch self {
-        case .apps: "square.grid.2x2"
+        case .clean: "externaldrive.badge.minus"
         case .space: "rectangle.split.3x3"
+        case .apps: "square.grid.2x2"
         case .permissions: "lock.shield"
         }
     }
@@ -90,8 +91,9 @@ final class AppModel {
     let abiVersion: UInt32
     let deviceName: String?
 
-    var section: AppSection = .apps {
+    var section: AppSection = .clean {
         didSet {
+            if section == .clean { clean.activate() }
             if section == .space { space.activate() }
             if section == .permissions { permissions.activate() }
         }
@@ -109,6 +111,7 @@ final class AppModel {
     /// Bumped by ⌘F; the toolbar search field takes focus when it changes.
     private(set) var searchFocusRequest = 0
 
+    let clean: CleanModel
     let apps: AppsModel
     let maintenance: AppsMaintenanceModel
     let space: SpaceModel
@@ -123,6 +126,7 @@ final class AppModel {
 
     init(
         defaults: UserDefaults = .standard,
+        clean: CleanModel? = nil,
         apps: AppsModel? = nil,
         maintenance: AppsMaintenanceModel? = nil,
         space: SpaceModel? = nil,
@@ -133,20 +137,24 @@ final class AppModel {
         self.renderer = renderer
         self.abiVersion = ts_abi_version()
         self.deviceName = renderer?.device.name
+        self.clean = clean ?? CleanModel()
         self.apps = apps ?? AppsModel(defaults: defaults)
         self.maintenance = maintenance ?? AppsMaintenanceModel()
         self.space = space ?? SpaceModel(defaults: defaults)
         self.permissions = permissions ?? PermissionsModel()
         self.appearance = AppearanceMode(rawValue: defaults.string(forKey: Self.appearanceKey) ?? "") ?? .system
+        let clean = self.clean
         let space = self.space
         let apps = self.apps
         let maintenance = self.maintenance
         let permissions = self.permissions
+        let system = self.system
         system.onFullDiskAccessChange = {
             apps.updateFullDiskAccess($0)
             maintenance.updateFullDiskAccess($0)
             permissions.updateFullDiskAccess($0)
             space.updateFullDiskAccess($0)
+            clean.updateFullDiskAccess($0)
         }
         let provider: @MainActor () -> (records: [AppRecord], ready: Bool, generation: UInt64) = {
             (records: apps.records, ready: apps.lastScan != nil && !apps.isLoading, generation: apps.inventoryGeneration)
@@ -160,9 +168,37 @@ final class AppModel {
             let ready = apps.lastScan != nil && !apps.isLoading
             maintenance.onInstalledAppsUpdated(ready: ready, generation: apps.inventoryGeneration)
             permissions.onInstalledAppsUpdated(ready: ready)
+            clean.onSupplementalDataUpdated()
+        }
+        maintenance.onOrphansUpdated = {
+            clean.onSupplementalDataUpdated()
         }
         space.appSnapshotProvider = { (apps.records, apps.footprintsByAppPath) }
         space.onRequestAppsReload = { apps.reload() }
+        space.onTreeUpdated = { tree, isScanning, isAwaitingAccess, location in
+            clean.onSpaceTreeUpdated(
+                tree: tree, isScanning: isScanning, isAwaitingAccess: isAwaitingAccess, location: location)
+        }
+        clean.treeProvider = {
+            (tree: space.tree, isScanning: space.isScanning, isAwaitingAccess: space.isAwaitingAccess, location: space.location)
+        }
+        clean.installedAppsProvider = { apps.records }
+        clean.orphansProvider = { maintenance.orphanReport.items }
+        clean.onRequestSpaceScan = { location in
+            space.load(location, userInitiated: true)
+        }
+        clean.onRequestRescan = {
+            space.rescan()
+        }
+        clean.onTriggerSpaceRefresh = {
+            space.triggerRefreshAfterExternalMutation()
+        }
+        clean.onRefreshSystemStatus = {
+            _ = system.refresh()
+        }
+        clean.onRequestOrphansScan = {
+            maintenance.scanOrphans()
+        }
         apps.onFootprintsUpdated = {
             if space.viewMode == .byApp {
                 space.refreshByApp()
@@ -183,6 +219,9 @@ final class AppModel {
             if self.apps.lastScan == nil && !self.apps.isLoading {
                 self.apps.reload()
             }
+            if self.section == .clean {
+                self.clean.activate()
+            }
         }
     }
 
@@ -190,6 +229,7 @@ final class AppModel {
     var searchText: String {
         get {
             switch section {
+            case .clean: clean.searchText
             case .apps:
                 switch maintenance.activeTab {
                 case .installed: apps.query.searchText
@@ -202,6 +242,7 @@ final class AppModel {
         }
         set {
             switch section {
+            case .clean: clean.searchText = newValue
             case .apps:
                 switch maintenance.activeTab {
                 case .installed: apps.query.searchText = newValue
@@ -216,6 +257,8 @@ final class AppModel {
 
     var searchPlaceholder: String {
         switch section {
+        case .clean:
+            L10n.string("search.placeholder.clean")
         case .apps:
             switch maintenance.activeTab {
             case .installed: L10n.string("search.placeholder.apps")

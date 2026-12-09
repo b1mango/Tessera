@@ -17,6 +17,10 @@ struct TesseraApp: App {
         .windowResizability(.contentMinSize)
         .windowToolbarStyle(.unified)
         .commands { TesseraCommands(model: model) }
+
+        Settings {
+            SettingsView(model: model)
+        }
     }
 }
 
@@ -117,6 +121,7 @@ struct RootView: View {
 
     @ViewBuilder private var detail: some View {
         switch model.section {
+        case .clean: CleanView(model: model)
         case .apps: AppsView(model: model)
         case .space: SpaceView(model: model)
         case .permissions: PermissionsView(model: model)
@@ -125,6 +130,7 @@ struct RootView: View {
 
     @ViewBuilder private var inspector: some View {
         switch model.section {
+        case .clean: CleanInspectorView(model: model)
         case .apps: AppInspectorView(model: model)
         case .space: SpaceInspectorView(model: model)
         case .permissions: PermissionsInspectorView(model: model)
@@ -133,6 +139,18 @@ struct RootView: View {
 
     private var subtitle: String {
         switch model.section {
+        case .clean:
+            if model.clean.phase == .awaitingAccess {
+                return L10n.string("clean.subtitle.awaitingAccess")
+            }
+            if model.clean.isAnalyzing {
+                return L10n.string("clean.subtitle.analyzing")
+            }
+            return L10n.format(
+                "clean.subtitle.ready",
+                Format.bytes(model.clean.l1TotalBytes),
+                Format.bytes(model.clean.l2TotalBytes)
+            )
         case .apps:
             switch model.maintenance.activeTab {
             case .installed:
@@ -274,6 +292,16 @@ private struct SidebarFooter: View {
                     Button(L10n.string("fda.open")) { SystemStatusService.openFullDiskAccessSettings() }
                         .buttonStyle(.link)
                         .font(.system(size: 11))
+                } else {
+                    Button {
+                        SettingsOpener.open()
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.string("settings.title"))
                 }
             }
         }

@@ -76,6 +76,8 @@ struct InstalledAppsSnapshot: Sendable {
 final class AppsMaintenanceModel {
     var activeTab: AppsTab = .installed
 
+    @ObservationIgnored var onOrphansUpdated: (@MainActor () -> Void)?
+
     // MARK: Orphans
 
     private(set) var orphanReport = OrphanScanReport()
@@ -290,6 +292,7 @@ final class AppsMaintenanceModel {
             if self.trashPhase == .review && self.trashKind == .orphans {
                 self.revalidateOpenOrphanReview(against: report.items, generation: generation)
             }
+            self.onOrphansUpdated?()
         }
     }
 

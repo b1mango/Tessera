@@ -2,7 +2,7 @@ import CTesseraCore
 import Darwin
 import Foundation
 
-struct CoreDedupProgress: Sendable {
+struct CoreDedupProgress: Equatable, Sendable {
   typealias State = CoreScanProgress.State
   enum Stage: UInt8, Sendable { case filtering, grouping, cloneCheck, sampling, hashing, done }
   let state: State
