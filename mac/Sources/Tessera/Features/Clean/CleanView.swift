@@ -15,6 +15,13 @@ struct CleanView: View {
             if clean.phase == .awaitingAccess {
                 accessGate
             } else {
+                if let storeError = clean.exclusionStoreError {
+                    exclusionErrorBanner(storeError)
+                    Divider()
+                } else if clean.isShowingCachedPreview {
+                    cachedPreviewBanner
+                    Divider()
+                }
                 summaryStrip
                 Divider()
                 mainContent
@@ -115,6 +122,43 @@ struct CleanView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func exclusionErrorBanner(_ error: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.octagon.fill")
+                .foregroundStyle(.red)
+            Text(L10n.format("clean.banner.exclusionError", error))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            Spacer(minLength: 8)
+            Button(L10n.string("action.retry")) {
+                Task { await clean.loadExclusionsIfNeeded(forceReload: true) }
+            }
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.red.opacity(0.10))
+    }
+
+    private var cachedPreviewBanner: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text(L10n.string("clean.banner.cachedPreview"))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Button(L10n.string("action.rescan")) {
+                clean.rescan()
+            }
+            .buttonStyle(.link)
+            .font(.system(size: 11.5))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(Color.orange.opacity(0.08))
+    }
+
     // MARK: Summary Hero Strip
 
     private var summaryStrip: some View {
@@ -178,7 +222,7 @@ struct CleanView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
                 .controlSize(.large)
-                .disabled(clean.totalCheckedCount == 0 || clean.isAnalyzing)
+                .disabled(!clean.canExecuteCleanup)
 
                 HStack(spacing: 10) {
                     Button(L10n.string("clean.action.selectSafe")) {
@@ -186,7 +230,7 @@ struct CleanView: View {
                     }
                     .buttonStyle(.link)
                     .font(.system(size: 11))
-                    .disabled((clean.report?.l1.isEmpty ?? true))
+                    .disabled(clean.isShowingCachedPreview || clean.exclusionStoreError != nil || (clean.report?.l1.isEmpty ?? true))
 
                     if clean.totalCheckedCount > 0 {
                         Button(L10n.string("clean.action.clearSelection")) {
@@ -414,15 +458,27 @@ struct CleanView: View {
         let isSelected = clean.selection == .audit(path: item.path)
         let name = (item.path as NSString).lastPathComponent
         return HStack(spacing: 10) {
-            Toggle(
-                "",
-                isOn: Binding(
-                    get: { clean.isChecked(item.path) },
-                    set: { clean.setChecked(item.path, $0) }
+            if clean.canCheck(item) {
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { clean.isChecked(item.path) },
+                        set: { clean.setChecked(item.path, $0) }
+                    )
                 )
-            )
-            .labelsHidden()
-            .toggleStyle(.checkbox)
+                .labelsHidden()
+                .toggleStyle(.checkbox)
+            } else {
+                Image(systemName: item.isRunningApp ? "lock.fill" : "eye")
+                    .font(.system(size: 11))
+                    .foregroundStyle(item.isRunningApp ? Color.orange : Color.secondary)
+                    .frame(width: 16)
+                    .help(
+                        item.isRunningApp
+                            ? L10n.string("clean.runningCache.lockedHelp")
+                            : L10n.string("clean.banner.cachedPreview")
+                    )
+            }
 
             Image(nsImage: NSWorkspace.shared.icon(forFile: item.path))
                 .resizable()

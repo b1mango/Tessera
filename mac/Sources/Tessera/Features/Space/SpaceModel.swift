@@ -87,6 +87,17 @@ struct SpaceNodeDetail: Equatable, Sendable {
     var shareOfParent: Double?
 }
 
+/// Snapshot metadata published by `SpaceModel` to downstream consumers (`CleanModel`).
+struct SpaceTreeSnapshotState: Sendable {
+    var tree: CoreTree?
+    var isScanning: Bool
+    var isAwaitingAccess: Bool
+    var isFromCache: Bool
+    var location: SpaceLocation
+    var locationGeneration: UInt64
+    var userInitiated: Bool
+}
+
 /// Inputs of the space-check tab.
 struct SpaceCheck: Equatable, Sendable {
     var scannedBytes: UInt64
@@ -227,8 +238,14 @@ final class SpaceModel {
     @ObservationIgnored var trashService: TrashService
     @ObservationIgnored var appSnapshotProvider: (@MainActor () -> (apps: [AppRecord], footprints: [String: AppFootprintSummary]))?
     @ObservationIgnored var onRequestAppsReload: (@MainActor () -> Void)?
-    @ObservationIgnored var onTreeUpdated: (@MainActor (CoreTree?, Bool, Bool, SpaceLocation) -> Void)?
+    @ObservationIgnored var onTreeUpdated: (@MainActor (SpaceTreeSnapshotState) -> Void)?
     @ObservationIgnored private var volumeSubscription: ExternalVolumeMonitor.Subscription?
+    /// Monotonic generation bumped on every location change, mode switch, or volume disconnect.
+    @ObservationIgnored private(set) var locationGeneration: UInt64 = 0
+    @ObservationIgnored private var currentLocationUserInitiated = false
+    /// Device ID (`st_dev`) of the mounted volume for the active scan root, so ejecting an
+    /// external disk or replacing it with another volume at the same path is reliably detected.
+    @ObservationIgnored private var currentVolumeDeviceID: dev_t?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var focusRef = SpaceNodeRef.root
     @ObservationIgnored private var selectedRef: SpaceNodeRef?
@@ -286,9 +303,17 @@ final class SpaceModel {
         externalVolumes = mounted
         guard viewMode == .folders, case .folder(let path) = location else { return }
         guard ProtectedLocations.isSameOrInside(path, "/Volumes") else { return }
-        let stillMounted = mounted.contains { ProtectedLocations.isSameOrInside(path, $0.path) }
-            || FileManager.default.fileExists(atPath: path)
-        if !stillMounted {
+        let matchedMount = mounted.contains { ProtectedLocations.isSameOrInside(path, $0.path) }
+        var liveStat = stat()
+        let sameDevice: Bool
+        if matchedMount, stat(path, &liveStat) == 0 {
+            sameDevice = currentVolumeDeviceID.map { $0 == liveStat.st_dev } ?? true
+        } else {
+            sameDevice = false
+        }
+        if !sameDevice {
+            locationGeneration &+= 1
+            currentVolumeDeviceID = nil
             stopWork()
             resetNavigation()
             QuickLookService.shared.updateIfVisible(path: nil)
@@ -310,8 +335,20 @@ final class SpaceModel {
         }
     }
 
+    var snapshotState: SpaceTreeSnapshotState {
+        SpaceTreeSnapshotState(
+            tree: tree,
+            isScanning: isScanning,
+            isAwaitingAccess: isAwaitingAccess,
+            isFromCache: isFromCache,
+            location: location,
+            locationGeneration: locationGeneration,
+            userInitiated: currentLocationUserInitiated
+        )
+    }
+
     private func notifyTreeUpdated() {
-        onTreeUpdated?(tree, isScanning, isAwaitingAccess, location)
+        onTreeUpdated?(snapshotState)
     }
 
     var hasTree: Bool { treeVersion > 0 && tree != nil }
@@ -499,6 +536,8 @@ final class SpaceModel {
 
     func refreshByApp() {
         activated = true
+        locationGeneration &+= 1
+        currentVolumeDeviceID = nil
         stopWork()
         viewMode = .byApp
         resetNavigation()
@@ -508,6 +547,7 @@ final class SpaceModel {
         progress = nil
         isFromCache = false
         cacheDate = nil
+        notifyTreeUpdated()
 
         guard let snapshot = appSnapshotProvider?() else {
             tree = nil
@@ -617,9 +657,17 @@ final class SpaceModel {
     /// guarded locations stop at `.awaitingAccess` and read nothing.
     func load(_ location: SpaceLocation, userInitiated: Bool = true) {
         activated = true
+        locationGeneration &+= 1
+        currentLocationUserInitiated = userInitiated
         stopWork()
         viewMode = .folders
         self.location = location
+        if let rawPath = location.path {
+            var st = stat()
+            currentVolumeDeviceID = stat(rawPath, &st) == 0 ? st.st_dev : nil
+        } else {
+            currentVolumeDeviceID = nil
+        }
         defaults.set(location.storageValue, forKey: Self.locationKey)
         resetNavigation()
         QuickLookService.shared.updateIfVisible(path: nil)
@@ -630,6 +678,7 @@ final class SpaceModel {
         progress = nil
         isFromCache = false
         cacheDate = nil
+        notifyTreeUpdated()
         currentRootRequiresFDA = Self.locationOrCanonicalRequiresFDA(
             location,
             canonicalRoot: nil,
@@ -782,6 +831,7 @@ final class SpaceModel {
         cacheSaveGeneration &+= 1
         let saveGen = cacheSaveGeneration
         let workGen = workGeneration
+        let locGen = locationGeneration
         Task {
             if persist, let rootPath, self.workGeneration == workGen {
                 _ = await ScanCacheCoordinator.shared.saveIfLatest(
@@ -795,15 +845,18 @@ final class SpaceModel {
             self.suggestions = result.0
             self.check?.noPermissionDirectories = result.1
             if persist, let rootPath { self.cacheDate = ScanCache.modificationDate(of: ScanCache.url(forRoot: rootPath)) }
-
-            if let rootPath, !ProtectedLocations.isSameOrInside(rootPath, "/Volumes") {
+        }
+        // Snapshot queries are volume-scoped (not tied to one tree instance) so a concurrent
+        // FSEvents refresh on the same volume does not discard the APFS snapshot list.
+        if let rootPath, !ProtectedLocations.isSameOrInside(rootPath, "/Volumes") {
+            Task {
                 do {
                     let snapshots = try await APFSSnapshotService.list()
-                    guard self.workGeneration == workGen, self.tree === tree else { return }
+                    guard self.locationGeneration == locGen, self.workGeneration == workGen else { return }
                     self.check?.apfsSnapshots = snapshots
                     self.check?.apfsSnapshotsFailed = false
                 } catch {
-                    guard self.workGeneration == workGen, self.tree === tree else { return }
+                    guard self.locationGeneration == locGen, self.workGeneration == workGen else { return }
                     self.check?.apfsSnapshotsFailed = true
                 }
             }
@@ -823,6 +876,7 @@ final class SpaceModel {
             return
         }
         install(next)
+        isFromCache = false
         lastRefresh = Date()
         notifyTreeUpdated()
         let rootPath = next.rootPath

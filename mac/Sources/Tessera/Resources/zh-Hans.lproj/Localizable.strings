@@ -709,3 +709,12 @@
 "space.check.openDiskUtility" = "在磁盘工具中查看私有占用…";
 "space.check.snapshotsHint" = "本地快照计入卷的「已用」与「可清除空间」，不出现在普通文件树中；macOS 在空间不足时会自动回收。可在磁盘工具的「显示 › 显示 APFS 快照」中查看单个快照的私有大小。";
 "space.check.snapshotsUnavailable" = "当前无法枚举 APFS 本地快照。";
+"clean.banner.exclusionError" = "无法读取或保存排除白名单（%@）。为防止误删，已暂停所有清理操作，请修复后重试。";
+"clean.banner.cachedPreview" = "当前为上次缓存预览，仅供只读查看；正在后台刷新实时快照以核验安全证据…";
+"clean.runningCache.lockedHelp" = "对应应用正在运行，为防止应用异常已锁定禁止清理；请先退出应用后重新体检。";
+"clean.dedup.requiresFDA" = "检测受保护位置的重复文件需要先开启「完全磁盘访问权限」。";
+"clean.error.excludedByPolicy" = "该项目已命中最新排除白名单，已安全跳过。";
+"clean.error.runningCacheSkipped" = "对应应用「%@」当前正在运行，已跳过清理其缓存。";
+"clean.error.duplicateChanged" = "该重复文件在复核后已被修改或替换，已安全跳过。";
+"clean.error.duplicateRetainedMissing" = "该组保留原件在复核后已被移动、删除或修改，为防止清空最后一份副本已跳过整组。";
+"settings.storage.cacheClearedCount" = "已清除 %@ 个扫描快照缓存文件。";

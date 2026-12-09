@@ -52,4 +52,43 @@ actor CleanExclusionStore {
       at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     try data.write(to: fileURL, options: .atomic)
   }
+
+  /// Atomically merges one or more paths into the persisted whitelist in a single
+  /// serialized actor turn so concurrent or multi-select additions never overwrite each other.
+  func addPaths(_ rawPaths: [String]) throws -> Snapshot {
+    var current = try snapshot()
+    for path in rawPaths {
+      guard path.hasPrefix("/"), !path.utf8.contains(0) else {
+        throw CocoaError(.fileReadInvalidFileName)
+      }
+      let standardized = LibraryScanPaths.standardized(path)
+      if !current.excludedPaths.contains(where: { $0.caseInsensitiveCompare(standardized) == .orderedSame }) {
+        current.excludedPaths.append(standardized)
+      }
+    }
+    let next = try normalized(current)
+    try save(next)
+    return next
+  }
+
+  func removePath(_ rawPath: String) throws -> Snapshot {
+    var current = try snapshot()
+    let standardized = LibraryScanPaths.standardized(rawPath)
+    let canonical = CoreTree.strictCanonicalPath(rawPath)
+    current.excludedPaths.removeAll { existing in
+      existing.caseInsensitiveCompare(standardized) == .orderedSame
+        || (canonical != nil && existing.caseInsensitiveCompare(canonical!) == .orderedSame)
+    }
+    let next = try normalized(current)
+    try save(next)
+    return next
+  }
+
+  func updatePreferences(_ transform: @Sendable (inout CleanPreferences) -> Void) throws -> Snapshot {
+    var current = try snapshot()
+    transform(&current.preferences)
+    let next = try normalized(current)
+    try save(next)
+    return next
+  }
 }

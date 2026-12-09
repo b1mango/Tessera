@@ -175,13 +175,10 @@ final class AppModel {
         }
         space.appSnapshotProvider = { (apps.records, apps.footprintsByAppPath) }
         space.onRequestAppsReload = { apps.reload() }
-        space.onTreeUpdated = { tree, isScanning, isAwaitingAccess, location in
-            clean.onSpaceTreeUpdated(
-                tree: tree, isScanning: isScanning, isAwaitingAccess: isAwaitingAccess, location: location)
+        space.onTreeUpdated = { state in
+            clean.onSpaceTreeUpdated(state)
         }
-        clean.treeProvider = {
-            (tree: space.tree, isScanning: space.isScanning, isAwaitingAccess: space.isAwaitingAccess, location: space.location)
-        }
+        clean.treeProvider = { space.snapshotState }
         clean.installedAppsProvider = { apps.records }
         clean.orphansProvider = { maintenance.orphanReport.items }
         clean.onRequestSpaceScan = { location in

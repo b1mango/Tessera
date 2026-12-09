@@ -328,11 +328,13 @@ enum ScanCache {
     }
 }
 
-/// Serializes cache writes per canonical root path and drops stale snapshots so
-/// a slow background save from an earlier scan can never overwrite a newer cache.
+/// Serializes cache writes and clears per canonical root path and drops stale
+/// snapshots so a slow background save from an earlier scan can never overwrite
+/// a newer cache or race with «Clear Cache».
 actor ScanCacheCoordinator {
     static let shared = ScanCacheCoordinator()
     private var latestGeneration: [String: UInt64] = [:]
+    private var clearEpoch: UInt64 = 0
 
     @discardableResult
     func saveIfLatest(tree: CoreTree, rootPath: String, generation: UInt64) -> Bool {
@@ -342,6 +344,86 @@ actor ScanCacheCoordinator {
         }
         latestGeneration[key] = generation
         return tree.saveCache(to: ScanCache.url(forRoot: rootPath))
+    }
+
+    static func isManagedCacheFileName(_ name: String) -> Bool {
+        guard name.hasPrefix("space-"), name.hasSuffix(".tscache") else { return false }
+        let middle = name.dropFirst("space-".count).dropLast(".tscache".count)
+        guard !middle.isEmpty, middle.count <= 16 else { return false }
+        return middle.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "0" && scalar <= "9") || (scalar >= "a" && scalar <= "f")
+        }
+    }
+
+    /// Measures only Tessera-managed regular `.tscache` files inside a verified
+    /// non-symlink cache directory descriptor.
+    func measureSize(in directory: URL = ScanCache.directory) -> UInt64 {
+        let dirFD = SystemStatusService.openNoFollow(path: directory.path, expectDirectory: true)
+        guard dirFD >= 0 else { return 0 }
+        guard let dir = fdopendir(dirFD) else {
+            close(dirFD)
+            return 0
+        }
+        defer { closedir(dir) }
+        var total: UInt64 = 0
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+            }
+            guard Self.isManagedCacheFileName(name) else { continue }
+            var st = stat()
+            guard fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+                (st.st_mode & S_IFMT) == S_IFREG
+            else { continue }
+            total &+= UInt64(max(0, st.st_blocks)) * 512
+        }
+        return total
+    }
+
+    /// Serialized, symlink-safe removal of Tessera-managed regular `.tscache` files only.
+    func clearAll(in directory: URL = ScanCache.directory) throws -> Int {
+        clearEpoch &+= 1
+        // Advance every tracked key so any older save cannot win after a clear.
+        for key in latestGeneration.keys {
+            latestGeneration[key] = (latestGeneration[key] ?? 0) &+ 1_000_000
+        }
+        let dirFD = SystemStatusService.openNoFollow(path: directory.path, expectDirectory: true)
+        if dirFD < 0 {
+            if errno == ENOENT { return 0 }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard let dir = fdopendir(dirFD) else {
+            let err = errno
+            close(dirFD)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        defer { closedir(dir) }
+
+        var names: [String] = []
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+            }
+            if Self.isManagedCacheFileName(name) {
+                names.append(name)
+            }
+        }
+        var removed = 0
+        for name in names {
+            var st = stat()
+            guard fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+                if errno == ENOENT { continue }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            // Strictly refuse non-regular files (directories, symlinks, FIFOs).
+            guard (st.st_mode & S_IFMT) == S_IFREG else { continue }
+            if unlinkat(dirFD, name, 0) != 0 {
+                if errno == ENOENT { continue }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            removed += 1
+        }
+        return removed
     }
 }
 

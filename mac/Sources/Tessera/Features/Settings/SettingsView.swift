@@ -117,6 +117,23 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            if let err = clean.exclusionStoreError {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(err)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.red)
+                    Spacer()
+                    Button(L10n.string("action.retry")) {
+                        Task { await clean.loadExclusionsIfNeeded(forceReload: true) }
+                    }
+                    .controlSize(.small)
+                }
+                .padding(8)
+                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+            }
+
             if clean.exclusions.excludedPaths.isEmpty {
                 ContentUnavailableView(
                     L10n.string("settings.exclusions.emptyTitle"),
@@ -200,10 +217,15 @@ struct SettingsView: View {
                         .disabled(clean.scanCacheBytes == 0)
                     }
                 }
-                if clean.scanCacheCleared {
-                    Text(L10n.string("settings.storage.cacheCleared"))
+                if let message = clean.scanCacheStatusMessage {
+                    Text(message)
                         .font(.system(size: 11))
                         .foregroundStyle(.green)
+                }
+                if let error = clean.scanCacheError {
+                    Text(error)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
                 }
                 LabeledContent(L10n.string("settings.storage.auditLog")) {
                     Button(L10n.string("trash.result.openLog")) {
@@ -222,8 +244,6 @@ struct SettingsView: View {
         panel.allowsMultipleSelection = true
         panel.prompt = L10n.string("settings.exclusions.addPrompt")
         guard panel.runModal() == .OK else { return }
-        for url in panel.urls {
-            clean.addExclusion(path: url.path)
-        }
+        clean.addExclusions(paths: panel.urls.map(\.path))
     }
 }

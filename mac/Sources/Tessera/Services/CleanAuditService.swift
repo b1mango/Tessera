@@ -115,12 +115,14 @@ struct CleanAuditService: Sendable {
   ) -> CleanReport? {
     let prefs = exclusions.preferences
     let clock = UInt32(clamping: Int64(now.timeIntervalSince1970))
+    guard !Task.isCancelled else { return nil }
     guard
       let plan = tree.computeCleanPlan(
         nowUnix: clock, dormantDaysOverride: prefs.buildDormantDays,
         largeFileMinBytes: UInt64(prefs.largeFileMinMB) << 20,
         excludedPaths: exclusions.excludedPaths)
     else { return nil }
+    guard !Task.isCancelled else { return nil }
     let paths = LibraryScanPaths(home: home, hasFullDiskAccess: hasFullDiskAccess)
     let zh = L10n.isChinese
     var items: [CleanAuditItem] = []
@@ -161,6 +163,7 @@ struct CleanAuditService: Sendable {
       return app.name ?? app.executable ?? app.bundleID
     }
     for item in plan.items {
+      guard !Task.isCancelled else { return nil }
       guard let path = tree.nodePath(item.nodeID) else { continue }
       let r = plan.rules[item.ruleIndex]
       add(
@@ -179,8 +182,9 @@ struct CleanAuditService: Sendable {
         owner: owner(o.path), expected: o.fileIdentity)
     }
     let downloads = home + "/Downloads"
-    if hasFullDiskAccess {
+    if hasFullDiskAccess && !Task.isCancelled {
       for path in paths.children(of: downloads, under: home) {
+        guard !Task.isCancelled else { return nil }
         let url = URL(fileURLWithPath: path)
         let ext = url.pathExtension.lowercased()
         guard ["dmg", "pkg", "mpkg"].contains(ext), !exclusions.intersects(path),
@@ -214,9 +218,18 @@ struct CleanAuditService: Sendable {
         regenerate: zh ? "请先核实备份。" : "Verify a backup first.",
         days: (clock - min(clock, f.mtime)) / 86400)
     }
+    guard !Task.isCancelled else { return nil }
     return .init(
       l1: items.filter { $0.tier == .rebuildable }, l2: items.filter { $0.tier == .confirm },
       summary: plan.summary,
       trash: TrashSummary.read(home: home, hasFullDiskAccess: hasFullDiskAccess))
+  }
+
+  /// Checks whether any currently running application owns the cache path.
+  @MainActor
+  static func runningOwnerName(forCachePath path: String, snapshot: [RunningCacheOwner]? = nil) -> String? {
+    let list = snapshot ?? RunningCacheOwner.snapshot()
+    guard let app = list.first(where: { $0.matches(path) }) else { return nil }
+    return app.name ?? app.executable ?? app.bundleID ?? "App"
   }
 }

@@ -709,3 +709,12 @@
 "space.check.openDiskUtility" = "Inspect Private Size in Disk Utility…";
 "space.check.snapshotsHint" = "Local snapshots count toward volume used and purgeable space but do not appear in the file tree; macOS reclaims them automatically when free space is low. Open Disk Utility › View › Show APFS Snapshots to inspect per-snapshot private size.";
 "space.check.snapshotsUnavailable" = "Could not enumerate APFS local snapshots.";
+"clean.banner.exclusionError" = "Failed to load or save your exclusion whitelist (%@). Cleanup actions are paused fail-closed until resolved.";
+"clean.banner.cachedPreview" = "Showing a cached preview (read-only). Refreshing a live snapshot to verify current on-disk safety evidence…";
+"clean.runningCache.lockedHelp" = "The owning app is currently running; cache removal is locked to prevent corruption. Quit the app and rescan first.";
+"clean.dedup.requiresFDA" = "Full Disk Access is required to scan protected locations for duplicates.";
+"clean.error.excludedByPolicy" = "Skipped safely because this path is covered by the updated exclusion whitelist.";
+"clean.error.runningCacheSkipped" = "Skipped safely because “%@” is currently running.";
+"clean.error.duplicateChanged" = "Skipped safely because this duplicate file changed after review.";
+"clean.error.duplicateRetainedMissing" = "Skipped safely because the retained original changed or disappeared after review.";
+"settings.storage.cacheClearedCount" = "Cleared %@ scan snapshot cache files.";
