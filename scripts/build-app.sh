@@ -7,12 +7,13 @@ RESOURCES="$ROOT/mac/Sources/Tessera/Resources"
 DESTINATION="$HOME/Desktop/方寸-测试.app"
 
 (cd "$ROOT/core" && cargo build --release -p tessera-core)
-(cd "$ROOT/mac" && TESSERA_CORE_LIB_DIR="$ROOT/core/target/release" swift build -c release)
+(cd "$ROOT/mac" && TESSERA_CORE_LIB_DIR="$ROOT/core/target/release" swift build -c release -Xlinker -dead_strip)
 BIN_DIR="$(cd "$ROOT/mac" && TESSERA_CORE_LIB_DIR="$ROOT/core/target/release" swift build -c release --show-bin-path)"
 
 rm -rf "$APP_PATH"
 mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources"
 cp "$BIN_DIR/Tessera" "$APP_PATH/Contents/MacOS/Tessera"
+strip -x "$APP_PATH/Contents/MacOS/Tessera"
 cp "$RESOURCES/Info.plist" "$APP_PATH/Contents/Info.plist"
 if [[ -f "$RESOURCES/AppIcon.icns" ]]; then
     cp "$RESOURCES/AppIcon.icns" "$APP_PATH/Contents/Resources/AppIcon.icns"

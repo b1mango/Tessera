@@ -209,18 +209,17 @@
 "fda.card.granted" = "完全磁盘访问权限已开启";
 "fda.card.grantedBody" = "方寸可以读取整个启动盘，空间核对与权限审计都能得到完整结果。";
 "fda.card.missing" = "需要完全磁盘访问权限";
-"fda.card.missingBody" = "开启后才能完整扫描磁盘并读取隐私权限记录（只读，不修改系统设置）。";
+"fda.card.missingBody" = "按以下步骤授权后即可开始，无需重启。";
+"fda.guide.step1.title" = "前往系统设置开启权限页";
+"fda.guide.step2.title" = "将下方「方寸」拖入右侧列表，并打开开关";
+"fda.guide.step3.title" = "返回方寸即可自动生效（如未刷新可点下方按钮）";
 
 /* 权限板块 */
-"permissions.title" = "权限审计";
-"permissions.subtitle" = "v0.3 提供";
-"permissions.intro" = "只读查看各应用获得的隐私权限，找出已卸载应用留下的残留授权和长期不用却拥有高危权限的应用。清理只通过 tccutil reset，不写 TCC 数据库。";
-"permissions.roadmap.title" = "计划内容";
-"permissions.roadmap.1" = "按应用和按权限两个角度查看完全磁盘访问、辅助功能、屏幕录制、输入监控等授权";
-"permissions.roadmap.2" = "识别残留授权与长期未使用的高危授权";
-"permissions.roadmap.3" = "卸载应用时联动重置其授权";
-"permissions.inspector" = "权限审计尚未提供";
-"permissions.inspector.hint" = "当前版本只检测完全磁盘访问权限。";
+"permissions.title" = "权限";
+"permissions.subtitle" = "隐私权限管理";
+"permissions.intro" = "查看与管理各应用获得的系统隐私权限。";
+"permissions.inspector" = "未选择权限项";
+"permissions.inspector.hint" = "点击左侧任意一条记录，查看权限说明与技术详情。";
 
 /* 应用：批量勾选与删除 */
 "apps.check.header" = "勾选以批量移到废纸篓";
@@ -580,6 +579,7 @@
 "permissions.group.appCount" = "%@ 个应用";
 "permissions.group.permCount" = "%@ 项权限";
 "permissions.row.controlsTarget" = "可控制 %@";
+"permissions.row.orphanHarmless" = "已卸载 · 无运行风险";
 "permissions.row.systemProtected" = "系统内置";
 "permissions.row.currentApp" = "当前应用";
 "permissions.badge.highRisk" = "核心权限";
@@ -588,10 +588,14 @@
 "permissions.badge.orphanCount" = "%@ 残留";
 "permissions.badge.dormant" = "久未用 · 建议收回";
 "permissions.action.openPane" = "系统设置";
-"permissions.action.removeInSettings" = "去设置移除";
+"permissions.action.selectDormant" = "选中建议检查项";
+"permissions.action.batchRevoke" = "批量收回 (%@)";
+"permissions.action.cleanOrphans" = "清空残留…";
+"permissions.action.cleanOrphansHelp" = "macOS 会在系统设置中隐藏已卸载应用的条目，仅支持重置该项权限列表来清空残留";
 "permissions.action.resetShort" = "收回权限";
 "permissions.action.resetApp" = "收回此应用权限…";
 "permissions.action.resetService" = "重置整项服务（含全部应用）…";
+"permissions.orphan.bannerNote" = "已卸载的应用不会在后台运行，残留条目无安全风险；macOS 系统设置默认隐藏已卸载条目且不支持单条删除，如需彻底清空可点击分组右上角「清空残留…」（会重置该项列表，在用应用下次会重新弹窗询问）。";
 "permissions.inspector.details" = "技术详情";
 "permissions.inspector.scope" = "权限范围";
 "permissions.inspector.client" = "应用标识";
@@ -601,10 +605,13 @@
 "permissions.inspector.auditTitle" = "建议收回权限";
 "permissions.inspector.dormantNotice" = "该应用持有敏感系统权限，但已超过 30 天未使用。收回权限不会删除应用或数据，下次需要时系统会重新询问。";
 "permissions.inspector.orphanTitle" = "已卸载应用残留";
-"permissions.inspector.orphanExplain" = "该应用已从电脑卸载，但授权条目仍留在系统设置中。请点击「系统设置」在对应列表中点减号（-）移除；macOS 不支持通过命令行单独删除已卸载应用的授权条目。";
+"permissions.inspector.orphanExplain" = "应用已卸载，macOS 系统设置会自动隐藏该条目，且系统命令不支持单条删除已卸载应用（-10814）。它无法运行也无隐私风险；如需清空，可使用下方「重置整项服务」。";
 "permissions.inspector.actions" = "操作";
 "permissions.reset.appTitle" = "收回「%@」的「%@」权限？";
-"permissions.reset.appBody" = "仅撤销该应用的这项权限，不会删除任何文件；下次使用时 macOS 会重新弹出授权询问。";
+"permissions.reset.appBody" = "仅撤销所选应用的系统权限，不会删除任何文件；下次使用时 macOS 会重新弹出授权询问。";
+"permissions.reset.batchTitle" = "批量收回 %@ 项应用权限？";
+"permissions.reset.batchProgress" = "正在收回 %@ / %@…";
+"permissions.reset.batchDoneTitle" = "已收回 %@ / %@ 项权限";
 "permissions.reset.confirm" = "确认收回权限";
 "permissions.reset.serviceTitle" = "确认重置「%@」的全部应用权限？";
 "permissions.reset.serviceBody" = "此操作将清除「%@」下的全部 %@ 条记录（含 %@ 条残留授权）。该权限下所有已安装应用下次使用时都需要重新授权。";
@@ -674,6 +681,8 @@
 "clean.inspector.howToRecover" = "如何恢复 / 重建";
 "clean.result.trashSummary" = "当前系统废纸篓共有 %@ 项，占用 %@（可在访达中随时「放回原处」或手动清空）";
 "clean.result.openTrash" = "打开废纸篓";
+"clean.running.progressCount" = "已处理 %@ / %@ 项";
+"clean.running.freedSoFar" = "已释放 %@";
 
 /* APFS 重复文件 */
 "clean.dedup.title" = "重复文件";

@@ -191,12 +191,23 @@ struct OperationLog: Sendable {
     var fileURL: URL { directory.appendingPathComponent(Self.fileName) }
 
     func append(_ entry: OperationLogEntry) throws {
+        try appendBatch([entry])
+    }
+
+    /// Atomically appends multiple operation log records with a single `open`/`write`/`fsync`,
+    /// preserving write-ahead durability while avoiding O(N) SSD cache flushes on large batches.
+    func appendBatch(_ entries: [OperationLogEntry]) throws {
+        guard !entries.isEmpty else { return }
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        var line = try encoder.encode(entry)
-        line.append(0x0A)
+        var payload = Data()
+        payload.reserveCapacity(entries.count * 220)
+        for entry in entries {
+            payload.append(try encoder.encode(entry))
+            payload.append(0x0A)
+        }
 
         // Open with O_CREAT | O_APPEND so both initial creation and subsequent
         // appends go through the same fsync'd durability path before deletion.
@@ -206,7 +217,7 @@ struct OperationLog: Sendable {
         }
         defer { close(fd) }
 
-        try line.withUnsafeBytes { rawBuffer in
+        try payload.withUnsafeBytes { rawBuffer in
             guard let base = rawBuffer.baseAddress else { return }
             var written = 0
             while written < rawBuffer.count {
@@ -229,6 +240,14 @@ struct OperationLog: Sendable {
         let decoder = JSONDecoder()
         return try text.split(separator: "\n").map { try decoder.decode(OperationLogEntry.self, from: Data($0.utf8)) }
     }
+}
+
+/// Live progress snapshot emitted during Trash / permanent deletion batches.
+struct TrashProgress: Equatable, Sendable {
+    let completed: Int
+    let total: Int
+    let freedBytes: UInt64
+    let currentName: String
 }
 
 /// The only place that deletes anything. Every target is validated against
@@ -977,14 +996,92 @@ struct TrashService {
         return matches
     }
 
+    /// One-shot snapshot of running GUI applications and non-GUI process executable paths,
+    /// avoiding O(N × P) `proc_listallpids` / `proc_pidpath` scans across large batches.
+    struct RunningProcessSnapshot {
+        let bundlePaths: Set<String>
+        let bundleIDsWithoutURL: Set<String>
+        let execPaths: [String]
+
+        @MainActor static func capture() -> Self {
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            var bundlePaths = Set<String>()
+            var bundleIDsWithoutURL = Set<String>()
+            for app in NSWorkspace.shared.runningApplications {
+                guard app.processIdentifier != ownPID, !app.isTerminated else { continue }
+                if let url = app.bundleURL {
+                    let std = url.standardizedFileURL.path
+                    bundlePaths.insert(std)
+                    let res = url.resolvingSymlinksInPath().standardizedFileURL.path
+                    bundlePaths.insert(res)
+                } else if let bid = app.bundleIdentifier, !bid.isEmpty {
+                    bundleIDsWithoutURL.insert(bid)
+                }
+            }
+            var execPaths: [String] = []
+            let estimated = proc_listallpids(nil, 0)
+            if estimated > 0 {
+                var pids = [pid_t](repeating: 0, count: Int(estimated) + 128)
+                let count = pids.withUnsafeMutableBytes { buf -> Int32 in
+                    guard let base = buf.baseAddress else { return 0 }
+                    return proc_listallpids(base, Int32(buf.count))
+                }
+                if count > 0 {
+                    var pathBuffer = [CChar](repeating: 0, count: 4096)
+                    execPaths.reserveCapacity(Int(count))
+                    for index in 0..<min(Int(count), pids.count) {
+                        let pid = pids[index]
+                        guard pid > 0, pid != ownPID else { continue }
+                        let len = pathBuffer.withUnsafeMutableBufferPointer { buf -> Int32 in
+                            guard let base = buf.baseAddress else { return 0 }
+                            return proc_pidpath(pid, base, UInt32(buf.count))
+                        }
+                        if len > 0 {
+                            let execPath = pathBuffer.withUnsafeBufferPointer { buf -> String in
+                                guard let base = buf.baseAddress else { return "" }
+                                return String(cString: base)
+                            }
+                            if !execPath.isEmpty {
+                                execPaths.append(execPath)
+                                if execPath.hasPrefix("/private/") {
+                                    execPaths.append(String(execPath.dropFirst("/private".count)))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Self(bundlePaths: bundlePaths, bundleIDsWithoutURL: bundleIDsWithoutURL, execPaths: execPaths)
+        }
+
+        func isRunning(_ target: TrashTarget) -> Bool {
+            let path = target.url.standardizedFileURL.path
+            if bundlePaths.contains(path) { return true }
+            if !target.bundleID.isEmpty && bundleIDsWithoutURL.contains(target.bundleID) { return true }
+            // Fast-path: check against pre-captured executable paths without re-querying the kernel.
+            let prefix = path.hasSuffix("/") ? path : path + "/"
+            if execPaths.contains(where: { $0 == path || $0.hasPrefix(prefix) }) { return true }
+            // Only resolve symlinks when the path isn't already canonical under /Users or /Applications.
+            let resolved = target.url.resolvingSymlinksInPath().standardizedFileURL.path
+            if resolved != path {
+                if bundlePaths.contains(resolved) { return true }
+                let resolvedPrefix = resolved.hasSuffix("/") ? resolved : resolved + "/"
+                if execPaths.contains(where: { $0 == resolved || $0.hasPrefix(resolvedPrefix) }) { return true }
+            }
+            return false
+        }
+    }
+
     /// True if any GUI app or background helper inside `target` is running.
     static func isRunning(_ target: TrashTarget) -> Bool {
         !runningApplications(for: target).isEmpty || !runningPIDsInsideBundle(of: target).isEmpty
     }
 
-    /// Paths of `targets` that are running right now.
+    /// Paths of `targets` that are running right now (single kernel process snapshot).
     static func runningPaths(of targets: [TrashTarget]) -> Set<String> {
-        Set(targets.filter(isRunning).map(\.url.path))
+        guard !targets.isEmpty else { return [] }
+        let snapshot = RunningProcessSnapshot.capture()
+        return Set(targets.filter { snapshot.isRunning($0) }.map(\.url.path))
     }
 
     /// Stops every GUI app and helper process belonging to `target`. Always tries
@@ -1058,11 +1155,14 @@ struct TrashService {
         requireIdentity: Bool = false,
         forceStopRunning: Bool = false,
         shouldContinue: (@MainActor () -> Bool)? = nil,
-        preExecuteCheck: PreExecuteCheck? = nil
+        preExecuteCheck: PreExecuteCheck? = nil,
+        chunkedBatchFilter: (@Sendable (TrashTarget) -> Bool)? = nil,
+        onProgress: (@MainActor (TrashProgress) -> Void)? = nil
     ) async -> TrashBatchReport {
         await execute(
             targets, action: "trash.item", permanent: false, requireIdentity: requireIdentity,
-            forceStopRunning: forceStopRunning, shouldContinue: shouldContinue, preExecuteCheck: preExecuteCheck)
+            forceStopRunning: forceStopRunning, shouldContinue: shouldContinue,
+            preExecuteCheck: preExecuteCheck, chunkedBatchFilter: chunkedBatchFilter, onProgress: onProgress)
     }
 
     /// Permanently removes items after explicit double confirmation. Always
@@ -1073,11 +1173,13 @@ struct TrashService {
         forceStopRunning: Bool = false,
         shouldContinue: (@MainActor () -> Bool)? = nil,
         preExecuteCheck: PreExecuteCheck? = nil,
-        postStageCheck: PostStageCheck? = nil
+        postStageCheck: PostStageCheck? = nil,
+        onProgress: (@MainActor (TrashProgress) -> Void)? = nil
     ) async -> TrashBatchReport {
         await execute(
             targets, action: "delete.permanent", permanent: true, requireIdentity: true,
-            forceStopRunning: forceStopRunning, shouldContinue: shouldContinue, preExecuteCheck: preExecuteCheck, postStageCheck: postStageCheck)
+            forceStopRunning: forceStopRunning, shouldContinue: shouldContinue,
+            preExecuteCheck: preExecuteCheck, postStageCheck: postStageCheck, onProgress: onProgress)
     }
 
     private func execute(
@@ -1088,7 +1190,9 @@ struct TrashService {
         forceStopRunning: Bool,
         shouldContinue: (@MainActor () -> Bool)? = nil,
         preExecuteCheck: PreExecuteCheck? = nil,
-        postStageCheck: PostStageCheck? = nil
+        postStageCheck: PostStageCheck? = nil,
+        chunkedBatchFilter: (@Sendable (TrashTarget) -> Bool)? = nil,
+        onProgress: (@MainActor (TrashProgress) -> Void)? = nil
     ) async -> TrashBatchReport {
         struct Pending {
             let index: Int
@@ -1102,6 +1206,13 @@ struct TrashService {
             TrashItemResult(path: $0.url.path, name: $0.name, bytes: $0.bytes, error: nil)
         }
         var ready: [Pending] = []
+        var completedCount = 0
+        var freedBytes: UInt64 = 0
+        let totalCount = targets.count
+
+        func emitProgress(name: String) {
+            onProgress?(TrashProgress(completed: completedCount, total: totalCount, freedBytes: freedBytes, currentName: name))
+        }
 
         func recordAuditError(_ error: Error) {
             if report.auditLogError == nil {
@@ -1109,298 +1220,299 @@ struct TrashService {
             }
         }
 
+        func makeLogEntry(
+            operationID: String, phase: String, target: TrashTarget, result: String, error: String?
+        ) -> OperationLogEntry {
+            OperationLogEntry(
+                timestamp: Self.timestamp(),
+                operationID: operationID,
+                phase: phase,
+                action: action,
+                path: target.url.path,
+                bytes: target.bytes,
+                result: result,
+                error: error
+            )
+        }
+
         func writeLog(
             operationID: String, phase: String, target: TrashTarget, result: String, error: String?
         ) throws {
-            try log.append(
-                OperationLogEntry(
-                    timestamp: Self.timestamp(),
-                    operationID: operationID,
-                    phase: phase,
-                    action: action,
-                    path: target.url.path,
-                    bytes: target.bytes,
-                    result: result,
-                    error: error
-                ))
+            try log.append(makeLogEntry(operationID: operationID, phase: phase, target: target, result: result, error: error))
         }
 
-        // Phase 1: Validate every target, enforce required identity binding,
-        // quit running apps, re-verify protection & identity, and persist write-ahead intent.
+        func flushLogBatch(_ entries: [OperationLogEntry]) {
+            guard !entries.isEmpty else { return }
+            do {
+                try log.appendBatch(entries)
+            } catch {
+                recordAuditError(error)
+            }
+        }
+
+        emitProgress(name: targets.first?.name ?? "")
+
+        // Phase 1: Validate every target with a single kernel process snapshot,
+        // stop running apps if needed, and persist write-ahead intent records in batches.
+        var processSnapshot = RunningProcessSnapshot.capture()
+        var phase1RejectedLogs: [OperationLogEntry] = []
+        var pendingIntents: [(pending: Pending, entry: OperationLogEntry)] = []
+
+        func flushPendingIntents() {
+            guard !pendingIntents.isEmpty else { return }
+            let entries = pendingIntents.map(\.entry)
+            do {
+                try log.appendBatch(entries)
+                for pair in pendingIntents {
+                    ready.append(pair.pending)
+                }
+            } catch {
+                recordAuditError(error)
+                let msg = L10n.format("trash.error.logWriteFailed", error.localizedDescription)
+                for pair in pendingIntents {
+                    outcomes[pair.pending.index].error = msg
+                    completedCount += 1
+                }
+            }
+            pendingIntents.removeAll(keepingCapacity: true)
+        }
+
         for (index, target) in targets.enumerated() {
+            if index > 0 && index % 64 == 0 {
+                flushLogBatch(phase1RejectedLogs)
+                phase1RejectedLogs.removeAll(keepingCapacity: true)
+                flushPendingIntents()
+                await Task.yield()
+            }
+
             let operationID = UUID().uuidString
             let path = target.url.path
 
             if let shouldContinue, !shouldContinue() {
                 let message = L10n.string("trash.error.permissionChanged")
                 outcomes[index].error = message
-                do {
-                    try writeLog(
-                        operationID: operationID, phase: "result", target: target, result: "rejected",
-                        error: message)
-                } catch { recordAuditError(error) }
+                phase1RejectedLogs.append(makeLogEntry(operationID: operationID, phase: "result", target: target, result: "rejected", error: message))
+                completedCount += 1
                 continue
             }
 
             if let rejection = rejection(for: target.url, resolveLinks: true) {
                 outcomes[index].error = rejection.message
-                do {
-                    try writeLog(
-                        operationID: operationID, phase: "result", target: target, result: "rejected",
-                        error: rejection.message)
-                } catch { recordAuditError(error) }
+                phase1RejectedLogs.append(makeLogEntry(operationID: operationID, phase: "result", target: target, result: "rejected", error: rejection.message))
+                completedCount += 1
                 continue
             }
             if requireIdentity && target.expectedIdentity == nil {
                 let message = TrashRejection.unverifiedIdentity.message
                 outcomes[index].error = message
-                do {
-                    try writeLog(
-                        operationID: operationID, phase: "result", target: target, result: "rejected",
-                        error: message)
-                } catch { recordAuditError(error) }
+                phase1RejectedLogs.append(makeLogEntry(operationID: operationID, phase: "result", target: target, result: "rejected", error: message))
+                completedCount += 1
                 continue
             }
             guard let initialID = FileIdentity.capture(atPath: path) else {
                 let message = TrashRejection.notFound.message
                 outcomes[index].error = message
-                do {
-                    try writeLog(
-                        operationID: operationID, phase: "result", target: target, result: "rejected",
-                        error: message)
-                } catch { recordAuditError(error) }
+                phase1RejectedLogs.append(makeLogEntry(operationID: operationID, phase: "result", target: target, result: "rejected", error: message))
+                completedCount += 1
                 continue
             }
             if let expected = target.expectedIdentity, expected != initialID {
                 let message = TrashRejection.identityChanged.message
                 outcomes[index].error = message
-                do {
-                    try writeLog(
-                        operationID: operationID, phase: "result", target: target, result: "rejected",
-                        error: message)
-                } catch { recordAuditError(error) }
+                phase1RejectedLogs.append(makeLogEntry(operationID: operationID, phase: "result", target: target, result: "rejected", error: message))
+                completedCount += 1
                 continue
             }
 
-            // Ask matching running applications (and bundle helpers) to stop before re-verifying.
-            if Self.isRunning(target),
-                !(await stopRunningProcesses(for: target, forceStop: forceStopRunning, shouldContinue: shouldContinue))
-            {
-                let message =
-                    (shouldContinue != nil && !shouldContinue!())
-                    ? L10n.string("trash.error.permissionChanged")
-                    : L10n.string("trash.error.stillRunning")
-                outcomes[index].error = message
-                do {
-                    try writeLog(
-                        operationID: operationID, phase: "result", target: target,
-                        result: (shouldContinue != nil && !shouldContinue!()) ? "rejected" : "failed",
-                        error: message)
-                } catch { recordAuditError(error) }
-                continue
-            }
-            if let shouldContinue, !shouldContinue() {
-                let message = L10n.string("trash.error.permissionChanged")
-                outcomes[index].error = message
-                do {
-                    try writeLog(
-                        operationID: operationID, phase: "result", target: target, result: "rejected",
-                        error: message)
-                } catch { recordAuditError(error) }
-                continue
-            }
-
-            // Re-verify protection and identity after any async wait (e.g. app quit).
-            if let rejection = rejection(for: target.url, resolveLinks: true) {
-                outcomes[index].error = rejection.message
-                do {
-                    try writeLog(
-                        operationID: operationID, phase: "result", target: target, result: "rejected",
-                        error: rejection.message)
-                } catch { recordAuditError(error) }
-                continue
-            }
-            guard let verifiedID = FileIdentity.capture(atPath: path) else {
-                let message = TrashRejection.notFound.message
-                outcomes[index].error = message
-                do {
-                    try writeLog(
-                        operationID: operationID, phase: "result", target: target, result: "rejected",
-                        error: message)
-                } catch { recordAuditError(error) }
-                continue
-            }
-            if verifiedID != (target.expectedIdentity ?? initialID) {
-                let message = TrashRejection.identityChanged.message
-                outcomes[index].error = message
-                do {
-                    try writeLog(
-                        operationID: operationID, phase: "result", target: target, result: "rejected",
-                        error: message)
-                } catch { recordAuditError(error) }
-                continue
+            var verifiedID = initialID
+            if processSnapshot.isRunning(target) {
+                let stopped = await stopRunningProcesses(for: target, forceStop: forceStopRunning, shouldContinue: shouldContinue)
+                processSnapshot = RunningProcessSnapshot.capture()
+                if !stopped {
+                    let aborted = (shouldContinue != nil && !shouldContinue!())
+                    let message = aborted
+                        ? L10n.string("trash.error.permissionChanged")
+                        : L10n.string("trash.error.stillRunning")
+                    outcomes[index].error = message
+                    phase1RejectedLogs.append(makeLogEntry(operationID: operationID, phase: "result", target: target, result: aborted ? "rejected" : "failed", error: message))
+                    completedCount += 1
+                    continue
+                }
+                if let shouldContinue, !shouldContinue() {
+                    let message = L10n.string("trash.error.permissionChanged")
+                    outcomes[index].error = message
+                    phase1RejectedLogs.append(makeLogEntry(operationID: operationID, phase: "result", target: target, result: "rejected", error: message))
+                    completedCount += 1
+                    continue
+                }
+                if let rejection = rejection(for: target.url, resolveLinks: true) {
+                    outcomes[index].error = rejection.message
+                    phase1RejectedLogs.append(makeLogEntry(operationID: operationID, phase: "result", target: target, result: "rejected", error: rejection.message))
+                    completedCount += 1
+                    continue
+                }
+                guard let recheckedID = FileIdentity.capture(atPath: path) else {
+                    let message = TrashRejection.notFound.message
+                    outcomes[index].error = message
+                    phase1RejectedLogs.append(makeLogEntry(operationID: operationID, phase: "result", target: target, result: "rejected", error: message))
+                    completedCount += 1
+                    continue
+                }
+                if recheckedID != (target.expectedIdentity ?? initialID) {
+                    let message = TrashRejection.identityChanged.message
+                    outcomes[index].error = message
+                    phase1RejectedLogs.append(makeLogEntry(operationID: operationID, phase: "result", target: target, result: "rejected", error: message))
+                    completedCount += 1
+                    continue
+                }
+                verifiedID = recheckedID
             }
 
             if let rejectionMessage = await preExecuteCheck?(target, .intentPreflight) {
                 outcomes[index].error = rejectionMessage
-                do {
-                    try writeLog(
-                        operationID: operationID, phase: "result", target: target, result: "rejected",
-                        error: rejectionMessage)
-                } catch { recordAuditError(error) }
+                phase1RejectedLogs.append(makeLogEntry(operationID: operationID, phase: "result", target: target, result: "rejected", error: rejectionMessage))
+                completedCount += 1
                 continue
             }
 
-            // Write-ahead intent: if the audit log cannot be written, fail closed and DO NOT delete.
-            do {
-                try writeLog(
-                    operationID: operationID, phase: "intent", target: target, result: "pending", error: nil)
-            } catch {
-                recordAuditError(error)
-                outcomes[index].error = L10n.format("trash.error.logWriteFailed", error.localizedDescription)
-                continue
-            }
-
-            ready.append(
-                Pending(index: index, target: target, operationID: operationID, verifiedIdentity: verifiedID))
+            let pending = Pending(index: index, target: target, operationID: operationID, verifiedIdentity: verifiedID)
+            let intentEntry = makeLogEntry(operationID: operationID, phase: "intent", target: target, result: "pending", error: nil)
+            pendingIntents.append((pending, intentEntry))
         }
+
+        flushLogBatch(phase1RejectedLogs)
+        flushPendingIntents()
 
         // Phase 2: Execute verified deletions and immediately persist each result.
         var needsElevation: [Pending] = []
 
-        // When a per-item `preExecuteCheck` is supplied, execute strictly item-by-item
-        // so live invariants (retained duplicate copies, live running cache owners,
-        // updated whitelist) are verified immediately before each individual mutation.
-        if !permanent, preExecuteCheck == nil, let batch = recycleBatch, ready.count > 1 {
-            // Re-check all identities immediately before the batch call.
+        func executeBatchChunk(_ chunk: [Pending], using batch: BatchRecycler) async {
             var batchReady: [Pending] = []
-            for item in ready {
+            var chunkLogs: [OperationLogEntry] = []
+            for item in chunk {
+                if let shouldContinue, !shouldContinue() {
+                    let message = L10n.string("trash.error.permissionChanged")
+                    outcomes[item.index].error = message
+                    chunkLogs.append(makeLogEntry(operationID: item.operationID, phase: "result", target: item.target, result: "rejected", error: message))
+                    completedCount += 1
+                    continue
+                }
                 if let rejection = rejection(for: item.target.url, resolveLinks: true) {
                     outcomes[item.index].error = rejection.message
-                    do {
-                        try writeLog(
-                            operationID: item.operationID, phase: "result", target: item.target,
-                            result: "rejected", error: rejection.message)
-                    } catch { recordAuditError(error) }
-                } else if FileIdentity.capture(atPath: item.target.url.path) != item.verifiedIdentity {
+                    chunkLogs.append(makeLogEntry(operationID: item.operationID, phase: "result", target: item.target, result: "rejected", error: rejection.message))
+                    completedCount += 1
+                    continue
+                }
+                if FileIdentity.capture(atPath: item.target.url.path) != item.verifiedIdentity {
                     let message = TrashRejection.identityChanged.message
                     outcomes[item.index].error = message
-                    do {
-                        try writeLog(
-                            operationID: item.operationID, phase: "result", target: item.target,
-                            result: "rejected", error: message)
-                    } catch { recordAuditError(error) }
-                } else {
-                    batchReady.append(item)
+                    chunkLogs.append(makeLogEntry(operationID: item.operationID, phase: "result", target: item.target, result: "rejected", error: message))
+                    completedCount += 1
+                    continue
                 }
+                if let rejectionMessage = await preExecuteCheck?(item.target, .beforeExecute) {
+                    outcomes[item.index].error = rejectionMessage
+                    chunkLogs.append(makeLogEntry(operationID: item.operationID, phase: "result", target: item.target, result: "rejected", error: rejectionMessage))
+                    completedCount += 1
+                    continue
+                }
+                batchReady.append(item)
+            }
+            flushLogBatch(chunkLogs)
+            chunkLogs.removeAll(keepingCapacity: true)
+
+            guard !batchReady.isEmpty else {
+                emitProgress(name: chunk.last?.target.name ?? "")
+                return
+            }
+            if let shouldContinue, !shouldContinue() {
+                let message = L10n.string("trash.error.permissionChanged")
+                for item in batchReady {
+                    outcomes[item.index].error = message
+                    chunkLogs.append(makeLogEntry(operationID: item.operationID, phase: "result", target: item.target, result: "rejected", error: message))
+                    completedCount += 1
+                }
+                flushLogBatch(chunkLogs)
+                emitProgress(name: batchReady.last?.target.name ?? "")
+                return
             }
 
-            if !batchReady.isEmpty {
-                if let shouldContinue, !shouldContinue() {
-                    let message = L10n.string("trash.error.permissionChanged")
+            do {
+                try await batch(batchReady.map(\.target.url))
+                for item in batchReady {
+                    chunkLogs.append(makeLogEntry(operationID: item.operationID, phase: "result", target: item.target, result: "success", error: nil))
+                    completedCount += 1
+                    freedBytes &+= item.target.bytes
+                }
+                flushLogBatch(chunkLogs)
+                emitProgress(name: batchReady.last?.target.name ?? "")
+            } catch {
+                if Self.isUserCancelled(error) {
+                    let message = Self.describeError(error)
                     for item in batchReady {
                         outcomes[item.index].error = message
-                        do {
-                            try writeLog(
-                                operationID: item.operationID, phase: "result", target: item.target,
-                                result: "rejected", error: message)
-                        } catch { recordAuditError(error) }
+                        chunkLogs.append(makeLogEntry(operationID: item.operationID, phase: "result", target: item.target, result: "failed", error: message))
+                        completedCount += 1
                     }
+                    flushLogBatch(chunkLogs)
+                    emitProgress(name: batchReady.last?.target.name ?? "")
                 } else {
-                    do {
-                        try await batch(batchReady.map(\.target.url))
-                        for item in batchReady {
-                            do {
-                                try writeLog(
-                                    operationID: item.operationID, phase: "result", target: item.target,
-                                    result: "success", error: nil)
-                            } catch { recordAuditError(error) }
+                    for item in batchReady {
+                        let path = item.target.url.path
+                        let currentID: FileIdentity
+                        switch FileIdentity.probe(atPath: path) {
+                        case .absent:
+                            chunkLogs.append(makeLogEntry(operationID: item.operationID, phase: "result", target: item.target, result: "success", error: nil))
+                            completedCount += 1
+                            freedBytes &+= item.target.bytes
+                            continue
+                        case .inaccessible(let err):
+                            let message = Self.describeError(NSError(domain: NSPOSIXErrorDomain, code: Int(err)))
+                            outcomes[item.index].error = message
+                            chunkLogs.append(makeLogEntry(operationID: item.operationID, phase: "result", target: item.target, result: "failed", error: message))
+                            completedCount += 1
+                            continue
+                        case .present(let id):
+                            currentID = id
                         }
-                    } catch {
-                        if Self.isUserCancelled(error) {
-                            let message = Self.describeError(error)
-                            for item in batchReady {
+                        if let shouldContinue, !shouldContinue() {
+                            let message = L10n.string("trash.error.permissionChanged")
+                            outcomes[item.index].error = message
+                            chunkLogs.append(makeLogEntry(operationID: item.operationID, phase: "result", target: item.target, result: "rejected", error: message))
+                            completedCount += 1
+                            continue
+                        }
+                        if currentID != item.verifiedIdentity {
+                            let message = TrashRejection.identityChanged.message
+                            outcomes[item.index].error = message
+                            chunkLogs.append(makeLogEntry(operationID: item.operationID, phase: "result", target: item.target, result: "rejected", error: message))
+                            completedCount += 1
+                            continue
+                        }
+                        do {
+                            try await recycle(item.target.url)
+                            chunkLogs.append(makeLogEntry(operationID: item.operationID, phase: "result", target: item.target, result: "success", error: nil))
+                            completedCount += 1
+                            freedBytes &+= item.target.bytes
+                        } catch {
+                            if recycleElevated != nil && Self.isPermissionError(error) {
+                                needsElevation.append(item)
+                            } else {
+                                let message = Self.describeError(error)
                                 outcomes[item.index].error = message
-                                do {
-                                    try writeLog(
-                                        operationID: item.operationID, phase: "result", target: item.target,
-                                        result: "failed", error: message)
-                                } catch { recordAuditError(error) }
-                            }
-                        } else {
-                            for item in batchReady {
-                                let path = item.target.url.path
-                                let currentID: FileIdentity
-                                switch FileIdentity.probe(atPath: path) {
-                                case .absent:
-                                    // Confirmed absent (ENOENT): already moved by Finder before the batch threw.
-                                    do {
-                                        try writeLog(
-                                            operationID: item.operationID, phase: "result", target: item.target,
-                                            result: "success", error: nil)
-                                    } catch { recordAuditError(error) }
-                                    continue
-                                case .inaccessible(let err):
-                                    // Permission/access error (e.g. EACCES/EPERM after FDA revocation):
-                                    // NEVER assume deletion succeeded when the path cannot be verified.
-                                    let message = Self.describeError(NSError(domain: NSPOSIXErrorDomain, code: Int(err)))
-                                    outcomes[item.index].error = message
-                                    do {
-                                        try writeLog(
-                                            operationID: item.operationID, phase: "result", target: item.target,
-                                            result: "failed", error: message)
-                                    } catch { recordAuditError(error) }
-                                    continue
-                                case .present(let id):
-                                    currentID = id
-                                }
-                                if let shouldContinue, !shouldContinue() {
-                                    let message = L10n.string("trash.error.permissionChanged")
-                                    outcomes[item.index].error = message
-                                    do {
-                                        try writeLog(
-                                            operationID: item.operationID, phase: "result", target: item.target,
-                                            result: "rejected", error: message)
-                                    } catch { recordAuditError(error) }
-                                    continue
-                                }
-                                if currentID != item.verifiedIdentity {
-                                    let message = TrashRejection.identityChanged.message
-                                    outcomes[item.index].error = message
-                                    do {
-                                        try writeLog(
-                                            operationID: item.operationID, phase: "result", target: item.target,
-                                            result: "rejected", error: message)
-                                    } catch { recordAuditError(error) }
-                                    continue
-                                }
-                                do {
-                                    try await recycle(item.target.url)
-                                    do {
-                                        try writeLog(
-                                            operationID: item.operationID, phase: "result", target: item.target,
-                                            result: "success", error: nil)
-                                    } catch { recordAuditError(error) }
-                                } catch {
-                                    if recycleElevated != nil && Self.isPermissionError(error) {
-                                        needsElevation.append(item)
-                                    } else {
-                                        let message = Self.describeError(error)
-                                        outcomes[item.index].error = message
-                                        do {
-                                            try writeLog(
-                                                operationID: item.operationID, phase: "result", target: item.target,
-                                                result: "failed", error: message)
-                                        } catch { recordAuditError(error) }
-                                    }
-                                }
+                                chunkLogs.append(makeLogEntry(operationID: item.operationID, phase: "result", target: item.target, result: "failed", error: message))
+                                completedCount += 1
                             }
                         }
                     }
+                    flushLogBatch(chunkLogs)
+                    emitProgress(name: batchReady.last?.target.name ?? "")
                 }
             }
-        } else {
-            for item in ready {
+        }
+
+        func executeSerial(_ items: [Pending]) async {
+            for item in items {
                 if let shouldContinue, !shouldContinue() {
                     let message = L10n.string("trash.error.permissionChanged")
                     outcomes[item.index].error = message
@@ -1409,6 +1521,8 @@ struct TrashService {
                             operationID: item.operationID, phase: "result", target: item.target,
                             result: "rejected", error: message)
                     } catch { recordAuditError(error) }
+                    completedCount += 1
+                    emitProgress(name: item.target.name)
                     continue
                 }
                 if let rejection = rejection(for: item.target.url, resolveLinks: true) {
@@ -1418,6 +1532,8 @@ struct TrashService {
                             operationID: item.operationID, phase: "result", target: item.target,
                             result: "rejected", error: rejection.message)
                     } catch { recordAuditError(error) }
+                    completedCount += 1
+                    emitProgress(name: item.target.name)
                     continue
                 }
                 if FileIdentity.capture(atPath: item.target.url.path) != item.verifiedIdentity {
@@ -1428,6 +1544,8 @@ struct TrashService {
                             operationID: item.operationID, phase: "result", target: item.target,
                             result: "rejected", error: message)
                     } catch { recordAuditError(error) }
+                    completedCount += 1
+                    emitProgress(name: item.target.name)
                     continue
                 }
                 if let rejectionMessage = await preExecuteCheck?(item.target, .beforeExecute) {
@@ -1437,6 +1555,8 @@ struct TrashService {
                             operationID: item.operationID, phase: "result", target: item.target,
                             result: "rejected", error: rejectionMessage)
                     } catch { recordAuditError(error) }
+                    completedCount += 1
+                    emitProgress(name: item.target.name)
                     continue
                 }
                 do {
@@ -1447,7 +1567,6 @@ struct TrashService {
                                 target.url, expected: item.verifiedIdentity, expectedVersion: target.expectedVersion,
                                 postStageVerify: { staged in postStageCheck?(target, staged) })
                         } else {
-                            // Injected removers do not stage. Apply the same gate before dispatch.
                             if let rejection = postStageCheck?(target, target.url) {
                                 throw TrashRejection.reviewRejected(rejection)
                             }
@@ -1461,6 +1580,9 @@ struct TrashService {
                             operationID: item.operationID, phase: "result", target: item.target,
                             result: "success", error: nil)
                     } catch { recordAuditError(error) }
+                    completedCount += 1
+                    freedBytes &+= item.target.bytes
+                    emitProgress(name: item.target.name)
                 } catch {
                     if !permanent && recycleElevated != nil && Self.isPermissionError(error) {
                         needsElevation.append(item)
@@ -1472,9 +1594,36 @@ struct TrashService {
                                 operationID: item.operationID, phase: "result", target: item.target,
                                 result: "failed", error: message)
                         } catch { recordAuditError(error) }
+                        completedCount += 1
+                        emitProgress(name: item.target.name)
                     }
                 }
             }
+        }
+
+        if !permanent, let batch = recycleBatch, ready.count > 1 {
+            if preExecuteCheck == nil {
+                await executeBatchChunk(ready, using: batch)
+            } else if let chunkedBatchFilter, ready.count > 8 {
+                // Chunk non-duplicate safe Trash items (64 per Finder IPC round-trip)
+                // while keeping duplicate-bearing items strictly 1-by-1.
+                let batchable = ready.filter { chunkedBatchFilter($0.target) }
+                let serial = ready.filter { !chunkedBatchFilter($0.target) }
+                let chunkSize = 64
+                var offset = 0
+                while offset < batchable.count {
+                    let end = min(offset + chunkSize, batchable.count)
+                    await executeBatchChunk(Array(batchable[offset..<end]), using: batch)
+                    offset = end
+                }
+                if !serial.isEmpty {
+                    await executeSerial(serial)
+                }
+            } else {
+                await executeSerial(ready)
+            }
+        } else {
+            await executeSerial(ready)
         }
 
         // Phase 2b: Escalate permission-blocked Trash items through Finder.

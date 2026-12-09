@@ -51,11 +51,21 @@ struct TCCAppGroup: Identifiable, Sendable {
     var dormantCount: Int { entries.lazy.filter(\.isHighRiskDormant).count }
 }
 
+/// Batch reset result summary for multiple revocable TCC entries.
+struct PermissionsBatchResetResult: Equatable, Sendable {
+    let total: Int
+    let succeeded: Int
+    let failedMessages: [String]
+    let auditLogError: String?
+}
+
 /// Modal confirmation or result sheet for `tccutil reset`.
 enum PermissionsActionSheet: Equatable, Sendable {
     case confirmResetApp(TCCEntry)
+    case confirmResetBatch([TCCEntry])
     case confirmResetWholeService(descriptor: TCCServiceDescriptor, orphanCount: Int, affectedCount: Int)
     case result(CommandActionResult)
+    case batchResult(PermissionsBatchResetResult)
 }
 
 /// State and strictly audited `tccutil reset` flow for the «Permissions» section (M7 / v0.3).
@@ -66,14 +76,19 @@ final class PermissionsModel {
     var filter: PermissionsFilter = .all
     var searchText = ""
     var selectedEntryID: String?
+    var checkedEntryIDs: Set<String> = []
 
     private(set) var report = TCCAuditReport()
     private(set) var hasScanned = false
     private(set) var isScanning = false
     private(set) var isExecutingReset = false
+    private(set) var batchProgressCompleted = 0
+    private(set) var batchProgressTotal = 0
     private(set) var activeSheet: PermissionsActionSheet?
     private(set) var fullDiskAccess: Bool?
     private(set) var isActive = false
+
+    @ObservationIgnored private var appIconCache: [String: NSImage] = [:]
 
     @ObservationIgnored let auditService: TCCAuditService
     @ObservationIgnored let resetService: TCCResetService
@@ -147,8 +162,11 @@ final class PermissionsModel {
             hasScanned = false
             report = TCCAuditReport(requiresFullDiskAccess: true)
             selectedEntryID = nil
+            checkedEntryIDs.removeAll()
             activeResetID &+= 1
             isExecutingReset = false
+            batchProgressCompleted = 0
+            batchProgressTotal = 0
             activeSheet = nil
         }
     }
@@ -193,6 +211,8 @@ final class PermissionsModel {
             if let selected = self.selectedEntryID, !validIDs.contains(selected) {
                 self.selectedEntryID = nil
             }
+            let revocableIDs = Set(result.entries.filter(\.canResetClient).map(\.id))
+            self.checkedEntryIDs.formIntersection(revocableIDs)
         }
     }
 
@@ -257,6 +277,55 @@ final class PermissionsModel {
     var orphanCount: Int { report.entries.lazy.filter(\.isOrphan).count }
     var highRiskDormantCount: Int { report.entries.lazy.filter(\.isHighRiskDormant).count }
 
+    var checkedRevocableEntries: [TCCEntry] {
+        report.entries.filter { checkedEntryIDs.contains($0.id) && $0.canResetClient }
+    }
+
+    var revocableDormantEntries: [TCCEntry] {
+        report.entries.filter { $0.isHighRiskDormant && $0.canResetClient }
+    }
+
+    func toggleChecked(_ entry: TCCEntry) {
+        guard entry.canResetClient else { return }
+        if checkedEntryIDs.contains(entry.id) {
+            checkedEntryIDs.remove(entry.id)
+        } else {
+            checkedEntryIDs.insert(entry.id)
+        }
+    }
+
+    func selectAllRevocableDormant() {
+        for entry in revocableDormantEntries {
+            checkedEntryIDs.insert(entry.id)
+        }
+    }
+
+    func clearChecked() {
+        checkedEntryIDs.removeAll()
+    }
+
+    /// Returns a cached, downsampled 48×48px application icon for an installed app bundle
+    /// (never returns a generic blue folder icon for `.app` bundles).
+    func cachedAppIcon(forPath path: String?, isOrphan: Bool) -> NSImage {
+        guard let path, !isOrphan else { return Self.genericAppIcon }
+        if let hit = appIconCache[path] { return hit }
+        let raw = NSWorkspace.shared.icon(forFile: path)
+        let size = NSSize(width: 24, height: 24)
+        let small = NSImage(size: size, flipped: false) { rect in
+            raw.draw(in: rect)
+            return true
+        }
+        if appIconCache.count > 256 { appIconCache.removeAll(keepingCapacity: true) }
+        appIconCache[path] = small
+        return small
+    }
+
+    private static let genericAppIcon: NSImage = {
+        let icon = NSWorkspace.shared.icon(for: .applicationBundle)
+        icon.size = NSSize(width: 24, height: 24)
+        return icon
+    }()
+
     /// FDA-safe Reveal-in-Finder path for a TCC entry's owning app or binary.
     func revealablePath(for entry: TCCEntry) -> String? {
         let home = LibraryScanPaths.standardized(FileManager.default.homeDirectoryForCurrentUser.path)
@@ -277,6 +346,17 @@ final class PermissionsModel {
     func requestResetApp(_ entry: TCCEntry) {
         guard activeSheet == nil, !isExecutingReset, entry.canResetClient else { return }
         activeSheet = .confirmResetApp(entry)
+    }
+
+    func requestResetCheckedBatch() {
+        guard activeSheet == nil, !isExecutingReset else { return }
+        let targets = checkedRevocableEntries
+        guard !targets.isEmpty else { return }
+        if targets.count == 1, let only = targets.first {
+            activeSheet = .confirmResetApp(only)
+        } else {
+            activeSheet = .confirmResetBatch(targets)
+        }
     }
 
     func requestResetWholeService(_ descriptor: TCCServiceDescriptor) {
@@ -316,6 +396,63 @@ final class PermissionsModel {
             }
             resetTargetService = nil
             result = await resetService.resetAppPermission(service: service, bundleID: entry.client)
+        case .confirmResetBatch(let entries):
+            batchProgressCompleted = 0
+            batchProgressTotal = entries.count
+            var succeeded = 0
+            var failedMessages: [String] = []
+            var logError: String?
+            for entry in entries {
+                guard self.fdaEpoch == batchEpoch && self.activeResetID == resetID else {
+                    if self.activeResetID == resetID {
+                        self.isExecutingReset = false
+                        self.batchProgressCompleted = 0
+                        self.batchProgressTotal = 0
+                        self.activeSheet = nil
+                    }
+                    return
+                }
+                guard entry.canResetClient, let service = entry.descriptor.resetName else {
+                    batchProgressCompleted += 1
+                    continue
+                }
+                let itemResult = await resetService.resetAppPermission(service: service, bundleID: entry.client)
+                if itemResult.succeeded {
+                    succeeded += 1
+                    checkedEntryIDs.remove(entry.id)
+                } else {
+                    let label = "\(entry.appName ?? entry.client) (\(entry.descriptor.title))"
+                    failedMessages.append("\(label): \(itemResult.error ?? L10n.string("permissions.reset.failed"))")
+                }
+                if logError == nil, let err = itemResult.auditLogError {
+                    logError = err
+                }
+                batchProgressCompleted += 1
+            }
+            guard self.fdaEpoch == batchEpoch && self.activeResetID == resetID else {
+                if self.activeResetID == resetID {
+                    self.isExecutingReset = false
+                    self.batchProgressCompleted = 0
+                    self.batchProgressTotal = 0
+                    self.activeSheet = nil
+                }
+                return
+            }
+            isExecutingReset = false
+            batchProgressCompleted = 0
+            batchProgressTotal = 0
+            activeSheet = .batchResult(
+                PermissionsBatchResetResult(
+                    total: entries.count,
+                    succeeded: succeeded,
+                    failedMessages: failedMessages,
+                    auditLogError: logError
+                )
+            )
+            if succeeded > 0 && fullDiskAccess == true {
+                scan()
+            }
+            return
         case .confirmResetWholeService(let descriptor, _, _):
             guard let service = descriptor.resetName else {
                 isExecutingReset = false
@@ -324,7 +461,7 @@ final class PermissionsModel {
             }
             resetTargetService = service
             result = await resetService.resetWholeService(service)
-        case .result:
+        case .result, .batchResult:
             isExecutingReset = false
             return
         }

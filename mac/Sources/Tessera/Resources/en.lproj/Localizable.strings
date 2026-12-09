@@ -208,19 +208,18 @@
 "fda.hint" = "Allow Tessera in System Settings › Privacy & Security › Full Disk Access, then scan again.";
 "fda.card.granted" = "Full Disk Access is on";
 "fda.card.grantedBody" = "Tessera can read the whole startup disk, so the space check and permission audit are complete.";
-"fda.card.missing" = "Full Disk Access needed";
-"fda.card.missingBody" = "Required for complete disk scans and reading privacy permissions (read-only).";
+"fda.card.missing" = "Full Disk Access Needed";
+"fda.card.missingBody" = "Follow these steps once to enable scanning — no restart needed.";
+"fda.guide.step1.title" = "Open Full Disk Access in System Settings";
+"fda.guide.step2.title" = "Drag Tessera below into the list and toggle it on";
+"fda.guide.step3.title" = "Return to Tessera — access activates automatically";
 
 /* Permissions section */
-"permissions.title" = "Permission Audit";
-"permissions.subtitle" = "Coming in v0.3";
-"permissions.intro" = "A read-only view of the privacy permissions each app holds, finding leftover grants left by removed apps and risky grants held by apps you no longer use. Cleanup only uses tccutil reset and never writes the TCC database.";
-"permissions.roadmap.title" = "Planned";
-"permissions.roadmap.1" = "Full Disk Access, Accessibility, Screen Recording, Input Monitoring and more, by app and by permission";
-"permissions.roadmap.2" = "Find leftover grants and long-unused high-risk grants";
-"permissions.roadmap.3" = "Reset an app's grants when uninstalling it";
-"permissions.inspector" = "Permission audit not available yet";
-"permissions.inspector.hint" = "This version checks Full Disk Access only.";
+"permissions.title" = "Permissions";
+"permissions.subtitle" = "Privacy Permissions";
+"permissions.intro" = "Review and manage app privacy permissions.";
+"permissions.inspector" = "No Permission Selected";
+"permissions.inspector.hint" = "Select an entry to view its plain-language summary and technical details.";
 
 /* Apps: batch checks and deletion */
 "apps.check.header" = "Check to move to the Trash in one batch";
@@ -580,6 +579,7 @@
 "permissions.group.appCount" = "%@ apps";
 "permissions.group.permCount" = "%@ permissions";
 "permissions.row.controlsTarget" = "Controls %@";
+"permissions.row.orphanHarmless" = "Uninstalled · Inert";
 "permissions.row.systemProtected" = "Built-in";
 "permissions.row.currentApp" = "This App";
 "permissions.badge.highRisk" = "Sensitive";
@@ -588,10 +588,14 @@
 "permissions.badge.orphanCount" = "%@ uninstalled";
 "permissions.badge.dormant" = "Unused · Review";
 "permissions.action.openPane" = "System Settings";
-"permissions.action.removeInSettings" = "Remove in Settings";
+"permissions.action.selectDormant" = "Select Review Needed";
+"permissions.action.batchRevoke" = "Revoke Selected (%@)";
+"permissions.action.cleanOrphans" = "Clear Leftovers…";
+"permissions.action.cleanOrphansHelp" = "macOS hides uninstalled entries in System Settings; clearing them requires resetting this service list once";
 "permissions.action.resetShort" = "Revoke";
 "permissions.action.resetApp" = "Revoke App Permission…";
 "permissions.action.resetService" = "Reset Whole Service (All Apps)…";
+"permissions.orphan.bannerNote" = "Uninstalled apps cannot run and pose no privacy risk. macOS hides uninstalled entries in System Settings and blocks single-entry removal; to clear them completely, use “Clear Leftovers…” on a group (active apps will simply re-prompt once).";
 "permissions.inspector.details" = "Technical Details";
 "permissions.inspector.scope" = "Scope";
 "permissions.inspector.client" = "Bundle ID";
@@ -601,10 +605,13 @@
 "permissions.inspector.auditTitle" = "Consider Revoking";
 "permissions.inspector.dormantNotice" = "This app holds a sensitive permission but hasn't been used in 30+ days. Revoking never deletes files, and macOS will ask again if needed.";
 "permissions.inspector.orphanTitle" = "Uninstalled App Leftover";
-"permissions.inspector.orphanExplain" = "This app is no longer installed, though its entry remains in System Settings. Open System Settings and remove it with the minus (–) button; macOS does not allow CLI single-app resets for uninstalled apps.";
+"permissions.inspector.orphanExplain" = "The app is uninstalled, so macOS hides it from System Settings and refuses single-bundle tccutil resets (-10814). It is inert and safe to ignore, or clear the whole service below.";
 "permissions.inspector.actions" = "Actions";
 "permissions.reset.appTitle" = "Revoke “%1$@” access to %2$@?";
-"permissions.reset.appBody" = "Revokes only this permission without deleting any files. macOS will ask again the next time the app needs access.";
+"permissions.reset.appBody" = "Revokes only the selected permissions without deleting any files. macOS will ask again if an app needs access later.";
+"permissions.reset.batchTitle" = "Revoke %@ App Permissions?";
+"permissions.reset.batchProgress" = "Revoking %@ of %@…";
+"permissions.reset.batchDoneTitle" = "Revoked %@ of %@ Permissions";
 "permissions.reset.confirm" = "Revoke Permission";
 "permissions.reset.serviceTitle" = "Reset “%@” for ALL apps?";
 "permissions.reset.serviceBody" = "This clears all entries under “%@” (%@ total, including %@ leftover grants). Every installed app using this permission will need to be re-approved the next time it runs.";
@@ -674,6 +681,8 @@
 "clean.inspector.howToRecover" = "How to Recover / Rebuild";
 "clean.result.trashSummary" = "System Trash currently holds %@ items (%@). You can Put Back any item in Finder or empty Trash when ready.";
 "clean.result.openTrash" = "Open Trash";
+"clean.running.progressCount" = "Processed %@ of %@ items";
+"clean.running.freedSoFar" = "Freed %@";
 
 /* APFS Duplicate Detection */
 "clean.dedup.title" = "Duplicate Files";

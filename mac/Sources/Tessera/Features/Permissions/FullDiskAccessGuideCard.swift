@@ -1,12 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// One-time Full Disk Access guide, shared by «Permissions» and the «Space»
-/// gate. macOS has no public way to pre-select Tessera's row in System
-/// Settings, so the card does what is possible: a read-only probe so `tccd`
-/// records the app, a direct link to the pane, and a draggable app icon that
-/// can be dropped into the list when Tessera is not listed yet. Returning to
-/// the window re-checks automatically (`didBecomeActiveNotification`).
+/// One-time Full Disk Access guide, shared by «Clean», «Space», and «Permissions».
+/// Presents a clear 3-step numbered flow so non-technical users can grant access
+/// in seconds; returning to the window re-checks automatically.
 struct FullDiskAccessGuideCard: View {
     enum Context {
         case permissions, space, clean
@@ -16,15 +13,25 @@ struct FullDiskAccessGuideCard: View {
     var context: Context = .permissions
     var onChooseFolder: (() -> Void)?
     var onShowDemo: (() -> Void)?
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        GroupBox {
+        VStack(alignment: .leading, spacing: 0) {
             if granted {
                 grantedContent
             } else {
                 guideContent
             }
         }
+        .padding(18)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08), lineWidth: 0.5)
+        )
     }
 
     private var granted: Bool { system.hasFullDiskAccess == true }
@@ -48,35 +55,35 @@ struct FullDiskAccessGuideCard: View {
     // MARK: Granted
 
     private var grantedContent: some View {
-        HStack(alignment: .top, spacing: 14) {
-            Image(systemName: "checkmark.shield")
-                .font(.system(size: 26))
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "checkmark.shield.fill")
+                .font(.system(size: 24))
                 .foregroundStyle(Color.green)
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(L10n.string("fda.card.granted"))
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                 Text(L10n.string("fda.card.grantedBody"))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Button(L10n.string("fda.recheck")) { system.refresh() }
-                    .controlSize(.small)
-                    .padding(.top, 2)
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 8)
+            Button(L10n.string("fda.recheck")) { system.refresh() }
+                .controlSize(.small)
         }
-        .padding(6)
     }
 
-    // MARK: Guide
+    // MARK: 3-Step Numbered Guide
 
     private var guideContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "lock.shield")
-                    .font(.system(size: 24))
+                Image(systemName: "lock.shield.fill")
+                    .font(.system(size: 22))
                     .foregroundStyle(Color.orange)
-                VStack(alignment: .leading, spacing: 4) {
+                    .frame(width: 34, height: 34)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                VStack(alignment: .leading, spacing: 3) {
                     Text(L10n.string(titleKey))
                         .font(.system(size: 14, weight: .semibold))
                     Text(L10n.string(bodyKey))
@@ -87,22 +94,41 @@ struct FullDiskAccessGuideCard: View {
                 Spacer(minLength: 0)
             }
 
-            HStack(spacing: 8) {
-                Button(L10n.string("fda.guide.open")) { SystemStatusService.openFullDiskAccessSettings() }
-                    .buttonStyle(.borderedProminent)
-                Button(L10n.string("fda.recheck")) { system.refresh() }
-                if system.hasFullDiskAccess == nil {
-                    ProgressView().controlSize(.small)
-                }
-            }
-            .controlSize(.regular)
+            Divider()
 
-            HStack(spacing: 10) {
-                AppDragChip()
-                Button(L10n.string("fda.guide.reveal")) { SystemStatusService.revealApplicationInFinder() }
-                    .buttonStyle(.link)
-                    .font(.system(size: 11.5))
-                Spacer(minLength: 0)
+            VStack(alignment: .leading, spacing: 14) {
+                stepRow(number: 1, title: L10n.string("fda.guide.step1.title")) {
+                    Button {
+                        SystemStatusService.openFullDiskAccessSettings()
+                    } label: {
+                        Label(L10n.string("fda.guide.open"), systemImage: "gearshape")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+                }
+
+                stepRow(number: 2, title: L10n.string("fda.guide.step2.title")) {
+                    HStack(spacing: 12) {
+                        AppDragChip()
+                        Button(L10n.string("fda.guide.reveal")) {
+                            SystemStatusService.revealApplicationInFinder()
+                        }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11.5))
+                    }
+                }
+
+                stepRow(number: 3, title: L10n.string("fda.guide.step3.title")) {
+                    HStack(spacing: 8) {
+                        Button(L10n.string("fda.recheck")) {
+                            system.refresh()
+                        }
+                        .controlSize(.small)
+                        if system.hasFullDiskAccess == nil {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
             }
 
             if onChooseFolder != nil || onShowDemo != nil {
@@ -129,7 +155,30 @@ struct FullDiskAccessGuideCard: View {
                 .controlSize(.small)
             }
         }
-        .padding(8)
+    }
+
+    private func stepRow<Content: View>(
+        number: Int,
+        title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text("\(number)")
+                .font(.system(size: 11, weight: .bold))
+                .monospacedDigit()
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 20, height: 20)
+                .background(Color.accentColor.opacity(0.13), in: Circle())
+                .padding(.top, 1)
+
+            VStack(alignment: .leading, spacing: 7) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                content()
+            }
+        }
     }
 }
 
@@ -140,7 +189,8 @@ struct AppDragChip: View {
         HStack(spacing: 8) {
             Image(nsImage: Self.icon)
                 .resizable()
-                .frame(width: 30, height: 30)
+                .interpolation(.high)
+                .frame(width: 28, height: 28)
             VStack(alignment: .leading, spacing: 1) {
                 Text(L10n.string("app.title"))
                     .font(.system(size: 12, weight: .semibold))
@@ -154,12 +204,12 @@ struct AppDragChip: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.15), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
         )
-        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .onDrag { NSItemProvider(object: SystemStatusService.applicationBundleURL as NSURL) }
         .help(L10n.string("fda.guide.dragHelp"))
         .accessibilityLabel(L10n.string("fda.guide.dragHelp"))

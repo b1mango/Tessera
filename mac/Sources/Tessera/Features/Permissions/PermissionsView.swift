@@ -1,9 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// «Permissions» section: read-only TCC.db privacy audit with clear category cards,
-/// plain-language explanations, beginner-safe single-app revocation, and full
-/// technical details in the Inspector.
+/// «Permissions» section: read-only TCC.db privacy audit with harmonious card layout,
+/// real app icons, batch revocation for installed apps, honest uninstalled-leftover
+/// guidance, and full technical details in the Inspector.
 struct PermissionsView: View {
     let model: AppModel
     @Environment(\.colorScheme) private var colorScheme
@@ -39,7 +39,7 @@ struct PermissionsView: View {
     private var fdaGate: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 5) {
                     Text(L10n.string("permissions.title"))
                         .font(.system(size: 20, weight: .semibold))
                     Text(L10n.string("permissions.intro"))
@@ -49,7 +49,7 @@ struct PermissionsView: View {
                 }
                 FullDiskAccessGuideCard(system: model.system, context: .permissions)
             }
-            .frame(maxWidth: 640, alignment: .leading)
+            .frame(maxWidth: 620, alignment: .leading)
             .padding(28)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -93,17 +93,44 @@ struct PermissionsView: View {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    // MARK: Top Filter & View Mode Bar
+    // MARK: Top Filter, Batch Action & View Mode Bar
 
     private var header: some View {
-        HStack(spacing: 10) {
+        let checkedCount = permissions.checkedRevocableEntries.count
+        return HStack(spacing: 10) {
             HStack(spacing: 6) {
                 ForEach(Self.primaryFilters) { filter in
                     filterPill(filter)
                 }
             }
 
-            Spacer(minLength: 10)
+            Spacer(minLength: 8)
+
+            if checkedCount > 0 {
+                Button(L10n.string("clean.action.clearSelection")) {
+                    permissions.clearChecked()
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 11.5))
+
+                Button(role: .destructive) {
+                    permissions.requestResetCheckedBatch()
+                } label: {
+                    Label(
+                        L10n.format("permissions.action.batchRevoke", Format.count(checkedCount)),
+                        systemImage: "arrow.counterclockwise"
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.small)
+            } else if !permissions.revocableDormantEntries.isEmpty {
+                Button(L10n.string("permissions.action.selectDormant")) {
+                    permissions.selectAllRevocableDormant()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
 
             Picker(
                 L10n.string("permissions.viewMode.title"),
@@ -128,7 +155,6 @@ struct PermissionsView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
-        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private func filterPill(_ filter: PermissionsFilter) -> some View {
@@ -191,44 +217,64 @@ struct PermissionsView: View {
         }
     }
 
-    // MARK: Grouped Cards Workspace
+    // MARK: Harmonious Grouped Cards Workspace (matches CleanView surface)
 
     private var cardWorkspace: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
+            LazyVStack(alignment: .leading, spacing: 18) {
+                if permissions.filter == .orphans && permissions.orphanCount > 0 {
+                    orphanHintBanner
+                }
                 switch permissions.viewMode {
                 case .byService:
                     ForEach(permissions.serviceGroups) { group in
-                        serviceCard(group)
+                        serviceSection(group)
                     }
                 case .byApp:
                     ForEach(permissions.appGroups) { group in
-                        appCard(group)
+                        appSection(group)
                     }
                 }
             }
-            .padding(.horizontal, 18)
+            .padding(.horizontal, 20)
             .padding(.vertical, 16)
         }
-        .background(Color(nsColor: .underPageBackgroundColor).opacity(colorScheme == .dark ? 0.35 : 0.65))
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    private func serviceCard(_ group: TCCServiceGroup) -> some View {
-        let iconTint: Color = group.descriptor.isHighRisk ? .orange : .accentColor
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .center, spacing: 10) {
-                Image(systemName: group.descriptor.symbolName)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(iconTint)
-                    .frame(width: 28, height: 28)
-                    .background(iconTint.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+    private var orphanHintBanner: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "info.circle")
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+                .padding(.top, 1)
+            Text(L10n.string("permissions.orphan.bannerNote"))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color.primary.opacity(colorScheme == .dark ? 0.05 : 0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
 
-                VStack(alignment: .leading, spacing: 2) {
+    private func serviceSection(_ group: TCCServiceGroup) -> some View {
+        let iconTint: Color = group.descriptor.isHighRisk ? .orange : .accentColor
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: group.descriptor.symbolName)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(iconTint)
+                    .frame(width: 22, height: 22)
+                    .background(iconTint.opacity(0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
                         Text(group.descriptor.title)
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(.system(size: 13, weight: .semibold))
                         Text(L10n.format("permissions.group.appCount", Format.count(group.entries.count)))
-                            .font(.system(size: 11.5))
+                            .font(.system(size: 11))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                         if group.descriptor.isHighRisk {
@@ -236,98 +282,122 @@ struct PermissionsView: View {
                         }
                     }
                     Text(group.descriptor.plainSummary)
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
 
                 Spacer(minLength: 8)
 
+                if group.orphanCount > 0, group.descriptor.resetName != nil {
+                    Button(L10n.string("permissions.action.cleanOrphans")) {
+                        permissions.requestResetWholeService(group.descriptor)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .help(L10n.string("permissions.action.cleanOrphansHelp"))
+                }
+
                 Button(L10n.string("permissions.action.openPane")) {
                     TCCAuditService.openPrivacySettings(for: group.descriptor)
                 }
                 .controlSize(.small)
-                .buttonStyle(.bordered)
+                .buttonStyle(.link)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
+            .padding(.horizontal, 2)
 
-            Divider()
-
-            ForEach(Array(group.entries.enumerated()), id: \.element.id) { idx, entry in
-                entryRow(entry, showService: false)
-                if idx < group.entries.count - 1 {
-                    Divider().padding(.leading, 48)
+            VStack(spacing: 0) {
+                ForEach(Array(group.entries.enumerated()), id: \.element.id) { idx, entry in
+                    entryRow(entry, showService: false)
+                    if idx < group.entries.count - 1 {
+                        Divider().padding(.leading, 44)
+                    }
                 }
             }
+            .background(cardBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(cardBorder)
         }
-        .background(cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(cardBorder)
     }
 
-    private func appCard(_ group: TCCAppGroup) -> some View {
-        let icon = appIcon(forPath: group.entries.compactMap(\.appPath).first, isOrphan: group.isOrphan)
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .center, spacing: 10) {
+    private func appSection(_ group: TCCAppGroup) -> some View {
+        let icon = permissions.cachedAppIcon(
+            forPath: group.entries.compactMap(\.appPath).first,
+            isOrphan: group.isOrphan
+        )
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
                 Image(nsImage: icon)
                     .resizable()
                     .interpolation(.high)
-                    .frame(width: 26, height: 26)
+                    .frame(width: 22, height: 22)
                     .opacity(group.isOrphan ? 0.55 : 1)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(group.title)
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .lineLimit(1)
-                        Text(L10n.format("permissions.group.permCount", Format.count(group.entries.count)))
-                            .font(.system(size: 11.5))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                        if group.isOrphan {
-                            permissionBadge(L10n.string("permissions.badge.orphan"), color: .orange)
-                        } else if group.isApple {
-                            permissionBadge("Apple", color: .secondary)
-                        } else if group.isTessera {
-                            permissionBadge(L10n.string("app.title"), color: .blue)
-                        }
-                    }
+                Text(group.title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+
+                Text(L10n.format("permissions.group.permCount", Format.count(group.entries.count)))
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+
+                if group.isOrphan {
+                    permissionBadge(L10n.string("permissions.badge.orphan"), color: .orange)
+                } else if group.isApple {
+                    permissionBadge("Apple", color: .secondary)
+                } else if group.isTessera {
+                    permissionBadge(L10n.string("app.title"), color: .blue)
                 }
+
                 Spacer(minLength: 8)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 2)
 
-            Divider()
-
-            ForEach(Array(group.entries.enumerated()), id: \.element.id) { idx, entry in
-                entryRow(entry, showService: true)
-                if idx < group.entries.count - 1 {
-                    Divider().padding(.leading, 48)
+            VStack(spacing: 0) {
+                ForEach(Array(group.entries.enumerated()), id: \.element.id) { idx, entry in
+                    entryRow(entry, showService: true)
+                    if idx < group.entries.count - 1 {
+                        Divider().padding(.leading, 44)
+                    }
                 }
             }
+            .background(cardBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(cardBorder)
         }
-        .background(cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(cardBorder)
     }
 
     private func entryRow(_ entry: TCCEntry, showService: Bool) -> some View {
         let isSelected = permissions.selectedEntryID == entry.id
+        let isChecked = permissions.checkedEntryIDs.contains(entry.id)
         return HStack(alignment: .center, spacing: 10) {
+            if entry.canResetClient {
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { isChecked },
+                        set: { _ in permissions.toggleChecked(entry) }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.checkbox)
+            } else {
+                Color.clear.frame(width: 14, height: 14)
+            }
+
             if showService {
                 let tint: Color = entry.descriptor.isHighRisk ? .orange : .secondary
                 Image(systemName: entry.descriptor.symbolName)
                     .font(.system(size: 12))
                     .foregroundStyle(tint)
-                    .frame(width: 24, height: 24)
-                    .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .frame(width: 22, height: 22)
+                    .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
             } else {
-                Image(nsImage: appIcon(forPath: entry.appPath, isOrphan: entry.isOrphan))
+                Image(nsImage: permissions.cachedAppIcon(forPath: entry.appPath, isOrphan: entry.isOrphan))
                     .resizable()
                     .interpolation(.high)
-                    .frame(width: 24, height: 24)
+                    .frame(width: 22, height: 22)
                     .opacity(entry.isOrphan ? 0.55 : 1)
             }
 
@@ -373,7 +443,7 @@ struct PermissionsView: View {
             rowAction(entry)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .padding(.vertical, 8.5)
         .background(
             isSelected
                 ? Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.10)
@@ -414,11 +484,10 @@ struct PermissionsView: View {
             .controlSize(.small)
             .tint(entry.isHighRiskDormant ? .red : nil)
         } else if entry.isOrphan {
-            Button(L10n.string("permissions.action.removeInSettings")) {
-                TCCAuditService.openPrivacySettings(for: entry.descriptor)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            Text(L10n.string("permissions.row.orphanHarmless"))
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+                .help(L10n.string("permissions.inspector.orphanExplain"))
         } else if entry.isApple {
             Text(L10n.string("permissions.row.systemProtected"))
                 .font(.system(size: 11))
@@ -437,21 +506,8 @@ struct PermissionsView: View {
 
     private var cardBorder: some View {
         RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.07), lineWidth: 0.5)
+            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
     }
-
-    private func appIcon(forPath path: String?, isOrphan: Bool) -> NSImage {
-        if let path, !isOrphan {
-            return model.clean.cachedIcon(forPath: path, isDirectory: true)
-        }
-        return Self.genericAppIcon
-    }
-
-    private static let genericAppIcon: NSImage = {
-        let icon = NSWorkspace.shared.icon(for: .applicationBundle)
-        icon.size = NSSize(width: 24, height: 24)
-        return icon
-    }()
 
     @ViewBuilder private var overlay: some View {
         if permissions.isScanning && permissions.report.entries.isEmpty {
@@ -519,12 +575,21 @@ struct PermissionsInspectorView: View {
             Form {
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(entry.appName ?? entry.client)
-                            .font(.system(size: 15, weight: .semibold))
-                            .lineLimit(2)
-                        HStack(spacing: 6) {
-                            permissionBadge(authTitle(entry.authState), color: authColor(entry.authState))
-                            permissionBadge(entry.descriptor.title, color: entry.descriptor.isHighRisk ? .orange : .secondary)
+                        HStack(spacing: 10) {
+                            Image(nsImage: permissions.cachedAppIcon(forPath: entry.appPath, isOrphan: entry.isOrphan))
+                                .resizable()
+                                .interpolation(.high)
+                                .frame(width: 30, height: 30)
+                                .opacity(entry.isOrphan ? 0.55 : 1)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(entry.appName ?? entry.client)
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .lineLimit(2)
+                                HStack(spacing: 6) {
+                                    permissionBadge(authTitle(entry.authState), color: authColor(entry.authState))
+                                    permissionBadge(entry.descriptor.title, color: entry.descriptor.isHighRisk ? .orange : .secondary)
+                                }
+                            }
                         }
                         Text(entry.descriptor.plainSummary)
                             .font(.system(size: 12))
@@ -635,10 +700,14 @@ struct PermissionsResetSheet: View {
             switch permissions.activeSheet {
             case .confirmResetApp(let entry):
                 confirmAppView(entry)
+            case .confirmResetBatch(let entries):
+                confirmBatchView(entries)
             case .confirmResetWholeService(let descriptor, let orphanCount, let affectedCount):
                 confirmWholeServiceView(descriptor, orphanCount: orphanCount, affectedCount: affectedCount)
             case .result(let result):
                 resultView(result)
+            case .batchResult(let batchResult):
+                batchResultView(batchResult)
             case nil:
                 EmptyView()
             }
@@ -667,6 +736,65 @@ struct PermissionsResetSheet: View {
                 .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
             Divider()
             footer(confirmTitle: L10n.string("permissions.reset.confirm"))
+        }
+        .padding(20)
+    }
+
+    private func confirmBatchView(_ entries: [TCCEntry]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(
+                L10n.format("permissions.reset.batchTitle", Format.count(entries.count)),
+                systemImage: "arrow.counterclockwise"
+            )
+            .font(.system(size: 15, weight: .semibold))
+            Text(L10n.string("permissions.reset.appBody"))
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(entries) { entry in
+                        HStack(spacing: 8) {
+                            Image(nsImage: permissions.cachedAppIcon(forPath: entry.appPath, isOrphan: false))
+                                .resizable()
+                                .frame(width: 18, height: 18)
+                            Text(entry.appName ?? entry.client)
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                            Spacer()
+                            permissionBadge(entry.descriptor.title, color: .secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            .frame(maxHeight: 200)
+            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+
+            if permissions.isExecutingReset && permissions.batchProgressTotal > 0 {
+                VStack(alignment: .leading, spacing: 6) {
+                    ProgressView(
+                        value: Double(permissions.batchProgressCompleted),
+                        total: Double(permissions.batchProgressTotal)
+                    )
+                    Text(
+                        L10n.format(
+                            "permissions.reset.batchProgress",
+                            Format.count(permissions.batchProgressCompleted),
+                            Format.count(permissions.batchProgressTotal)
+                        )
+                    )
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            Divider()
+            footer(confirmTitle: L10n.format("permissions.action.batchRevoke", Format.count(entries.count)))
         }
         .padding(20)
     }
@@ -761,6 +889,55 @@ struct PermissionsResetSheet: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            Divider()
+            HStack {
+                Button(L10n.string("trash.result.openLog")) {
+                    FinderService.reveal(permissions.resetService.log.fileURL.path)
+                }
+                .buttonStyle(.link)
+                Spacer()
+                Button(L10n.string("trash.result.done")) { permissions.dismissSheet() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+    }
+
+    private func batchResultView(_ result: PermissionsBatchResetResult) -> some View {
+        let allOK = result.failedMessages.isEmpty
+        return VStack(alignment: .leading, spacing: 12) {
+            Label(
+                L10n.format(
+                    "permissions.reset.batchDoneTitle",
+                    Format.count(result.succeeded),
+                    Format.count(result.total)
+                ),
+                systemImage: allOK ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+            )
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(allOK ? Color.green : Color.orange)
+
+            if !result.failedMessages.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(result.failedMessages, id: \.self) { msg in
+                            Text("· \(msg)")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.red)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 140)
+            }
+
+            if let logError = result.auditLogError {
+                Label(L10n.format("trash.result.auditLogFailed", logError), systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.orange)
+            }
+
             Divider()
             HStack {
                 Button(L10n.string("trash.result.openLog")) {

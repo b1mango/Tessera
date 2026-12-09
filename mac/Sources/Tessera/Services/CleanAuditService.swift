@@ -53,6 +53,7 @@ struct RunningCacheOwner: Sendable {
     }
   }
   func matches(_ path: String) -> Bool {
+    guard path.range(of: "/Library/Caches/", options: .caseInsensitive) != nil else { return false }
     let parts = URL(fileURLWithPath: path).pathComponents.map { $0.lowercased() }
     guard
       let i = parts.indices.last(where: {

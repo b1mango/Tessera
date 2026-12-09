@@ -90,4 +90,54 @@ struct UpdateCheckServiceTests {
         #expect(!fda.plainSummary.hasPrefix("tcc.summary."))
         #expect(!fda.symbolName.isEmpty)
     }
+
+    @Test("Chunked trash batching merges Finder IPCs, batches audit log fsyncs, and emits progress")
+    @MainActor
+    func chunkedTrashBatchingAndProgress() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tessera-chunk-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        var targets: [TrashTarget] = []
+        for idx in 0..<12 {
+            let file = root.appendingPathComponent("cache-\(idx).tmp")
+            try Data("hello-\(idx)".utf8).write(to: file)
+            let identity = try #require(FileIdentity.capture(atPath: file.path))
+            targets.append(TrashTarget(url: file, name: file.lastPathComponent, bytes: 100, expectedIdentity: identity))
+        }
+
+        let logDir = root.appendingPathComponent("logs", isDirectory: true)
+        var batchCalls = 0
+        var batchedCount = 0
+        let service = TrashService(
+            log: OperationLog(directory: logDir),
+            home: root.path,
+            selfBundle: root.appendingPathComponent("Tessera.app"),
+            recycle: { url in try FileManager.default.removeItem(at: url) },
+            recycleBatch: { urls in
+                batchCalls += 1
+                batchedCount += urls.count
+                for url in urls { try FileManager.default.removeItem(at: url) }
+            }
+        )
+
+        var progressEvents: [TrashProgress] = []
+        let report = await service.trashItems(
+            targets,
+            requireIdentity: true,
+            preExecuteCheck: { _, _ in nil },
+            chunkedBatchFilter: { _ in true },
+            onProgress: { progressEvents.append($0) }
+        )
+
+        #expect(report.failed.isEmpty)
+        #expect(report.succeeded.count == 12)
+        #expect(batchCalls == 1)
+        #expect(batchedCount == 12)
+        #expect(progressEvents.last?.completed == 12)
+        #expect(progressEvents.last?.freedBytes == 1200)
+        let logged = try OperationLog(directory: logDir).entries()
+        #expect(logged.count == 24) // 12 write-ahead intents + 12 results
+    }
 }

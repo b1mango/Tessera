@@ -7,6 +7,8 @@ import SwiftUI
 /// the current Trash total with a direct «Open Trash» button upon completion.
 struct CleanReviewSheet: View {
     let clean: CleanModel
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -22,16 +24,13 @@ struct CleanReviewSheet: View {
                     review(running: false)
                 }
             case .running(let permanent):
-                if permanent {
-                    confirmPermanent(running: true)
-                } else {
-                    review(running: true)
-                }
+                runningProgressView(permanent: permanent)
             case .review, nil:
                 review(running: false)
             }
         }
         .frame(width: 640, height: 540)
+        .animation(reduceMotion ? nil : TesseraMotion.smooth, value: clean.reviewPhase != nil)
         .alert(
             stopRunningTitle,
             isPresented: Binding(
@@ -182,7 +181,7 @@ struct CleanReviewSheet: View {
     private func itemRow(_ item: CleanReviewItem, removable: Bool) -> some View {
         let isSafe = item.tier == .rebuildable && !item.isDuplicate
         return HStack(spacing: 10) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: item.path))
+            Image(nsImage: clean.cachedIcon(forPath: item.path, isDirectory: item.identity.isDirectory))
                 .resizable()
                 .frame(width: 24, height: 24)
             VStack(alignment: .leading, spacing: 2) {
@@ -229,6 +228,94 @@ struct CleanReviewSheet: View {
             }
         }
         .padding(.vertical, 3)
+    }
+
+    // MARK: Fluid Running Progress View
+
+    private func runningProgressView(permanent: Bool) -> some View {
+        let progress = clean.trashProgress
+        let total = max(1, progress?.total ?? clean.reviewItems.count)
+        let completed = min(progress?.completed ?? 0, total)
+        let freedBytes = progress?.freedBytes ?? 0
+        let currentName = progress?.currentName ?? ""
+        let fraction = Double(completed) / Double(total)
+        let tint: Color = permanent ? .red : .accentColor
+
+        return VStack(spacing: 0) {
+            Spacer()
+
+            VStack(spacing: 22) {
+                CleaningPulseEmblem(symbol: permanent ? "flame.fill" : "trash.fill", tint: tint)
+
+                VStack(spacing: 6) {
+                    Text(
+                        L10n.string(
+                            permanent ? "space.trash.permanent.working" : "trash.review.working"
+                        )
+                    )
+                    .font(.system(size: 16, weight: .semibold))
+
+                    HStack(spacing: 12) {
+                        Text(
+                            L10n.format(
+                                "clean.running.progressCount",
+                                Format.count(completed),
+                                Format.count(total)
+                            )
+                        )
+                        .contentTransition(.numericText())
+                        if freedBytes > 0 {
+                            Text("·")
+                                .foregroundStyle(.quaternary)
+                            Text(L10n.format("clean.running.freedSoFar", Format.bytes(freedBytes)))
+                                .foregroundStyle(tint)
+                                .fontWeight(.medium)
+                                .contentTransition(.numericText())
+                        }
+                    }
+                    .font(.system(size: 12.5))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .animation(reduceMotion ? nil : TesseraMotion.snappy, value: completed)
+                }
+
+                VStack(spacing: 8) {
+                    GeometryReader { proxy in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08))
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [tint.opacity(0.85), tint],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                                .frame(
+                                    width: max(
+                                        completed == 0 ? proxy.size.width * 0.08 : 10,
+                                        proxy.size.width * fraction
+                                    )
+                                )
+                                .animation(reduceMotion ? nil : TesseraMotion.smooth, value: fraction)
+                        }
+                    }
+                    .frame(width: 360, height: 7)
+
+                    Text(currentName.isEmpty ? " " : currentName)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: 380)
+                }
+            }
+            .padding(.horizontal, 36)
+
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: Result
@@ -327,6 +414,53 @@ struct CleanReviewSheet: View {
                     .keyboardShortcut(.defaultAction)
             }
             .padding(16)
+        }
+    }
+}
+
+/// Fluid breathing halo + orbiting progress ring shown while items are being
+/// moved to Trash or permanently removed. Driven by `TimelineView` so it uses
+/// zero `@State` macros (CLT toolchain compatible) and pauses under Reduce Motion.
+private struct CleaningPulseEmblem: View {
+    let symbol: String
+    let tint: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+            let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
+            let pulse = (sin(t * 2.6) + 1) * 0.5
+            let angle = Angle.radians(t * 2.2)
+
+            ZStack {
+                Circle()
+                    .fill(tint.opacity(0.08 + pulse * 0.08))
+                    .frame(width: 78 + pulse * 10, height: 78 + pulse * 10)
+
+                Circle()
+                    .stroke(tint.opacity(0.16), lineWidth: 2)
+                    .frame(width: 62, height: 62)
+
+                Circle()
+                    .trim(from: 0, to: 0.32)
+                    .stroke(
+                        AngularGradient(
+                            colors: [tint.opacity(0.0), tint],
+                            center: .center,
+                            startAngle: .degrees(0),
+                            endAngle: .degrees(120)
+                        ),
+                        style: StrokeStyle(lineWidth: 2.5, lineCap: .round)
+                    )
+                    .frame(width: 62, height: 62)
+                    .rotationEffect(angle)
+
+                Image(systemName: symbol)
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .scaleEffect(0.96 + pulse * 0.06)
+            }
+            .frame(width: 92, height: 92)
         }
     }
 }
