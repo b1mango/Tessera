@@ -51,3 +51,71 @@ fn skip_directory_reparse_point(meta: &Metadata, entry: &mut Entry) {
         entry.kind = NodeKind::Symlink;
     }
 }
+
+pub(crate) fn open_regular(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
+pub(crate) fn opened_identity(file: &fs::File) -> io::Result<Option<FileIdentityInfo>> {
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    {
+        unix_identity(&meta)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+            return Ok(None);
+        }
+        let info = winapi_util::file::information(file)?;
+        Ok(Some(FileIdentityInfo {
+            dev: info.volume_serial_number(),
+            ino: info.file_index(),
+            logical_size: meta.len(),
+            alloc_size: meta.len(),
+            modified: meta.modified()?,
+        }))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = meta;
+        Ok(None)
+    }
+}
+
+pub(crate) fn inspect_regular_file(path: &Path) -> io::Result<Option<FileIdentityInfo>> {
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    {
+        unix_identity(&meta)
+    }
+    #[cfg(not(unix))]
+    {
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        opened_identity(&open_regular(path)?)
+    }
+}
+
+pub(crate) fn files_share_all_physical_extents(_: &Path, _: &Path, _: u64) -> io::Result<bool> {
+    Ok(false)
+}
+
+pub(crate) fn first_physical_offset(_: &Path, _: FileIdentityInfo) -> io::Result<Option<u64>> {
+    Ok(None)
+}

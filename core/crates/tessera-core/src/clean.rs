@@ -90,7 +90,7 @@ pub struct CleanPlan {
     pub skipped_active_bytes: u64,
 }
 
-fn normalized(path: &Path) -> PathBuf {
+pub(crate) fn normalized(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {

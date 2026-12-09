@@ -796,27 +796,12 @@ pub extern "C" fn ts_clean_plan_compute(
             (raw.dormant_days_override != u32::MAX).then_some(raw.dormant_days_override);
         config.large_file_min_bytes = raw.large_file_min_bytes;
         config.large_file_limit = raw.large_file_limit;
-        if raw.excluded_count > 0 {
-            if raw.excluded_paths.is_null()
-                || raw.excluded_count > isize::MAX as usize / size_of::<*const c_char>()
-            {
-                return ptr::null_mut();
-            }
-            // SAFETY: Caller lends an initialized array of excluded_count C string pointers.
-            for &p in unsafe { std::slice::from_raw_parts(raw.excluded_paths, raw.excluded_count) }
-            {
-                // SAFETY: A non-null element is a NUL-terminated path borrowed for this call.
-                let Some(path) = (unsafe { c_path(p) }) else {
-                    return ptr::null_mut();
-                };
-                if !path.is_absolute() {
-                    return ptr::null_mut();
-                }
-                config
-                    .excluded_paths
-                    .push(path.to_string_lossy().into_owned());
-            }
-        }
+        // SAFETY: The caller lends the array and its strings for this call.
+        let Some(paths) = (unsafe { excluded_paths(raw.excluded_paths, raw.excluded_count) })
+        else {
+            return ptr::null_mut();
+        };
+        config.excluded_paths = paths;
     }
     Box::into_raw(Box::new(TsCleanPlan(crate::clean::analyze(
         &tree.0, &config,
@@ -961,9 +946,310 @@ pub extern "C" fn ts_clean_plan_summary(
     !out.is_null()
 }
 
+unsafe fn excluded_paths(paths: *const *const c_char, count: usize) -> Option<Vec<String>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if paths.is_null() || count > isize::MAX as usize / size_of::<*const c_char>() {
+        return None;
+    }
+    // SAFETY: Caller lends an array of count initialized C string pointers.
+    unsafe { std::slice::from_raw_parts(paths, count) }
+        .iter()
+        .map(|&p| {
+            // SAFETY: Each non-null element is NUL-terminated and live for this call.
+            let path = unsafe { c_path(p) }?;
+            path.is_absolute()
+                .then(|| path.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
+pub struct TsDedupSession(crate::dedup::DedupSession);
+pub struct TsDedupReport(Arc<crate::dedup::DedupReport>);
+#[repr(C)]
+pub struct TsDedupOptions {
+    pub min_file_bytes: u64,
+    pub max_groups: usize,
+    pub excluded_paths: *const *const c_char,
+    pub excluded_count: usize,
+}
+#[repr(C)]
+pub struct TsDedupProgress {
+    pub candidates_total: u64,
+    pub candidates_processed: u64,
+    pub groups_found: u64,
+    pub reclaimable_bytes: u64,
+    pub ignored_clone_count: u64,
+    pub ignored_clone_bytes: u64,
+    pub ignored_hardlink_count: u64,
+    /// 0 running, 1 complete, 2 cancelled, 3 failed.
+    pub state: u8,
+    /// 0 filtering, 1 grouping, 2 clone check, 3 sampling, 4 hashing, 5 done.
+    pub stage: u8,
+    pub reserved: [u8; 6],
+}
+impl From<crate::dedup::DedupProgress> for TsDedupProgress {
+    fn from(p: crate::dedup::DedupProgress) -> Self {
+        Self {
+            candidates_total: p.candidates_total,
+            candidates_processed: p.candidates_processed,
+            groups_found: p.groups_found,
+            reclaimable_bytes: p.reclaimable_bytes,
+            ignored_clone_count: p.ignored_clone_count,
+            ignored_clone_bytes: p.ignored_clone_bytes,
+            ignored_hardlink_count: p.ignored_hardlink_count,
+            state: p.state as u8,
+            stage: p.stage as u8,
+            reserved: [0; 6],
+        }
+    }
+}
+#[repr(C)]
+pub struct TsDedupGroup {
+    pub reclaimable_bytes: u64,
+    pub entry_count: usize,
+    pub recommended_keep_index: usize,
+    pub digest: [u8; 32],
+}
+#[repr(C)]
+pub struct TsDedupEntry {
+    pub path: TsStr,
+    pub dev: u64,
+    pub ino: u64,
+    pub logical_size: u64,
+    pub alloc_size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+    pub node_id: u32,
+}
+/// NULL options use defaults. All inputs may be released after this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_dedup_start(
+    tree: *const TsTree,
+    options: *const TsDedupOptions,
+) -> *mut TsDedupSession {
+    // SAFETY: Non-null input handles and options are live and aligned for this call.
+    let (Some(tree), raw) = (unsafe { tree.as_ref() }, unsafe { options.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    let mut config = crate::dedup::DedupOptions::default();
+    if let Some(raw) = raw {
+        // SAFETY: The caller lends the array and its strings for this call.
+        let Some(paths) = (unsafe { excluded_paths(raw.excluded_paths, raw.excluded_count) })
+        else {
+            return ptr::null_mut();
+        };
+        config = crate::dedup::DedupOptions {
+            min_file_bytes: raw.min_file_bytes,
+            max_groups: raw.max_groups,
+            excluded_paths: paths,
+        };
+    }
+    crate::dedup::DedupSession::start(tree.0.clone(), config).map_or(ptr::null_mut(), |s| {
+        Box::into_raw(Box::new(TsDedupSession(s)))
+    })
+}
+/// Optional outputs are disjoint. On completion out_report receives an independent owned handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_dedup_poll(
+    session: *const TsDedupSession,
+    out: *mut TsDedupProgress,
+    out_report: *mut *mut TsDedupReport,
+) -> bool {
+    // SAFETY: The caller lends a live session and writable optional outputs.
+    let Some(session) = (unsafe {
+        write_output(out_report, ptr::null_mut());
+        session.as_ref()
+    }) else {
+        return false;
+    };
+    let (progress, report) = session.0.poll();
+    // SAFETY: Any non-null outputs are writable, aligned and disjoint.
+    unsafe {
+        write_output(out, progress.into());
+        if !out_report.is_null()
+            && let Some(report) = report
+        {
+            out_report.write(Box::into_raw(Box::new(TsDedupReport(report))));
+        }
+    }
+    true
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_dedup_cancel(session: *const TsDedupSession) {
+    // SAFETY: A non-null session is live for the call.
+    if let Some(session) = unsafe { session.as_ref() } {
+        session.0.cancel();
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_dedup_free(session: *mut TsDedupSession) {
+    if !session.is_null() {
+        // SAFETY: Caller transfers the unique session handle, once all readers have finished.
+        drop(unsafe { Box::from_raw(session) });
+    }
+}
+/// Returns UTF-8 byte length. Copies bytes only when capacity suffices, without a terminator.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_dedup_error(
+    session: *const TsDedupSession,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    // SAFETY: A non-null session is live for the call.
+    let Some(message) = unsafe { session.as_ref() }.and_then(|s| s.0.error()) else {
+        return 0;
+    };
+    if !out.is_null() && capacity >= message.len() {
+        // SAFETY: Caller provides capacity writable bytes disjoint from the error message.
+        unsafe {
+            ptr::copy_nonoverlapping(message.as_ptr(), out, message.len());
+        }
+    }
+    message.len()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_dedup_report_summary(
+    report: *const TsDedupReport,
+    out: *mut TsDedupProgress,
+) -> bool {
+    // SAFETY: Non-null handle is live and output is writable, aligned and disjoint.
+    let (Some(r), Some(out)) = (unsafe { report.as_ref() }, unsafe { out.as_mut() }) else {
+        return false;
+    };
+    *out = r.0.summary.into();
+    true
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_dedup_report_group_count(report: *const TsDedupReport) -> usize {
+    // SAFETY: A non-null report stays alive for this call.
+    unsafe { report.as_ref() }.map_or(0, |r| r.0.groups.len())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_dedup_report_group(
+    report: *const TsDedupReport,
+    index: usize,
+    out: *mut TsDedupGroup,
+) -> bool {
+    // SAFETY: Non-null handle is live and output is writable, aligned and disjoint.
+    let (Some(g), Some(out)) = (
+        unsafe { report.as_ref() }.and_then(|r| r.0.groups.get(index)),
+        unsafe { out.as_mut() },
+    ) else {
+        return false;
+    };
+    *out = TsDedupGroup {
+        entry_count: g.entries.len(),
+        recommended_keep_index: g.recommended_keep_index,
+        reclaimable_bytes: g.reclaimable_bytes,
+        digest: *g.digest.as_bytes(),
+    };
+    true
+}
+/// The path is borrowed until ts_dedup_report_free.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_dedup_report_entry(
+    report: *const TsDedupReport,
+    group: usize,
+    index: usize,
+    out: *mut TsDedupEntry,
+) -> bool {
+    // SAFETY: Non-null handle is live and output is writable, aligned and disjoint.
+    let (Some(entry), Some(out)) = (
+        unsafe { report.as_ref() }.and_then(|r| r.0.groups.get(group)?.entries.get(index)),
+        unsafe { out.as_mut() },
+    ) else {
+        return false;
+    };
+    let id = entry.identity;
+    let Some(path) = entry.path.to_str() else {
+        return false;
+    };
+    let ns = match id.modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    *out = TsDedupEntry {
+        path: TsStr::borrowed(path),
+        dev: id.dev,
+        ino: id.ino,
+        logical_size: id.logical_size,
+        alloc_size: id.alloc_size,
+        mtime_sec: ns.div_euclid(1_000_000_000) as i64,
+        mtime_nsec: ns.rem_euclid(1_000_000_000) as u32,
+        node_id: entry.node_id,
+    };
+    true
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_dedup_report_free(report: *mut TsDedupReport) {
+    if !report.is_null() {
+        // SAFETY: Caller transfers one owned report handle after all borrowed views expire.
+        drop(unsafe { Box::from_raw(report) });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dedup_null_bounds_and_independent_report_lifetime() {
+        use std::{
+            mem::MaybeUninit,
+            time::{Duration, Instant},
+        };
+        let nil = ptr::null_mut();
+        assert!(ts_dedup_start(ptr::null(), ptr::null()).is_null());
+        let mut report = ptr::dangling_mut();
+        assert!(!ts_dedup_poll(nil, ptr::null_mut(), &mut report));
+        assert!(report.is_null());
+        ts_dedup_cancel(nil);
+        ts_dedup_free(nil);
+        ts_dedup_report_free(report);
+        assert_eq!(ts_dedup_error(nil, ptr::null_mut(), 0), 0);
+        assert!(!ts_dedup_report_summary(report, ptr::null_mut()));
+        assert_eq!(ts_dedup_report_group_count(report), 0);
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(temp.path().join(name), [7; 8192]).unwrap();
+        }
+        let tree = tree_handle(Arc::new(
+            scan::scan(temp.path(), Default::default()).unwrap().tree,
+        ));
+        let mut options = TsDedupOptions {
+            min_file_bytes: 1,
+            max_groups: 3,
+            excluded_paths: ptr::null(),
+            excluded_count: 1,
+        };
+        assert!(ts_dedup_start(tree, &options).is_null());
+        options.excluded_count = 0;
+        let session = ts_dedup_start(tree, &options);
+        ts_tree_free(tree);
+        assert!(!session.is_null());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while report.is_null() {
+            assert!(Instant::now() < deadline);
+            assert!(ts_dedup_poll(session, ptr::null_mut(), &mut report));
+            std::thread::yield_now();
+        }
+        ts_dedup_free(session);
+        assert_eq!(ts_dedup_report_group_count(report), 1);
+        let mut group = MaybeUninit::<TsDedupGroup>::uninit();
+        let mut entry = MaybeUninit::<TsDedupEntry>::uninit();
+        assert!(!ts_dedup_report_group(
+            report,
+            usize::MAX,
+            group.as_mut_ptr()
+        ));
+        assert!(!ts_dedup_report_group(report, 0, ptr::null_mut()));
+        assert!(!ts_dedup_report_entry(report, 1, 0, entry.as_mut_ptr()));
+        assert!(!ts_dedup_report_entry(report, 0, 2, entry.as_mut_ptr()));
+        assert!(ts_dedup_report_group(report, 0, group.as_mut_ptr()));
+        assert!(ts_dedup_report_entry(report, 0, 1, entry.as_mut_ptr()));
+        ts_dedup_report_free(report);
+    }
 
     #[test]
     fn clean_plan_accepts_null_and_checks_bounds() {

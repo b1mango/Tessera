@@ -10,6 +10,39 @@ mod macos;
 #[cfg(target_os = "macos")]
 use macos as platform;
 
+pub(crate) use platform::{
+    files_share_all_physical_extents, first_physical_offset, inspect_regular_file, open_regular,
+    opened_identity,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileIdentityInfo {
+    pub dev: u64,
+    pub ino: u64,
+    pub logical_size: u64,
+    pub alloc_size: u64,
+    pub modified: std::time::SystemTime,
+}
+
+#[cfg(unix)]
+fn unix_identity(meta: &std::fs::Metadata) -> io::Result<Option<FileIdentityInfo>> {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "macos")]
+    if std::os::macos::fs::MetadataExt::st_flags(meta) & macos::SF_DATALESS != 0 {
+        return Ok(None);
+    }
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(FileIdentityInfo {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        logical_size: meta.len(),
+        alloc_size: meta.blocks().saturating_mul(512),
+        modified: meta.modified()?,
+    }))
+}
+
 #[cfg(test)]
 mod tests;
 

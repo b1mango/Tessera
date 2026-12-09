@@ -587,6 +587,109 @@ pub(crate) fn disable_file_cache(file: &File) -> io::Result<()> {
     }
 }
 
+// symlink_metadata and File::metadata issue lstat and fstat respectively.
+pub(crate) fn inspect_regular_file(path: &Path) -> io::Result<Option<super::FileIdentityInfo>> {
+    super::unix_identity(&fs::symlink_metadata(path)?)
+}
+
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    // Darwin rejects combining O_NOFOLLOW_ANY with O_NOFOLLOW. Anchor the parent separately.
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = std::ffi::CString::new(
+        path.file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .as_bytes(),
+    )?;
+    let parent = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        .open(parent)?;
+    // SAFETY: The parent descriptor is live, name is a NUL-terminated single component, and no mode is required.
+    let fd = unsafe {
+        openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Successful openat returns a uniquely owned descriptor transferred to File.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(crate) fn opened_identity(fd: &File) -> io::Result<Option<super::FileIdentityInfo>> {
+    super::unix_identity(&fd.metadata()?)
+}
+
+fn physical_extent(fd: &File, offset: i64, length: i64) -> io::Result<Option<(i64, i64)>> {
+    let mut extent = log2phys {
+        l2p_flags: 0,
+        l2p_contigbytes: length,
+        l2p_devoffset: offset,
+    };
+    // SAFETY: fd is live and the Darwin packed in/out record is initialized and writable.
+    if unsafe { fcntl(fd.as_raw_fd(), F_LOG2PHYS_EXT, &mut extent) } == -1 {
+        let err = io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(ENOTSUP | EINVAL) => Ok(None),
+            _ => Err(err),
+        };
+    }
+    Ok(Some((extent.l2p_devoffset, extent.l2p_contigbytes)))
+}
+
+/// An index key only. A matching first extent still requires verifying the entire file.
+pub(crate) fn first_physical_offset(
+    path: &Path,
+    expected: super::FileIdentityInfo,
+) -> io::Result<Option<u64>> {
+    let file = open_regular(path)?;
+    if opened_identity(&file)? != Some(expected) {
+        return Err(io::Error::other("file changed"));
+    }
+    let first = physical_extent(&file, 0, 1)?;
+    Ok(first
+        .and_then(|(offset, length)| (length > 0).then(|| u64::try_from(offset).ok()).flatten()))
+}
+
+pub(crate) fn files_share_all_physical_extents(
+    a: &Path,
+    b: &Path,
+    expected_len: u64,
+) -> io::Result<bool> {
+    let (a, b) = (open_regular(a)?, open_regular(b)?);
+    let (Some(left), Some(right)) = (opened_identity(&a)?, opened_identity(&b)?) else {
+        return Ok(false);
+    };
+    if expected_len == 0
+        || left.dev != right.dev
+        || left.logical_size != expected_len
+        || right.logical_size != expected_len
+    {
+        return Ok(false);
+    }
+    let end = i64::try_from(expected_len).map_err(io::Error::other)?;
+    let mut offset = 0;
+    while offset < end {
+        let remaining = end - offset;
+        let (Some((ap, al)), Some((bp, bl))) = (
+            physical_extent(&a, offset, remaining)?,
+            physical_extent(&b, offset, remaining)?,
+        ) else {
+            return Ok(false);
+        };
+        let step = al.min(bl).min(remaining);
+        if ap < 0 || ap != bp || step <= 0 {
+            return Ok(false);
+        }
+        offset += step;
+    }
+    Ok(opened_identity(&a)? == Some(left) && opened_identity(&b)? == Some(right))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
