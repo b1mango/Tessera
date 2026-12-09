@@ -350,7 +350,7 @@ final class AppsModel {
                 var iterator = targets.makeIterator()
                 var results: [String: AppFootprintSummary] = [:]
                 results.reserveCapacity(targets.count)
-                for _ in 0..<4 {
+                for _ in 0..<2 {
                     guard let app = iterator.next() else { break }
                     group.addTask(priority: .utility) {
                         guard !Task.isCancelled else { return nil }

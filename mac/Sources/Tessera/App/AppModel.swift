@@ -168,7 +168,7 @@ final class AppModel {
             let ready = apps.lastScan != nil && !apps.isLoading
             maintenance.onInstalledAppsUpdated(ready: ready, generation: apps.inventoryGeneration)
             permissions.onInstalledAppsUpdated(ready: ready)
-            clean.onSupplementalDataUpdated()
+            if ready { clean.onSupplementalDataUpdated() }
         }
         maintenance.onOrphansUpdated = {
             clean.onSupplementalDataUpdated()

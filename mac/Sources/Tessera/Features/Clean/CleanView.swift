@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Primary «Clean» section: clear reclaimable summary, L1 safe-rebuildable and
-/// L2 confirm-required groups, plus on-demand APFS clone-aware duplicate scan.
+/// Primary «Clean» section: calm visual hierarchy, native grouped containers,
+/// progressive disclosure for large categories, and low-power APFS duplicate scan.
 struct CleanView: View {
     let model: AppModel
 
@@ -40,7 +40,7 @@ struct CleanView: View {
     // MARK: Header
 
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             Picker(
                 L10n.string("clean.filter.title"),
                 selection: Binding(get: { clean.filter }, set: { clean.filter = $0 })
@@ -53,15 +53,6 @@ struct CleanView: View {
             .labelsHidden()
             .controlSize(.small)
             .fixedSize()
-
-            if let root = clean.lastAnalyzedRoot {
-                Text(displayRoot(root))
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(root)
-            }
 
             Spacer(minLength: 8)
 
@@ -90,11 +81,11 @@ struct CleanView: View {
             .buttonStyle(.borderless)
             .help(L10n.string("settings.title"))
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
         .frame(height: 40)
     }
 
-    // MARK: FDA Gate
+    // MARK: FDA Gate & Banners
 
     private var accessGate: some View {
         ScrollView {
@@ -136,9 +127,9 @@ struct CleanView: View {
             }
             .controlSize(.small)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(Color.red.opacity(0.10))
+        .background(Color.red.opacity(0.08))
     }
 
     private var cachedPreviewBanner: some View {
@@ -154,66 +145,99 @@ struct CleanView: View {
             .buttonStyle(.link)
             .font(.system(size: 11.5))
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
         .padding(.vertical, 7)
-        .background(Color.orange.opacity(0.08))
+        .background(Color.orange.opacity(0.07))
     }
 
-    // MARK: Summary Hero Strip
+    // MARK: Calm Summary Strip (Single Focal Point)
 
     private var summaryStrip: some View {
-        HStack(alignment: .center, spacing: 16) {
-            VStack(alignment: .leading, spacing: 6) {
+        let protectedCount = clean.report?.summary.skippedActiveCount ?? 0
+        let protectedBytes = clean.report?.summary.skippedActiveBytes ?? 0
+        let trashBytes = clean.report?.trash?.allocatedBytes ?? 0
+        let hasSafeItems = !(clean.report?.l1.isEmpty ?? true)
+
+        return HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(Format.bytes(clean.totalCheckedBytes))
-                        .font(.system(size: 24, weight: .semibold))
+                        .font(.system(size: 26, weight: .semibold))
                         .monospacedDigit()
                     Text(L10n.format("clean.summary.selectedCount", Format.count(clean.totalCheckedCount)))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
-                HStack(spacing: 8) {
-                    metricPill(
-                        symbol: "checkmark.shield.fill",
-                        tint: .green,
-                        text: L10n.format("clean.summary.safePill", Format.bytes(clean.l1TotalBytes))
-                    )
-                    metricPill(
-                        symbol: "exclamationmark.circle",
-                        tint: .orange,
-                        text: L10n.format("clean.summary.confirmPill", Format.bytes(clean.l2TotalBytes))
-                    )
-                    if let summary = clean.report?.summary, summary.skippedActiveCount > 0 {
-                        metricPill(
-                            symbol: "lock.shield",
-                            tint: .secondary,
-                            text: L10n.format(
-                                "clean.summary.protectedActive",
-                                Format.count(summary.skippedActiveCount),
-                                Format.bytes(summary.skippedActiveBytes)
+
+                if protectedCount > 0 || trashBytes > 0 {
+                    HStack(spacing: 6) {
+                        if protectedCount > 0 {
+                            Label(
+                                L10n.format(
+                                    "clean.summary.protectedActive",
+                                    Format.count(protectedCount),
+                                    Format.bytes(protectedBytes)
+                                ),
+                                systemImage: "lock.shield"
                             )
-                        )
-                    }
-                    if let trash = clean.report?.trash {
-                        Button {
-                            clean.openTrashInFinder()
-                        } label: {
-                            metricPill(
-                                symbol: "trash",
-                                tint: .secondary,
-                                text: L10n.format("clean.summary.trashPill", Format.bytes(trash.allocatedBytes))
-                            )
+                            .font(.system(size: 11.5))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.plain)
-                        .help(L10n.string("clean.trash.openHelp"))
+                        if protectedCount > 0 && trashBytes > 0 {
+                            Text("·")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.tertiary)
+                        }
+                        if trashBytes > 0 {
+                            Button {
+                                clean.openTrashInFinder()
+                            } label: {
+                                Text(L10n.format("clean.summary.trashPill", Format.bytes(trashBytes)))
+                                    .font(.system(size: 11.5))
+                                    .monospacedDigit()
+                            }
+                            .buttonStyle(.link)
+                            .help(L10n.string("clean.trash.openHelp"))
+                        }
                     }
                 }
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 12)
 
-            VStack(alignment: .trailing, spacing: 6) {
+            HStack(spacing: 12) {
+                if hasSafeItems && clean.isPolicyReadyForSelection {
+                    HStack(spacing: 8) {
+                        Button(L10n.string("clean.action.selectSafe")) {
+                            clean.selectSafeDefaults()
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+
+                        if clean.totalCheckedCount > 0 {
+                            Text("·")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.quaternary)
+                            Button(L10n.string("clean.action.clearSelection")) {
+                                clean.clearAllChecks()
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                } else if clean.totalCheckedCount > 0 {
+                    Button(L10n.string("clean.action.clearSelection")) {
+                        clean.clearAllChecks()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                }
+
                 Button {
                     clean.beginReview()
                 } label: {
@@ -223,44 +247,11 @@ struct CleanView: View {
                 .tint(.red)
                 .controlSize(.large)
                 .disabled(!clean.canExecuteCleanup)
-
-                HStack(spacing: 10) {
-                    Button(L10n.string("clean.action.selectSafe")) {
-                        clean.selectSafeDefaults()
-                    }
-                    .buttonStyle(.link)
-                    .font(.system(size: 11))
-                    .disabled(clean.isShowingCachedPreview || clean.exclusionStoreError != nil || (clean.report?.l1.isEmpty ?? true))
-
-                    if clean.totalCheckedCount > 0 {
-                        Button(L10n.string("clean.action.clearSelection")) {
-                            clean.clearAllChecks()
-                        }
-                        .buttonStyle(.link)
-                        .font(.system(size: 11))
-                    }
-                }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
         .background(.bar)
-    }
-
-    private func metricPill(symbol: String, tint: Color, text: String) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: symbol)
-                .font(.system(size: 10.5))
-                .foregroundStyle(tint)
-            Text(text)
-                .font(.system(size: 11))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 5))
     }
 
     // MARK: Main Content
@@ -299,11 +290,10 @@ struct CleanView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .ready, .awaitingAccess:
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
+                LazyVStack(alignment: .leading, spacing: 24) {
                     if clean.filter == .all || clean.filter == .safe {
                         tierSection(
                             title: L10n.string("clean.tier.safe.title"),
-                            subtitle: L10n.string("clean.tier.safe.subtitle"),
                             symbol: "checkmark.shield.fill",
                             tint: .green,
                             groups: clean.l1Groups,
@@ -313,7 +303,6 @@ struct CleanView: View {
                     if clean.filter == .all || clean.filter == .confirm {
                         tierSection(
                             title: L10n.string("clean.tier.confirm.title"),
-                            subtitle: L10n.string("clean.tier.confirm.subtitle"),
                             symbol: "exclamationmark.triangle.fill",
                             tint: .orange,
                             groups: clean.l2Groups,
@@ -324,60 +313,79 @@ struct CleanView: View {
                         duplicatesSection
                     }
                 }
-                .padding(16)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 18)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    // MARK: Tier Section
+    // MARK: Grouped Tier Section
 
     private func tierSection(
         title: String,
-        subtitle: String,
         symbol: String,
         tint: Color,
         groups: [CleanRuleGroup],
         emptyText: String
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Image(systemName: symbol)
+                    .font(.system(size: 12))
                     .foregroundStyle(tint)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.system(size: 13.5, weight: .semibold))
-                    Text(subtitle)
-                        .font(.system(size: 11))
+                Text(title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                if !groups.isEmpty {
+                    Text(Format.bytes(groups.reduce(0) { $0 &+ $1.totalBytes }))
+                        .font(.system(size: 12, weight: .medium))
+                        .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
-                Spacer()
-                Text(Format.bytes(groups.reduce(0) { $0 &+ $1.totalBytes }))
-                    .font(.system(size: 12, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
             }
+            .padding(.horizontal, 4)
 
             if groups.isEmpty {
                 Text(emptyText)
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-                    .padding(14)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                    .background(groupedContainerBackground)
+                    .overlay(groupedContainerBorder)
             } else {
-                VStack(spacing: 6) {
+                LazyVStack(spacing: 0) {
                     ForEach(groups) { group in
-                        groupCard(group)
+                        groupRow(group)
+                        if group.id != groups.last?.id {
+                            Divider().padding(.leading, 40)
+                        }
                     }
                 }
+                .background(groupedContainerBackground)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(groupedContainerBorder)
             }
         }
     }
 
-    private func groupCard(_ group: CleanRuleGroup) -> some View {
+    private func groupRow(_ group: CleanRuleGroup) -> some View {
         let expanded = clean.expandedGroupIDs.contains(group.id)
-        let checkedInGroup = group.items.filter { clean.isChecked($0.path) }.count
+        let checkedInGroup = group.items.reduce(0) { $0 + (clean.isChecked($1.path) ? 1 : 0) }
+        let metaText: String = {
+            if checkedInGroup > 0 && checkedInGroup < group.items.count {
+                return L10n.format(
+                    "clean.group.checkedOfTotal",
+                    Format.count(checkedInGroup),
+                    Format.count(group.items.count)
+                )
+            }
+            return L10n.format("clean.group.count", Format.count(group.items.count))
+        }()
+
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Toggle(
@@ -395,36 +403,25 @@ struct CleanView: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(.tertiary)
                             .frame(width: 12)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(group.ruleName)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                                Text(L10n.format("clean.group.count", Format.count(group.items.count)))
-                                    .font(.system(size: 10.5))
-                                    .monospacedDigit()
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
-                                    .foregroundStyle(.secondary)
-                                if checkedInGroup > 0 {
-                                    Text(L10n.format("clean.group.checkedCount", Format.count(checkedInGroup)))
-                                        .font(.system(size: 10.5))
-                                        .monospacedDigit()
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
-                            Text(group.reason)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 8)
+
+                        Text(group.ruleName)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                        Text(metaText)
+                            .font(.system(size: 11.5))
+                            .monospacedDigit()
+                            .foregroundStyle(checkedInGroup > 0 && checkedInGroup < group.items.count ? Color.accentColor : Color.secondary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 12)
+
                         Text(Format.bytes(group.totalBytes))
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: 13, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(.primary)
                     }
@@ -432,26 +429,43 @@ struct CleanView: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 14)
             .padding(.vertical, 10)
 
             if expanded {
-                Divider()
-                VStack(spacing: 0) {
-                    ForEach(group.items) { item in
+                let limit = clean.visibleItemLimit(for: group.id)
+                let visibleItems = group.items.prefix(limit)
+                let remainingCount = max(0, group.items.count - visibleItems.count)
+
+                Divider().padding(.leading, 14)
+                LazyVStack(spacing: 0) {
+                    ForEach(visibleItems) { item in
                         auditItemRow(item)
-                        if item.id != group.items.last?.id {
-                            Divider().padding(.leading, 40)
+                        if item.id != visibleItems.last?.id || remainingCount > 0 {
+                            Divider().padding(.leading, 52)
                         }
                     }
+                    if remainingCount > 0 {
+                        Button {
+                            clean.showMoreItems(for: group.id)
+                        } label: {
+                            HStack {
+                                Text(L10n.format("clean.group.showMore", Format.count(remainingCount)))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(Color.accentColor)
+                                Spacer()
+                            }
+                            .padding(.leading, 52)
+                            .padding(.trailing, 14)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
+                .background(Color.primary.opacity(0.018))
             }
         }
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.primary.opacity(0.08))
-        )
     }
 
     private func auditItemRow(_ item: CleanAuditItem) -> some View {
@@ -470,9 +484,9 @@ struct CleanView: View {
                 .toggleStyle(.checkbox)
             } else {
                 Image(systemName: item.isRunningApp ? "lock.fill" : "eye")
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5))
                     .foregroundStyle(item.isRunningApp ? Color.orange : Color.secondary)
-                    .frame(width: 16)
+                    .frame(width: 14)
                     .help(
                         item.isRunningApp
                             ? L10n.string("clean.runningCache.lockedHelp")
@@ -480,48 +494,47 @@ struct CleanView: View {
                     )
             }
 
-            Image(nsImage: NSWorkspace.shared.icon(forFile: item.path))
+            Image(nsImage: clean.cachedIcon(forPath: item.path, isDirectory: item.fileIdentity.isDirectory))
                 .resizable()
-                .frame(width: 20, height: 20)
+                .frame(width: 16, height: 16)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(name)
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(.system(size: 12.5))
                         .lineLimit(1)
-                    if let anchor = item.anchorEvidence {
-                        badge(anchor, tint: .green)
-                    }
-                    if let installed = item.installedMatchName {
-                        badge(L10n.format("clean.badge.installed", installed), tint: .green)
-                    }
                     if let running = item.runningAppName {
                         badge(L10n.format("clean.badge.running", running), tint: .orange)
+                    } else if let anchor = item.anchorEvidence {
+                        badge(anchor, tint: .green)
+                    } else if let installed = item.installedMatchName {
+                        badge(L10n.format("clean.badge.installed", installed), tint: .green)
                     }
                     if let days = item.dormantDays, days > 0 {
                         Text(L10n.format("clean.badge.dormantDays", Format.count(days)))
-                            .font(.system(size: 10))
+                            .font(.system(size: 10.5))
                             .monospacedDigit()
                             .foregroundStyle(.tertiary)
                     }
                 }
                 Text(abbreviateHome(item.path))
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.tertiary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 12)
 
             Text(Format.bytes(item.bytes))
                 .font(.system(size: 12))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 12)
+        .padding(.leading, 26)
+        .padding(.trailing, 14)
         .padding(.vertical, 7)
-        .background(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
+        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
         .contentShape(Rectangle())
         .onTapGesture {
             clean.selection = .audit(path: item.path)
@@ -541,16 +554,12 @@ struct CleanView: View {
 
     private var duplicatesSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "doc.on.doc.fill")
+            HStack(spacing: 6) {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 12))
                     .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(L10n.string("clean.dedup.title"))
-                        .font(.system(size: 13.5, weight: .semibold))
-                    Text(L10n.string("clean.dedup.subtitle"))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
+                Text(L10n.string("clean.dedup.title"))
+                    .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
                 switch clean.dedupPhase {
                 case .idle, .cancelled, .failed:
@@ -564,20 +573,22 @@ struct CleanView: View {
                     }
                     .controlSize(.small)
                 case .ready:
-                    HStack(spacing: 8) {
+                    HStack(spacing: 10) {
                         if !(clean.dedupReport?.groups.isEmpty ?? true) {
                             Button(L10n.string("clean.dedup.selectCopies")) {
                                 clean.checkRecommendedDuplicates()
                             }
-                            .buttonStyle(.link)
+                            .buttonStyle(.borderless)
                             .font(.system(size: 11.5))
+                            .foregroundStyle(Color.accentColor)
                         }
                         if !clean.checkedDuplicatePaths.isEmpty {
                             Button(L10n.string("clean.dedup.clearCopies")) {
                                 clean.clearDuplicateChecks()
                             }
-                            .buttonStyle(.link)
+                            .buttonStyle(.borderless)
                             .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
                         }
                         Button(L10n.string("clean.dedup.rescan")) {
                             clean.startDedupScan()
@@ -586,12 +597,11 @@ struct CleanView: View {
                     }
                 }
             }
+            .padding(.horizontal, 4)
 
             switch clean.dedupPhase {
             case .idle:
                 HStack(spacing: 10) {
-                    Image(systemName: "shield.lefthalf.filled.badge.checkmark")
-                        .foregroundStyle(.secondary)
                     Text(
                         L10n.format(
                             "clean.dedup.idleHint",
@@ -602,108 +612,191 @@ struct CleanView: View {
                     .foregroundStyle(.secondary)
                     Spacer()
                 }
-                .padding(14)
-                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(groupedContainerBackground)
+                .overlay(groupedContainerBorder)
+
             case .running(let progress):
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(dedupStageText(progress.stage))
-                            .font(.system(size: 12, weight: .medium))
-                        Spacer()
-                        Text(
-                            L10n.format(
-                                "clean.dedup.progress",
-                                Format.count(progress.candidatesProcessed),
-                                Format.count(progress.candidatesTotal)
-                            )
-                        )
-                        .font(.system(size: 11))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                    }
-                    if progress.ignoredCloneCount > 0 || progress.ignoredHardlinkCount > 0 {
-                        Text(
-                            L10n.format(
-                                "clean.dedup.ignoredStats",
-                                Format.count(progress.ignoredCloneCount),
-                                Format.count(progress.ignoredHardlinkCount)
-                            )
-                        )
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(14)
-                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                dedupRunningCard(progress)
+
             case .cancelled:
                 Text(L10n.string("clean.dedup.cancelled"))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-                    .padding(14)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                    .background(groupedContainerBackground)
+                    .overlay(groupedContainerBorder)
+
             case .failed(let message):
                 Text(message)
                     .font(.system(size: 12))
                     .foregroundStyle(.red)
-                    .padding(14)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.red.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-            case .ready:
-                if let summary = clean.dedupSummary {
-                    HStack(spacing: 10) {
-                        Text(
-                            L10n.format(
-                                "clean.dedup.summary",
-                                Format.count(clean.filteredDuplicateGroups.count),
-                                Format.bytes(clean.duplicateReclaimableBytes)
-                            )
-                        )
-                        .font(.system(size: 11.5, weight: .medium))
-                        .monospacedDigit()
-                        Spacer()
-                        Text(
-                            L10n.format(
-                                "clean.dedup.ignoredStats",
-                                Format.count(summary.ignoredCloneCount),
-                                Format.count(summary.ignoredHardlinkCount)
-                            )
-                        )
-                        .font(.system(size: 11))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
-                }
+                    .background(Color.red.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(Color.red.opacity(0.2))
+                    )
 
+            case .ready:
                 if clean.filteredDuplicateGroups.isEmpty {
-                    Text(L10n.string("clean.dedup.empty"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .padding(14)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
-                } else {
-                    VStack(spacing: 8) {
-                        ForEach(Array(clean.filteredDuplicateGroups.enumerated()), id: \.element.digest) { _, group in
-                            duplicateGroupCard(group)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L10n.string("clean.dedup.empty"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        if let summary = clean.dedupSummary,
+                            summary.ignoredCloneCount > 0 || summary.ignoredHardlinkCount > 0
+                        {
+                            Text(
+                                L10n.format(
+                                    "clean.dedup.ignoredStats",
+                                    Format.count(summary.ignoredCloneCount),
+                                    Format.count(summary.ignoredHardlinkCount)
+                                )
+                            )
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .foregroundStyle(.tertiary)
                         }
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(groupedContainerBackground)
+                    .overlay(groupedContainerBorder)
+                } else {
+                    VStack(spacing: 0) {
+                        if let summary = clean.dedupSummary {
+                            HStack(spacing: 10) {
+                                Text(
+                                    L10n.format(
+                                        "clean.dedup.summary",
+                                        Format.count(clean.filteredDuplicateGroups.count),
+                                        Format.bytes(clean.duplicateReclaimableBytes)
+                                    )
+                                )
+                                .font(.system(size: 11.5, weight: .medium))
+                                .monospacedDigit()
+                                Spacer()
+                                if summary.ignoredCloneCount > 0 || summary.ignoredHardlinkCount > 0 {
+                                    Text(
+                                        L10n.format(
+                                            "clean.dedup.ignoredStats",
+                                            Format.count(summary.ignoredCloneCount),
+                                            Format.count(summary.ignoredHardlinkCount)
+                                        )
+                                    )
+                                    .font(.system(size: 11))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(Color.primary.opacity(0.02))
+                            Divider()
+                        }
+
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(clean.filteredDuplicateGroups.enumerated()), id: \.element.digest) { idx, group in
+                                duplicateGroupSection(group)
+                                if idx < clean.filteredDuplicateGroups.count - 1 {
+                                    Divider()
+                                }
+                            }
+                        }
+                    }
+                    .background(groupedContainerBackground)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay(groupedContainerBorder)
                 }
             }
         }
     }
 
-    private func duplicateGroupCard(_ group: DedupAuditReport.Group) -> some View {
+    private func dedupRunningCard(_ progress: CoreDedupProgress) -> some View {
+        let fraction: Double? = {
+            if progress.stage == .hashing && progress.bytesTotal > 0 {
+                return min(1.0, max(0.0, Double(progress.bytesProcessed) / Double(progress.bytesTotal)))
+            }
+            if progress.candidatesTotal > 0 {
+                return min(1.0, max(0.0, Double(progress.candidatesProcessed) / Double(progress.candidatesTotal)))
+            }
+            return nil
+        }()
+
+        let progressLabel: String = {
+            if progress.stage == .hashing && progress.bytesTotal > 0 {
+                return L10n.format(
+                    "clean.dedup.progressBytes",
+                    Format.bytes(progress.bytesProcessed),
+                    Format.bytes(progress.bytesTotal),
+                    Format.count(progress.candidatesProcessed),
+                    Format.count(progress.candidatesTotal)
+                )
+            }
+            if progress.candidatesTotal > 0 {
+                return L10n.format(
+                    "clean.dedup.progress",
+                    Format.count(progress.candidatesProcessed),
+                    Format.count(progress.candidatesTotal)
+                )
+            }
+            return ""
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(dedupStageText(progress.stage))
+                    .font(.system(size: 12, weight: .medium))
+                Spacer(minLength: 8)
+                if !progressLabel.isEmpty {
+                    Text(progressLabel)
+                        .font(.system(size: 11.5))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let fraction {
+                ProgressView(value: fraction)
+                    .progressViewStyle(.linear)
+            } else {
+                ProgressView()
+                    .progressViewStyle(.linear)
+            }
+
+            if progress.ignoredCloneCount > 0 || progress.ignoredHardlinkCount > 0 {
+                Text(
+                    L10n.format(
+                        "clean.dedup.ignoredStats",
+                        Format.count(progress.ignoredCloneCount),
+                        Format.count(progress.ignoredHardlinkCount)
+                    )
+                )
+                .font(.system(size: 11))
+                .monospacedDigit()
+                .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(groupedContainerBackground)
+        .overlay(groupedContainerBorder)
+    }
+
+    private func duplicateGroupSection(_ group: DedupAuditReport.Group) -> some View {
         let firstName = (group.entries.first?.file.path as NSString?)?.lastPathComponent ?? "—"
         let singleSize = group.entries.first?.file.allocSize ?? 0
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text(firstName)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .medium))
                     .lineLimit(1)
                 Text(
                     L10n.format(
@@ -714,31 +807,26 @@ struct CleanView: View {
                 )
                 .font(.system(size: 11))
                 .monospacedDigit()
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.tertiary)
                 Spacer()
                 Text(L10n.format("clean.dedup.reclaimable", Format.bytes(group.reclaimableBytes)))
                     .font(.system(size: 11.5, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .background(Color.primary.opacity(0.03))
+            .background(Color.primary.opacity(0.018))
 
-            Divider()
+            Divider().padding(.leading, 14)
 
             ForEach(Array(group.entries.enumerated()), id: \.element.file.path) { index, entry in
                 duplicateEntryRow(entry, index: index, in: group)
                 if index < group.entries.count - 1 {
-                    Divider().padding(.leading, 40)
+                    Divider().padding(.leading, 44)
                 }
             }
         }
-        .background(Color.primary.opacity(0.02), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.primary.opacity(0.08))
-        )
     }
 
     private func duplicateEntryRow(_ entry: DedupAuditReport.Entry, index: Int, in group: DedupAuditReport.Group) -> some View {
@@ -761,20 +849,20 @@ struct CleanView: View {
                 .toggleStyle(.checkbox)
             } else {
                 Image(systemName: "lock.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 16)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 14)
                     .help(L10n.string("clean.dedup.keepOneLocked"))
             }
 
-            Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+            Image(nsImage: clean.cachedIcon(forPath: path, isDirectory: false))
                 .resizable()
-                .frame(width: 18, height: 18)
+                .frame(width: 16, height: 16)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text((path as NSString).lastPathComponent)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 12))
                         .lineLimit(1)
                     if isKeep {
                         badge(L10n.string("clean.dedup.keepOriginal"), tint: .green)
@@ -784,21 +872,21 @@ struct CleanView: View {
                 }
                 Text(abbreviateHome(path))
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.tertiary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 12)
 
             Text(Format.dateTime(Date(timeIntervalSince1970: TimeInterval(entry.file.mtimeSeconds))))
                 .font(.system(size: 10.5))
                 .monospacedDigit()
                 .foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
         .contentShape(Rectangle())
         .onTapGesture {
             clean.selection = .duplicate(groupDigest: group.digest, path: path)
@@ -814,14 +902,24 @@ struct CleanView: View {
         }
     }
 
-    // MARK: Helpers
+    // MARK: Styling & Helpers
+
+    private var groupedContainerBackground: some View {
+        RoundedRectangle(cornerRadius: 10)
+            .fill(Color(nsColor: .controlBackgroundColor))
+    }
+
+    private var groupedContainerBorder: some View {
+        RoundedRectangle(cornerRadius: 10)
+            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+    }
 
     private func badge(_ text: String, tint: Color) -> some View {
         Text(text)
             .font(.system(size: 10, weight: .medium))
             .padding(.horizontal, 5)
             .padding(.vertical, 1)
-            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+            .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 4))
             .foregroundStyle(tint)
     }
 
@@ -841,10 +939,5 @@ struct CleanView: View {
         if path == home { return "~" }
         if path.hasPrefix(home + "/") { return "~" + path.dropFirst(home.count) }
         return path
-    }
-
-    private func displayRoot(_ path: String) -> String {
-        if path == SpaceLocation.homePath { return "~" }
-        return abbreviateHome(path)
     }
 }

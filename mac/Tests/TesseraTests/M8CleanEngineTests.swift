@@ -43,7 +43,7 @@ struct M8CleanEngineTests {
         .init(bundleID: "org.example.editor", name: "Editor", executable: "Editor")
       ])
     let report = try #require(
-      audit.report(tree: tree, exclusions: .init(), installed: [], hasFullDiskAccess: false))
+      await audit.report(tree: tree, exclusions: .init(), installed: [], hasFullDiskAccess: false))
     let live = try #require(report.l1.first { $0.path.hasSuffix("/org.example.Editor") })
     #expect(live.isRunningApp && live.runningAppName == "Editor")
     #expect(!live.defaultSelected)
@@ -53,7 +53,7 @@ struct M8CleanEngineTests {
       temp.canonicalPath + "/Library/Caches/IDLE/cache"
     ])
     #expect(
-      audit.report(tree: tree, exclusions: excluded, installed: [], hasFullDiskAccess: true)?.l1
+      await audit.report(tree: tree, exclusions: excluded, installed: [], hasFullDiskAccess: true)?.l1
         .count == 1)
   }
   @Test func staleDownloadNeedsFDAAndConfirmation() async throws {
@@ -73,12 +73,12 @@ struct M8CleanEngineTests {
       signingKind: .unsigned, teamID: "", installSource: .manual, architecture: .unknown,
       isSystemLocation: false)
     let permitted = try #require(
-      audit.report(tree: tree, exclusions: .init(), installed: [app], hasFullDiskAccess: true))
+      await audit.report(tree: tree, exclusions: .init(), installed: [app], hasFullDiskAccess: true))
     #expect(permitted.l2.count == 1)
     #expect(permitted.l2.first?.installedMatchName == "Editor")
     #expect(permitted.l2.first?.defaultSelected == false)
     #expect(
-      audit.report(tree: tree, exclusions: .init(), installed: [app], hasFullDiskAccess: false)?.l2
+      await audit.report(tree: tree, exclusions: .init(), installed: [app], hasFullDiskAccess: false)?.l2
         .isEmpty == true)
   }
   @Test func acceptsOnlyEligibleIdentityBoundOrphans() async throws {
@@ -99,11 +99,40 @@ struct M8CleanEngineTests {
     let audit = await CleanAuditService(
       trashService: TrashService(home: temp.canonicalPath), runningApplications: [])
     let report = try #require(
-      audit.report(
+      await audit.report(
         tree: tree, exclusions: .init(), installed: [], orphans: leftovers, hasFullDiskAccess: true)
     )
     #expect(report.l1.map(\.path) == [leftovers[0].path])
     #expect(report.l1.first?.defaultSelected == true)
+  }
+  @Test func parallelValidationPreservesOverlapPriorityAndIdentity() async throws {
+    let temp = try TemporaryTree()
+    let cache = "Library/Caches/Example"
+    let parent = "Library/Saved Application State/Previous"
+    let leaf = parent + "/child"
+    for name in [cache + "/blob", leaf] { try temp.file(name, bytes: 8192) }
+    let tree = try await scan(temp)
+    let audit = await CleanAuditService(
+      trashService: TrashService(home: temp.canonicalPath), runningApplications: [])
+    func orphan(_ relative: String, stale: Bool = false) throws -> OrphanItem {
+      let path = temp.canonicalPath + "/" + relative
+      var id = try #require(FileIdentity.capture(atPath: path))
+      if stale { id.inode = 0 }
+      return .init(path: path, name: relative, identifier: relative, kind: .savedState,
+        sizeBytes: 8192, reasonKey: "leftover.kind.savedState", requiresAdmin: false,
+        canTrash: true, fileIdentity: id)
+    }
+    let child = try orphan(leaf)
+    let directory = try orphan(parent)
+    let candidates = try [orphan(cache + "/blob"), orphan(cache), orphan(leaf, stale: true)]
+    for (extra, winner) in [([child, directory], child), ([directory, child], directory)] {
+      let report = try #require(await audit.report(tree: tree, exclusions: .init(), installed: [],
+        orphans: candidates + extra, hasFullDiskAccess: false))
+      #expect(report.l1.map(\.path) == [temp.canonicalPath + "/" + cache, winner.path])
+      #expect(report.l1.first?.ruleID != "app-leftover")
+      #expect(report.l1.last?.fileIdentity == winner.fileIdentity)
+      #expect(report.trash == nil)
+    }
   }
   @Test func trashSummaryIsPhysicalAndReadOnly() throws {
     let temp = try TemporaryTree()

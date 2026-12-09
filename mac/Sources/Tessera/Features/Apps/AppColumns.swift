@@ -140,6 +140,9 @@ struct AppColumnSettings: Equatable, Sendable {
 enum AppSourceFilter: String, CaseIterable, Sendable, Identifiable {
     case all, thirdParty, apple, appStore, homebrew, pkg, unsigned
 
+    /// Minimalist primary filters displayed in the Apps segmented control.
+    static let barCases: [AppSourceFilter] = [.all, .thirdParty, .apple]
+
     var id: String { rawValue }
     var title: String { L10n.string("apps.filter.\(rawValue)") }
 

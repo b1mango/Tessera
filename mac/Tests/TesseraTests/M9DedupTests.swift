@@ -22,7 +22,9 @@ struct M9DedupTests {
     #expect(result.progress.state == .complete)
     #expect(result.progress.stage == .done)
     #expect(session.errorMessage == nil)
-    return try #require(result.report)
+    let report = try #require(result.report)
+    #expect(result.progress == report.summary)
+    return report
   }
 
   @Test func smartKeepAndFrozenIdentities() async throws {
@@ -39,6 +41,8 @@ struct M9DedupTests {
     try FileManager.default.setAttributes(
       [.modificationDate: Date(timeIntervalSince1970: 12345)], ofItemAtPath: original.path)
     let report = try await audit(temp, excluding: [temp.canonicalPath + "/excluded"])
+    #expect(report.summary.bytesTotal == 3 * 32000)
+    #expect(report.summary.bytesProcessed == report.summary.bytesTotal)
     #expect(report.groups.count == 1)
     let group = try #require(report.groups.first)
     #expect(group.entries.count == 3)

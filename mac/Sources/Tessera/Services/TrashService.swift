@@ -60,6 +60,10 @@ struct FileIdentity: Equatable, Sendable {
             let err = errno
             return (err == ENOENT || err == ENOTDIR) ? .absent : .inaccessible(err)
         }
+        return probe(standardized: standardized, metadata: st)
+    }
+
+    fileprivate static func probe(standardized: String, metadata st: stat) -> Presence {
         let parentPath = (standardized as NSString).deletingLastPathComponent
         var pst = stat()
         if stat(parentPath.isEmpty ? "/" : parentPath, &pst) != 0 {
@@ -1609,9 +1613,12 @@ extension TrashService {
     var validationContext: ValidationContext { .init(home: home, selfBundle: selfBundle, auditLog: log.fileURL) }
 
     nonisolated static func validate(_ path: String, context: ValidationContext) -> FileIdentity? {
-        guard let id = FileIdentity.capture(atPath: path), !id.isSymlink,
-            let metadata = LibraryScanPaths.metadata(path), metadata.st_flags & UInt32(SF_DATALESS) == 0,
-            CoreTree.strictCanonicalPath(path) == LibraryScanPaths.standardized(path),
+        let standardized = LibraryScanPaths.standardized(path)
+        // metadata accepts only regular files/directories from a single no-follow lstat.
+        // Full rejection also compares protected inodes and resolves the audit log itself.
+        guard let metadata = LibraryScanPaths.metadata(path), metadata.st_flags & UInt32(SF_DATALESS) == 0,
+            case .present(let id) = FileIdentity.probe(standardized: standardized, metadata: metadata),
+            CoreTree.strictCanonicalPath(path) == standardized,
             rejection(for: URL(fileURLWithPath: path), home: context.home, selfBundle: context.selfBundle,
                       auditLogURL: context.auditLog) == nil,
             FileIdentity.capture(atPath: path) == id else { return nil }

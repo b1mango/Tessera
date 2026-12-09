@@ -8,6 +8,7 @@ struct CoreDedupProgress: Equatable, Sendable {
   let state: State
   let stage: Stage
   let candidatesTotal, candidatesProcessed, groupsFound, reclaimableBytes: UInt64
+  let bytesTotal, bytesProcessed: UInt64
   let ignoredCloneCount, ignoredCloneBytes, ignoredHardlinkCount: UInt64
 
   static let initialRunning: CoreDedupProgress = {
@@ -22,6 +23,8 @@ struct CoreDedupProgress: Equatable, Sendable {
     stage = Stage(rawValue: raw.stage) ?? .done
     candidatesTotal = raw.candidates_total
     candidatesProcessed = raw.candidates_processed
+    bytesTotal = raw.bytes_total
+    bytesProcessed = raw.bytes_processed
     groupsFound = raw.groups_found
     reclaimableBytes = raw.reclaimable_bytes
     ignoredCloneCount = raw.ignored_clone_count

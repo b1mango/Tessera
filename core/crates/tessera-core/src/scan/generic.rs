@@ -1,5 +1,11 @@
 use super::*;
 
+pub(crate) fn configure_background_thread() {}
+
+pub(crate) fn disable_file_cache(_: &std::fs::File) -> io::Result<()> {
+    Ok(())
+}
+
 pub(super) struct Scanner;
 
 impl Scanner {

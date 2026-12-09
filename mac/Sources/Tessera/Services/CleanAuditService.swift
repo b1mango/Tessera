@@ -109,10 +109,36 @@ struct CleanAuditService: Sendable {
     home = CoreTree.canonicalPath(trashService.home)
   }
 
+  private struct Candidate {
+    let path: String
+    let expected: FileIdentity?
+    let makeItem: (FileIdentity) -> CleanAuditItem
+  }
+
+  // Fixed-size worker set. Children own their results and inherit cancellation.
+  private func validatedPaths(_ paths: [String]) async -> [String: FileIdentity] {
+    let workers = min(4, paths.count)
+    return await withTaskGroup(of: [String: FileIdentity].self) { group in
+      for worker in 0..<workers {
+        group.addTask {
+          var valid: [String: FileIdentity] = [:]
+          for i in stride(from: worker, to: paths.count, by: workers) {
+            guard !Task.isCancelled else { break }
+            valid[paths[i]] = TrashService.validate(paths[i], context: validation)
+          }
+          return valid
+        }
+      }
+      var identities: [String: FileIdentity] = [:]
+      for await part in group { identities.merge(part) { first, _ in first } }
+      return identities
+    }
+  }
+
   func report(
     tree: CoreTree, exclusions: CleanExclusionStore.Snapshot, installed: [AppRecord],
     orphans: [OrphanItem] = [], hasFullDiskAccess: Bool, now: Date = Date()
-  ) -> CleanReport? {
+  ) async -> CleanReport? {
     let prefs = exclusions.preferences
     let clock = UInt32(clamping: Int64(now.timeIntervalSince1970))
     guard !Task.isCancelled else { return nil }
@@ -125,38 +151,22 @@ struct CleanAuditService: Sendable {
     guard !Task.isCancelled else { return nil }
     let paths = LibraryScanPaths(home: home, hasFullDiskAccess: hasFullDiskAccess)
     let zh = L10n.isChinese
-    var items: [CleanAuditItem] = []
-    // Earlier, more specific evidence wins. Keep both selected paths and their ancestors
-    // so overlap checks need only walk the depth of the candidate, not all prior items.
-    var seen = Set<String>()
-    var ancestors = Set<String>()
+    async let trash = TrashSummary.read(home: home, hasFullDiskAccess: hasFullDiskAccess)
+    var candidates: [Candidate] = []
     func add(
       _ path: String, bytes: UInt64, tier: CoreCleanTier, id: String, name: String, reason: String,
       consequence: String, regenerate: String, anchor: String? = nil, days: UInt32? = nil,
       owner: String? = nil, match: String? = nil, expected: FileIdentity? = nil
     ) {
-      let key = path.lowercased()
-      guard bytes > 0, !ancestors.contains(key), !exclusions.intersects(path),
-        paths.canInspect(path, recursively: true)
+      guard bytes > 0, !exclusions.intersects(path), paths.canInspect(path, recursively: true)
       else { return }
-      var cursor = key
-      var parents: [String] = []
-      while cursor != "/", !cursor.isEmpty {
-        if seen.contains(cursor) { return }
-        cursor = (cursor as NSString).deletingLastPathComponent
-        parents.append(cursor)
-      }
-      guard let identity = TrashService.validate(path, context: validation),
-        expected == nil || expected == identity
-      else { return }
-      seen.insert(key)
-      ancestors.formUnion(parents)
-      items.append(
+      candidates.append(Candidate(path: path, expected: expected) { identity in
         .init(
           path: path, bytes: bytes, tier: tier, ruleID: id, ruleName: name, reason: reason,
           consequence: consequence, regenerateHow: regenerate, anchorEvidence: anchor,
           dormantDays: days, runningAppName: owner, installedMatchName: match,
-          fileIdentity: identity))
+          fileIdentity: identity)
+      })
     }
     func owner(_ path: String) -> String? {
       guard let app = running.first(where: { $0.matches(path) }) else { return nil }
@@ -219,10 +229,34 @@ struct CleanAuditService: Sendable {
         days: (clock - min(clock, f.mtime)) / 86400)
     }
     guard !Task.isCancelled else { return nil }
+    let identities = await validatedPaths(Array(Set(candidates.map(\.path))))
+    var items: [CleanAuditItem] = []
+    var seen = Set<String>()
+    var ancestors = Set<String>()
+    // Replay original priority, accepting overlap only after the row's evidence matches.
+    for candidate in candidates {
+      guard !Task.isCancelled else { return nil }
+      let key = candidate.path.lowercased()
+      guard let identity = identities[candidate.path],
+        candidate.expected == nil || candidate.expected == identity, !ancestors.contains(key)
+      else { continue }
+      var cursor = key
+      var parents: [String] = []
+      while cursor != "/", !cursor.isEmpty, !seen.contains(cursor) {
+        cursor = (cursor as NSString).deletingLastPathComponent
+        parents.append(cursor)
+      }
+      guard !seen.contains(cursor) else { continue }
+      seen.insert(key)
+      ancestors.formUnion(parents)
+      items.append(candidate.makeItem(identity))
+    }
+    let summary = await trash
+    guard !Task.isCancelled else { return nil }
     return .init(
       l1: items.filter { $0.tier == .rebuildable }, l2: items.filter { $0.tier == .confirm },
       summary: plan.summary,
-      trash: TrashSummary.read(home: home, hasFullDiskAccess: hasFullDiskAccess))
+      trash: summary)
   }
 
   /// Checks whether any currently running application owns the cache path.

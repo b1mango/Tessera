@@ -576,7 +576,26 @@ pub(super) fn process_footprint_bytes() -> Option<u64> {
         .then_some(info[WORDS - 1])
 }
 
-/// Bypass the macOS unified buffer cache for cold-read measurements.
+pub(crate) fn configure_background_thread() {
+    // Darwin <sys/resource.h>; setiopolicy_np is not exposed by libc.
+    unsafe extern "C" {
+        fn setiopolicy_np(
+            kind: libc::c_int,
+            scope: libc::c_int,
+            policy: libc::c_int,
+        ) -> libc::c_int;
+    }
+    const IOPOL_TYPE_DISK: i32 = 0;
+    const IOPOL_SCOPE_THREAD: i32 = 1;
+    const IOPOL_THROTTLE: i32 = 3;
+    // SAFETY: Both calls accept scalar constants and affect only the calling thread.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+        setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE);
+    }
+}
+
+/// Avoid filling the unified buffer cache with a sequential, one-pass read.
 pub(crate) fn disable_file_cache(file: &File) -> io::Result<()> {
     // SAFETY: The file descriptor remains open, and F_NOCACHE expects one integer argument.
     let result = unsafe { fcntl(file.as_raw_fd(), F_NOCACHE, 1) };

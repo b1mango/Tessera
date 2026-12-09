@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{SystemTime, UNIX_EPOCH},
@@ -62,6 +62,9 @@ pub struct DedupProgress {
     /// Stage-local work units; reset together when the stage changes.
     pub candidates_total: u64,
     pub candidates_processed: u64,
+    /// Planned full-hash bytes and bytes actually hashed (a stale file can be skipped).
+    pub bytes_total: u64,
+    pub bytes_processed: u64,
     pub groups_found: u64,
     pub reclaimable_bytes: u64,
     pub ignored_clone_count: u64,
@@ -106,6 +109,8 @@ struct Snapshot {
 #[derive(Default)]
 struct Shared {
     cancelled: AtomicBool,
+    candidates_processed: AtomicU64,
+    bytes_processed: AtomicU64,
     snapshot: Mutex<Snapshot>,
 }
 impl Shared {
@@ -119,14 +124,21 @@ impl Shared {
             Ok(())
         }
     }
-    fn stage(&self, stage: DedupStage, total: usize) {
+    fn stage(&self, stage: DedupStage, total: usize, bytes_total: u64) {
         let mut s = self.lock();
         s.progress.stage = stage;
         s.progress.candidates_total = total as u64;
-        s.progress.candidates_processed = 0;
+        s.progress.bytes_total = bytes_total;
+        self.candidates_processed.store(0, Ordering::Relaxed);
+        self.bytes_processed.store(0, Ordering::Relaxed);
+    }
+    fn progress(&self, mut p: DedupProgress) -> DedupProgress {
+        p.candidates_processed = self.candidates_processed.load(Ordering::Relaxed);
+        p.bytes_processed = self.bytes_processed.load(Ordering::Relaxed);
+        p
     }
     fn processed(&self) {
-        self.lock().progress.candidates_processed += 1;
+        self.candidates_processed.fetch_add(1, Ordering::Relaxed);
     }
 }
 pub struct DedupSession {
@@ -140,8 +152,10 @@ impl DedupSession {
         let worker = thread::Builder::new()
             .name("tessera-dedup".into())
             .spawn(move || {
+                scan::configure_background_thread();
                 let result = analyze(&tree, &options, &bg);
                 let mut s = bg.lock();
+                s.progress = bg.progress(s.progress);
                 s.progress.stage = DedupStage::Done;
                 match result {
                     Ok(groups) if !bg.cancelled.load(Ordering::Relaxed) => {
@@ -170,7 +184,7 @@ impl DedupSession {
     }
     pub fn poll(&self) -> (DedupProgress, Option<Arc<DedupReport>>) {
         let s = self.shared.lock();
-        (s.progress, s.report.clone())
+        (self.shared.progress(s.progress), s.report.clone())
     }
     pub fn error(&self) -> Option<String> {
         self.shared.lock().error.clone()
@@ -241,7 +255,7 @@ fn size_buckets(
         .map(|p| clean::normalized(Path::new(p)))
         .collect();
     let mut blocked = vec![false; tree.nodes().len()];
-    shared.stage(DedupStage::Filtering, tree.nodes().len());
+    shared.stage(DedupStage::Filtering, tree.nodes().len(), 0);
     for (id, n) in tree.nodes().iter().enumerate() {
         shared.check()?;
         shared.processed();
@@ -300,7 +314,11 @@ fn independent_files(
     buckets: Buckets,
     shared: &Shared,
 ) -> Result<Vec<Vec<DedupEntry>>, DedupError> {
-    shared.stage(DedupStage::Grouping, buckets.values().map(Vec::len).sum());
+    shared.stage(
+        DedupStage::Grouping,
+        buckets.values().map(Vec::len).sum(),
+        0,
+    );
     let mut unique = Vec::new();
     for (size, paths) in buckets {
         let mut live = Vec::new();
@@ -327,7 +345,7 @@ fn independent_files(
             unique.push(live);
         }
     }
-    shared.stage(DedupStage::CloneCheck, unique.iter().map(Vec::len).sum());
+    shared.stage(DedupStage::CloneCheck, unique.iter().map(Vec::len).sum(), 0);
     let mut independent = Vec::new();
     for bucket in unique {
         let mut reps = Vec::<DedupEntry>::new();
@@ -383,16 +401,33 @@ fn digest(entry: &DedupEntry, edges: bool, shared: &Shared) -> Option<blake3::Ha
     }
     let size = entry.identity.logical_size;
     let mut hash = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
     if edges {
+        let mut buf = [0u8; 4096];
         let n = size.min(4096) as usize;
-        for offset in [0, size - n as u64] {
+        let tail = size - n as u64;
+        let middle = (size / 2).min(tail);
+        let large = size >= 16 << 20;
+        let offsets = [
+            0,
+            if large { size / 4 } else { 0 },
+            middle,
+            if large { (size / 4) * 3 } else { middle },
+            tail,
+        ];
+        let mut previous = None;
+        for offset in offsets {
+            if previous == Some(offset) {
+                continue;
+            }
+            previous = Some(offset);
             shared.check().ok()?;
             file.seek(SeekFrom::Start(offset)).ok()?;
             file.read_exact(&mut buf[..n]).ok()?;
             hash.update(&buf[..n]);
         }
     } else {
+        let _ = scan::disable_file_cache(&file);
+        let mut buf = vec![0; 256 * 1024];
         let mut remaining = size;
         while remaining > 0 {
             shared.check().ok()?;
@@ -400,44 +435,76 @@ fn digest(entry: &DedupEntry, edges: bool, shared: &Shared) -> Option<blake3::Ha
             file.read_exact(&mut buf[..n]).ok()?;
             hash.update(&buf[..n]);
             remaining -= n as u64;
+            shared
+                .bytes_processed
+                .fetch_add(n as u64, Ordering::Relaxed);
         }
     }
     (scan::opened_identity(&file).ok()?? == entry.identity
         && scan::inspect_regular_file(&entry.path).ok()?? == entry.identity)
         .then(|| hash.finalize())
 }
+fn dedup_threads() -> usize {
+    thread::available_parallelism().map_or(1, |n| n.get().min(2))
+}
+
 fn analyze(
     tree: &Tree,
     options: &DedupOptions,
     shared: &Shared,
 ) -> Result<Vec<DedupGroup>, DedupError> {
     let independent = independent_files(size_buckets(tree, options, shared)?, shared)?;
-    shared.stage(DedupStage::Sampling, independent.iter().map(Vec::len).sum());
+    shared.check()?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(dedup_threads())
+        .thread_name(|i| format!("tessera-dedup-{i}"))
+        .start_handler(|_| scan::configure_background_thread())
+        .build()
+        .map_err(io::Error::other)?;
+    shared.stage(
+        DedupStage::Sampling,
+        independent.iter().map(Vec::len).sum(),
+        0,
+    );
+    let entries: Vec<_> = independent.into_iter().flatten().collect();
+    let sampled: Vec<_> = pool.install(|| {
+        entries
+            .into_par_iter()
+            .filter_map(|e| {
+                let hash = digest(&e, true, shared);
+                shared.processed();
+                hash.map(|h| ((e.identity.logical_size, h), e))
+            })
+            .collect()
+    });
+    shared.check()?;
     let mut samples = HashMap::<_, Vec<DedupEntry>>::new();
-    for e in independent.into_iter().flatten() {
-        shared.check()?;
-        if let Some(hash) = digest(&e, true, shared) {
-            samples
-                .entry((e.identity.logical_size, hash))
-                .or_default()
-                .push(e);
-        }
-        shared.processed();
+    for (key, e) in sampled {
+        samples.entry(key).or_default().push(e);
     }
-    let candidates: Vec<_> = samples
+    let mut candidates: Vec<_> = samples
         .into_values()
         .filter(|v| v.len() > 1)
         .flatten()
         .collect();
-    shared.stage(DedupStage::Hashing, candidates.len());
-    let verified: Vec<_> = candidates
-        .into_par_iter()
-        .filter_map(|e| {
-            let hash = digest(&e, false, shared);
-            shared.processed();
-            hash.map(|h| (h, e))
-        })
-        .collect();
+    candidates.sort_unstable_by_key(|e| Reverse(e.identity.logical_size));
+    let bytes_total = candidates
+        .iter()
+        .map(|e| e.identity.logical_size)
+        .fold(0, u64::saturating_add);
+    shared.stage(DedupStage::Hashing, candidates.len(), bytes_total);
+    // Pull from the sorted iterator: splitting a slice could assign the second worker tiny files.
+    let verified: Vec<_> = pool.install(|| {
+        candidates
+            .into_iter()
+            .par_bridge()
+            .filter_map(|e| {
+                let hash = digest(&e, false, shared);
+                shared.processed();
+                hash.map(|h| (h, e))
+            })
+            .collect()
+    });
     shared.check()?;
     let mut by_hash = HashMap::<_, Vec<DedupEntry>>::new();
     for (hash, e) in verified {
@@ -544,6 +611,8 @@ mod tests {
         assert_eq!(r.groups.len(), 1);
         let g = &r.groups[0];
         assert_eq!(g.entries.len(), 4);
+        assert_eq!(r.summary.bytes_total, 4 * 20000);
+        assert_eq!(r.summary.bytes_processed, r.summary.bytes_total);
         assert!(
             g.entries[g.recommended_keep_index]
                 .path
@@ -557,6 +626,27 @@ mod tests {
                 .map(|e| e.identity.alloc_size)
                 .sum::<u64>()
         );
+    }
+    #[test]
+    fn quarter_samples_reject_large_files_before_hashing() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut data = vec![71; 16 << 20];
+        let size = data.len();
+        fs::write(temp.path().join("original"), &data).unwrap();
+        fs::write(temp.path().join("duplicate"), &data).unwrap();
+        for (name, offset) in [
+            ("first-quarter", size / 4),
+            ("third-quarter", (size / 4) * 3),
+        ] {
+            data[offset] = 72;
+            fs::write(temp.path().join(name), &data).unwrap();
+            data[offset] = 71;
+        }
+        let r = report(temp.path(), options());
+        assert_eq!(r.summary.candidates_total, 2);
+        assert_eq!(r.summary.bytes_total, 2 * size as u64);
+        assert_eq!(r.summary.bytes_processed, r.summary.bytes_total);
+        assert_eq!(r.groups.len(), 1);
     }
     #[test]
     fn smart_keep_ranking_and_markers() {

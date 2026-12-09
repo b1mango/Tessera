@@ -135,7 +135,7 @@ struct AppsView: View {
                 L10n.string("apps.filter.title"),
                 selection: Binding(get: { apps.query.source }, set: { apps.query.source = $0 })
             ) {
-                ForEach(AppSourceFilter.allCases) { Text($0.title).tag($0) }
+                ForEach(AppSourceFilter.barCases) { Text($0.title).tag($0) }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -237,9 +237,10 @@ struct AppsView: View {
             Text(L10n.format("apps.status.size", Format.bytes(shown.totalBytes)))
             Spacer(minLength: 8)
             Text(L10n.format("apps.status.thirdParty", Format.count(all.thirdParty)))
-            Text(L10n.format("apps.status.homebrew", Format.count(all.homebrew)))
-            Text(L10n.format("apps.status.unsigned", Format.count(all.unsigned)))
-                .foregroundStyle(all.unsigned > 0 ? Color.orange : Color.secondary)
+            if all.unsigned > 0 {
+                Text(L10n.format("apps.status.unsigned", Format.count(all.unsigned)))
+                    .foregroundStyle(Color.orange)
+            }
             if (apps.isLoading || apps.isEnrichingFootprint) && !apps.records.isEmpty {
                 ProgressView().controlSize(.mini)
             }

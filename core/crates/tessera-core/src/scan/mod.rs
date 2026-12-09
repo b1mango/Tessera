@@ -11,8 +11,8 @@ mod macos;
 use macos as platform;
 
 pub(crate) use platform::{
-    files_share_all_physical_extents, first_physical_offset, inspect_regular_file, open_regular,
-    opened_identity,
+    configure_background_thread, disable_file_cache, files_share_all_physical_extents,
+    first_physical_offset, inspect_regular_file, open_regular, opened_identity,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -562,6 +562,3 @@ pub fn volume_uuid(path: &Path) -> Option<[u8; 16]> {
         None
     }
 }
-
-#[cfg(target_os = "macos")]
-pub(crate) use macos::disable_file_cache;

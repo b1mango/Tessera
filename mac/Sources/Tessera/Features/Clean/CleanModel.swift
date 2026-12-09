@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import Observation
+import UniformTypeIdentifiers
 
 /// Filter tabs inside the «Clean» section.
 enum CleanSectionFilter: String, CaseIterable, Identifiable, Sendable {
@@ -127,7 +128,12 @@ final class CleanModel {
     }
 
     private(set) var phase: AnalysisPhase = .idle
-    private(set) var report: CleanReport?
+    private(set) var report: CleanReport? {
+        didSet {
+            auditItemByPath = Dictionary(uniqueKeysWithValues: allAuditItems.map { ($0.path, $0) })
+            refreshGroups()
+        }
+    }
     private(set) var dedupPhase: DedupPhase = .idle
     private(set) var dedupSummary: CoreDedupProgress?
     private(set) var dedupReport: DedupAuditReport?
@@ -149,9 +155,15 @@ final class CleanModel {
     private(set) var scanCacheError: String?
 
     var filter: CleanSectionFilter = .all
-    var searchText = ""
+    var searchText = "" {
+        didSet { if oldValue != searchText { refreshGroups() } }
+    }
     var expandedGroupIDs: Set<String> = []
+    var expandedGroupLimits: [String: Int] = [:]
     var selection: CleanSelection?
+
+    static let initialExpandedPageSize = 50
+    static let expandedPageIncrement = 100
 
     /// User-checked paths for normal L1/L2 cleanup items.
     private(set) var checkedPaths: Set<String> = []
@@ -182,6 +194,7 @@ final class CleanModel {
     @ObservationIgnored var onRefreshSystemStatus: (@MainActor () -> Void)?
     @ObservationIgnored var onRequestOrphansScan: (@MainActor () -> Void)?
 
+    @ObservationIgnored private var requestedInitialOrphans = false
     @ObservationIgnored private var activated = false
     @ObservationIgnored private var analysisTask: Task<Void, Never>?
     @ObservationIgnored private var dedupTask: Task<Void, Never>?
@@ -210,6 +223,7 @@ final class CleanModel {
     /// currently visible `report` on screen is still the old cached preview).
     @ObservationIgnored private var lastTreeIsFromCache = false
     @ObservationIgnored private weak var lastTree: CoreTree?
+    @ObservationIgnored private var iconCache: [String: NSImage] = [:]
 
     init(
         exclusionStore: CleanExclusionStore = CleanExclusionStore(),
@@ -248,9 +262,7 @@ final class CleanModel {
         return report.l1 + report.l2
     }
 
-    var auditItemByPath: [String: CleanAuditItem] {
-        Dictionary(uniqueKeysWithValues: allAuditItems.map { ($0.path, $0) })
-    }
+    private(set) var auditItemByPath: [String: CleanAuditItem] = [:]
 
     var l1TotalBytes: UInt64 {
         (report?.l1 ?? []).reduce(0) { $0 &+ $1.bytes }
@@ -264,12 +276,12 @@ final class CleanModel {
         (dedupReport?.groups ?? []).reduce(0) { $0 &+ $1.reclaimableBytes }
     }
 
-    var l1Groups: [CleanRuleGroup] {
-        grouped(items: filtered(report?.l1 ?? []), tier: .rebuildable)
-    }
+    private(set) var l1Groups: [CleanRuleGroup] = []
+    private(set) var l2Groups: [CleanRuleGroup] = []
 
-    var l2Groups: [CleanRuleGroup] {
-        grouped(items: filtered(report?.l2 ?? []), tier: .confirm)
+    private func refreshGroups() {
+        l1Groups = grouped(items: filtered(report?.l1 ?? []), tier: .rebuildable)
+        l2Groups = grouped(items: filtered(report?.l2 ?? []), tier: .confirm)
     }
 
     var filteredDuplicateGroups: [DedupAuditReport.Group] {
@@ -438,6 +450,8 @@ final class CleanModel {
         isShowingCachedPreview = false
         checkedPaths.removeAll()
         checkedDuplicatePaths.removeAll()
+        expandedGroupIDs.removeAll()
+        expandedGroupLimits.removeAll()
         selection = nil
         invalidateOpenReview(dismissFinished: dismissFinishedReview)
         QuickLookService.shared.updateIfVisible(path: nil)
@@ -529,7 +543,6 @@ final class CleanModel {
             } else if fullDiskAccess == true && state.location != .demo && locationChanged == false && report == nil {
                 phase = .waitingForTree
                 onRequestSpaceScan?(.home)
-                onRequestOrphansScan?()
             } else if fullDiskAccess != true && state.tree == nil {
                 phase = .awaitingAccess
             } else {
@@ -545,6 +558,10 @@ final class CleanModel {
             return
         }
 
+        if !requestedInitialOrphans, fullDiskAccess == true, !state.isFromCache, !state.isScanning {
+            requestedInitialOrphans = true
+            onRequestOrphansScan?()
+        }
         let wasCachedPreview = isShowingCachedPreview
         if state.isFromCache {
             isShowingCachedPreview = true
@@ -562,10 +579,12 @@ final class CleanModel {
 
     func onSupplementalDataUpdated() {
         guard activated, let tree = lastTree, !tree.isSynthetic else { return }
+        if lastTreeIsFromCache, treeProvider?().isScanning == true { return }
         analyze(tree: tree, isCachedPreview: lastTreeIsFromCache, applyDefaultChecks: false)
     }
 
     func rescan() {
+        requestedInitialOrphans = fullDiskAccess == true
         clearAllAnalysisState()
         onRequestOrphansScan?()
         onRequestRescan?()
@@ -629,7 +648,7 @@ final class CleanModel {
                 runningApplications: self.runningOwnersProvider()
             )
             let detached = Task.detached(priority: .userInitiated) {
-                service.report(
+                await service.report(
                     tree: tree,
                     exclusions: snapshot,
                     installed: installed,
@@ -664,7 +683,8 @@ final class CleanModel {
                 self.checkedPaths.removeAll()
             } else if applyDefaultChecks {
                 self.checkedPaths = Set(computed.l1.filter(\.defaultSelected).map(\.path))
-                self.expandedGroupIDs = Set(self.l1Groups.prefix(3).map(\.id))
+                self.expandedGroupIDs.removeAll()
+                self.expandedGroupLimits.removeAll()
             } else {
                 // Keep only still-valid, non-running items.
                 let selectable = Set((computed.l1 + computed.l2).filter { !$0.isRunningApp }.map(\.path))
@@ -730,9 +750,45 @@ final class CleanModel {
     func toggleGroupExpanded(_ groupID: String) {
         if expandedGroupIDs.contains(groupID) {
             expandedGroupIDs.remove(groupID)
+            expandedGroupLimits.removeValue(forKey: groupID)
         } else {
             expandedGroupIDs.insert(groupID)
         }
+    }
+
+    func visibleItemLimit(for groupID: String) -> Int {
+        expandedGroupLimits[groupID] ?? Self.initialExpandedPageSize
+    }
+
+    func showMoreItems(for groupID: String) {
+        let current = visibleItemLimit(for: groupID)
+        expandedGroupLimits[groupID] = current + Self.expandedPageIncrement
+    }
+
+    /// Lightweight cached icon lookup keyed by directory vs file extension so
+    /// expanding large categories never hits the filesystem per row on MainActor.
+    func cachedIcon(forPath path: String, isDirectory: Bool) -> NSImage {
+        let key: String
+        if isDirectory {
+            key = "__dir__"
+        } else {
+            let ext = (path as NSString).pathExtension.lowercased()
+            key = ext.isEmpty ? "__file__" : ".\(ext)"
+        }
+        if let cached = iconCache[key] { return cached }
+        let image: NSImage
+        if isDirectory {
+            image = NSWorkspace.shared.icon(for: .folder)
+        } else if key == "__file__" {
+            image = NSWorkspace.shared.icon(for: .data)
+        } else if let type = UTType(filenameExtension: String(key.dropFirst())) {
+            image = NSWorkspace.shared.icon(for: type)
+        } else {
+            image = NSWorkspace.shared.icon(for: .data)
+        }
+        if iconCache.count > 128 { iconCache.removeAll(keepingCapacity: true) }
+        iconCache[key] = image
+        return image
     }
 
     // MARK: Duplicate Detection (M9 APFS Clone-Aware)
@@ -829,10 +885,19 @@ final class CleanModel {
 
     func cancelDedupScan(resetReport: Bool = false) {
         dedupGeneration &+= 1
-        dedupTask?.cancel()
+        let polling = dedupTask
+        polling?.cancel()
         dedupTask = nil
-        dedupSession?.cancel()
-        dedupSession = nil
+        if let session = dedupSession {
+            session.cancel()
+            dedupSession = nil
+            // The MainActor poller also captures the session. Outlive it so the Rust
+            // worker join on last release runs on the utility executor.
+            Task.detached(priority: .utility) {
+                await polling?.value
+                withExtendedLifetime(session) {}
+            }
+        }
         if resetReport {
             dedupReport = nil
             dedupSummary = nil

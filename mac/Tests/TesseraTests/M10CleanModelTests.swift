@@ -47,6 +47,36 @@ struct M10CleanModelTests {
         #expect(model.totalCheckedCount == 1)
     }
 
+    @Test func cachedGroupsTrackSearchReportAndSelectionIndependently() async throws {
+        let temp = try TemporaryTree()
+        try temp.file("Library/Caches/One/data", bytes: 8192)
+        try temp.file("Library/Caches/Two/data", bytes: 16384)
+        try temp.file("Library/Developer/Xcode/Archives/app.xcarchive", bytes: 8192)
+        let tree = try await scan(temp)
+        let store = CleanExclusionStore(fileURL: temp.url.appendingPathComponent("exclusions.json"))
+        let model = CleanModel(exclusionStore: store, trashService: TrashService(home: temp.canonicalPath))
+        model.updateFullDiskAccess(true)
+        model.analyze(tree: tree, applyDefaultChecks: true)
+        await waitUntil { model.phase == .ready }
+        let one = temp.canonicalPath + "/Library/Caches/One"
+        let two = temp.canonicalPath + "/Library/Caches/Two"
+        #expect(model.l1Groups.flatMap(\.items).map(\.path) == [two, one])
+        #expect(!model.l2Groups.isEmpty)
+        model.searchText = "/ONE"
+        #expect(model.l1Groups.flatMap(\.items).map(\.path) == [one])
+        #expect(model.l2Groups.isEmpty)
+        #expect(model.auditItemByPath[two] != nil)
+        model.toggleChecked(one)
+        #expect(!model.isChecked(one))
+        #expect(model.l1Groups.flatMap(\.items).map(\.path) == [one])
+        model.searchText = ""
+        #expect(!model.l2Groups.isEmpty)
+        model.addExclusion(path: two)
+        await waitUntil { model.auditItemByPath[two] == nil }
+        #expect(model.l1Groups.flatMap(\.items).map(\.path) == [one])
+        #expect(model.auditItemByPath[two] == nil)
+    }
+
     @Test func duplicateKeepAtLeastOneInvariantAndTrashFlow() async throws {
         let temp = try TemporaryTree()
         let payload = Data((0..<(2 << 20)).map { UInt8($0 & 0xFF) })

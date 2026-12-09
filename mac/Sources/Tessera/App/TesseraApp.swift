@@ -146,11 +146,13 @@ struct RootView: View {
             if model.clean.isAnalyzing {
                 return L10n.string("clean.subtitle.analyzing")
             }
-            return L10n.format(
-                "clean.subtitle.ready",
-                Format.bytes(model.clean.l1TotalBytes),
-                Format.bytes(model.clean.l2TotalBytes)
-            )
+            if let root = model.clean.lastAnalyzedRoot {
+                let home = SpaceLocation.homePath
+                if root == home { return "~" }
+                if root.hasPrefix(home + "/") { return "~" + root.dropFirst(home.count) }
+                return root
+            }
+            return ""
         case .apps:
             switch model.maintenance.activeTab {
             case .installed:

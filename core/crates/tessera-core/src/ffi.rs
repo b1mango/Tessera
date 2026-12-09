@@ -978,6 +978,8 @@ pub struct TsDedupOptions {
 pub struct TsDedupProgress {
     pub candidates_total: u64,
     pub candidates_processed: u64,
+    pub bytes_total: u64,
+    pub bytes_processed: u64,
     pub groups_found: u64,
     pub reclaimable_bytes: u64,
     pub ignored_clone_count: u64,
@@ -994,6 +996,8 @@ impl From<crate::dedup::DedupProgress> for TsDedupProgress {
         Self {
             candidates_total: p.candidates_total,
             candidates_processed: p.candidates_processed,
+            bytes_total: p.bytes_total,
+            bytes_processed: p.bytes_processed,
             groups_found: p.groups_found,
             reclaimable_bytes: p.reclaimable_bytes,
             ignored_clone_count: p.ignored_clone_count,
@@ -1229,12 +1233,25 @@ mod tests {
         ts_tree_free(tree);
         assert!(!session.is_null());
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut progress = TsDedupProgress::from(crate::dedup::DedupProgress::default());
+        assert_eq!(size_of::<TsDedupProgress>(), 80);
         while report.is_null() {
             assert!(Instant::now() < deadline);
-            assert!(ts_dedup_poll(session, ptr::null_mut(), &mut report));
+            assert!(ts_dedup_poll(session, &mut progress, &mut report));
+            assert!(progress.bytes_processed <= progress.bytes_total);
             std::thread::yield_now();
         }
         ts_dedup_free(session);
+        assert_eq!(
+            (progress.bytes_total, progress.bytes_processed),
+            (16384, 16384)
+        );
+        let mut summary = TsDedupProgress::from(crate::dedup::DedupProgress::default());
+        assert!(ts_dedup_report_summary(report, &mut summary));
+        assert_eq!(
+            (summary.bytes_total, summary.bytes_processed),
+            (16384, 16384)
+        );
         assert_eq!(ts_dedup_report_group_count(report), 1);
         let mut group = MaybeUninit::<TsDedupGroup>::uninit();
         let mut entry = MaybeUninit::<TsDedupEntry>::uninit();
