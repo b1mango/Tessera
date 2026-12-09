@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 
@@ -19,6 +20,223 @@ struct M10CleanModelTests {
         while !condition(), clock.now < deadline {
             try? await Task.sleep(for: .milliseconds(20))
         }
+    }
+
+    @Test func directoryRulesSurviveStaging() throws {
+        let temp = try TemporaryTree()
+        let fm = FileManager.default
+        for (relative, rule) in [
+            ("Library/Containers/com.docker.docker/Data/vms", "vm-data"),
+            ("Downloads/Vendor.pkg", "download-installer"),
+            ("Library/Caches/Google/Chrome/Default/Cache/Cache_Data", "browser-cache"),
+            ("repo/target", "project-builds"),
+        ] {
+            try temp.file(relative + "/installer.pkg", bytes: 32)
+            let original = URL(fileURLWithPath: temp.canonicalPath).appendingPathComponent(relative)
+            let identity = try #require(FileIdentity.capture(atPath: original.path))
+            let staged = original.deletingLastPathComponent().appendingPathComponent(".tessera-fixture")
+            try fm.moveItem(at: original, to: staged)
+            let anchored = rule == "project-builds"
+            let anchor = original.deletingLastPathComponent().appendingPathComponent("Cargo.toml")
+            if anchored { try Data().write(to: anchor) }
+            let now = Date().addingTimeInterval(15 * 86400)
+            func safe() -> Bool {
+                CoreTree.directoryIsSafe(staged.path, originalPath: original.path, identity: identity,
+                    excludedPaths: [], ruleID: rule, expectedAnchor: anchored ? "Cargo.toml" : nil,
+                    minDormantDays: anchored ? 14 : 0, nowUnix: UInt32(now.timeIntervalSince1970))
+            }
+            #expect(safe())
+            for denied in ["CloudKit", "Bookmarks", "Nested.app"] {
+                let child = staged.appendingPathComponent(denied)
+                try fm.createDirectory(at: child, withIntermediateDirectories: false)
+                #expect(!safe())
+                try fm.removeItem(at: child)
+            }
+            if anchored {
+                try fm.removeItem(at: anchor)
+                #expect(!safe())
+                try Data().write(to: anchor)
+                let fresh = staged.appendingPathComponent("new")
+                try Data().write(to: fresh)
+                try fm.setAttributes([.modificationDate: now], ofItemAtPath: fresh.path)
+                #expect(!safe())
+            }
+        }
+    }
+
+    @Test(arguments: [false, true]) func rejectedStagedTargetRestoresNameIdentityAndBytes(directory: Bool) async throws {
+        let temp = try TemporaryTree()
+        let file = try temp.file(directory ? "candidate/content" : "candidate", bytes: 256)
+        let original = URL(fileURLWithPath: temp.canonicalPath).appendingPathComponent("candidate")
+        let identity = try #require(FileIdentity.capture(atPath: original.path))
+        let data = try Data(contentsOf: file)
+        await #expect(throws: TrashRejection.reviewRejected("fixture veto")) {
+            try await TrashService.removeItemPermanentlyVerified(original, expected: identity, expectedVersion: nil) { staged in
+                #expect(!FileManager.default.fileExists(atPath: original.path))
+                #expect(FileIdentity.capture(atPath: staged.path) == identity)
+                return "fixture veto"
+            }
+        }
+        #expect(FileIdentity.capture(atPath: original.path) == identity)
+        #expect(try Data(contentsOf: file) == data)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: temp.canonicalPath) == ["candidate"])
+    }
+
+    @Test func appModelAndItsSubmodelsAreReleased() {
+        var app: AppModel? = AppModel()
+        weak let root = app
+        weak let clean = app?.clean
+        weak let space = app?.space
+        weak let apps = app?.apps
+        weak let maintenance = app?.maintenance
+        weak let permissions = app?.permissions
+        weak let system = app?.system
+        app = nil
+        #expect(root == nil && clean == nil && space == nil && apps == nil)
+        #expect(maintenance == nil && permissions == nil && system == nil)
+    }
+
+    @Test func lossySnapshotBlocksMarkReviewAndExecution() async throws {
+        let temp = try TemporaryTree()
+        let url = try temp.file("target", bytes: 4096)
+        let tree = try await scan(temp)
+        let cache = temp.url.appendingPathComponent("snapshot")
+        #expect(tree.saveCache(to: cache))
+        // APFS rejects invalid UTF-8 at creation. Use the persisted lossy bit
+        // produced by scans of volumes that support byte-oriented names.
+        var data = try Data(contentsOf: cache)
+        data[12] = 1
+        data.replaceSubrange(56..<60, with: [0, 0, 0, 0])
+        var crc = UInt32.max
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 { crc = (crc >> 1) ^ (crc & 1 == 0 ? 0 : 0xEDB88320) }
+        }
+        var checksum = (~crc).littleEndian
+        withUnsafeBytes(of: &checksum) { data.replaceSubrange(56..<60, with: $0) }
+        try data.write(to: cache)
+        let lossy = try #require(CoreTree.loadCache(from: cache))
+        #expect(lossy.isNamesLossy)
+        let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
+        defaults.set("folder:" + temp.canonicalPath, forKey: SpaceModel.locationKey)
+        let model = SpaceModel(defaults: defaults, trashService: TrashService(home: temp.canonicalPath))
+        let node = try #require(tree.node(atPath: CoreTree.canonicalPath(url.path)))
+        model.install(tree)
+        model.toggleMark(node: node)
+        model.install(lossy)
+        #expect(!model.canMark(node: node))
+        model.beginTrashReview()
+        #expect(model.trashPhase == nil)
+        model.install(tree)
+        model.beginTrashReview()
+        #expect(model.trashPhase == .review)
+        model.install(lossy)
+        for permanent in [false, true] { await model.performTrash(permanent: permanent) }
+        #expect(FileManager.default.fileExists(atPath: url.path))
+        model.clearMarks()
+        model.toggleMark(node: node)
+        #expect(model.markedItems.isEmpty)
+    }
+
+    @Test(arguments: [false, true]) func addedProtectedDescendantBlocksReviewedDirectory(permanent: Bool) async throws {
+        let temp = try TemporaryTree()
+        let relative = "Library/Caches/Vendor/nested"
+        try temp.file(relative + "/data", bytes: 4096)
+        let model = CleanModel(exclusionStore: CleanExclusionStore(fileURL: temp.url.appendingPathComponent("policy")),
+            trashService: TrashService(log: OperationLog(directory: temp.url.appendingPathComponent("log")),
+                home: temp.canonicalPath, recycle: { try FileManager.default.removeItem(at: $0) }))
+        model.runningOwnersProvider = { [] }
+        model.updateFullDiskAccess(true)
+        model.analyze(tree: try await scan(temp), applyDefaultChecks: true)
+        await waitUntil { model.phase == .ready }
+        model.beginReview()
+        #expect(model.reviewItems.map(\.path) == [temp.canonicalPath + "/Library/Caches/Vendor"])
+        let protected = try temp.file(relative + "/Bookmarks", bytes: 128)
+        await model.performTrash(permanent: permanent, forceStopRunning: false)
+        guard case .finished(let report, _, _) = model.reviewPhase else { Issue.record("Expected a rejection report"); return }
+        #expect(report.items.count == 1 && report.succeeded.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: protected.path))
+    }
+
+    @Test func retainedDigestMismatchWithOriginalMetadataBlocksPermanentDelete() async throws {
+        let temp = try TemporaryTree()
+        try temp.file("Docs/keep", bytes: 2 << 20)
+        try temp.file("Downloads/copy", bytes: 2 << 20)
+        let model = CleanModel(exclusionStore: CleanExclusionStore(fileURL: temp.url.appendingPathComponent("policy")),
+            trashService: TrashService(log: OperationLog(directory: temp.url.appendingPathComponent("log")), home: temp.canonicalPath))
+        model.updateFullDiskAccess(true)
+        let tree = try await scan(temp)
+        defer { withExtendedLifetime(tree) {} }
+        model.analyze(tree: tree, applyDefaultChecks: false)
+        await waitUntil { model.phase == .ready }
+        try #require(model.isPolicyReadyForSelection)
+        model.startDedupScan()
+        await waitUntil { model.dedupPhase == .ready }
+        try #require(model.dedupPhase == .ready)
+        try #require(model.dedupReport?.groups.count == 1)
+        model.checkRecommendedDuplicates()
+        model.beginReview()
+        let evidence = try #require(model.reviewItems.first?.duplicateEvidences.first)
+        let retained = try #require(evidence.retainedCopies.first)
+        let before = try #require(LibraryScanPaths.metadata(retained.path))
+        let file = try FileHandle(forWritingTo: URL(fileURLWithPath: retained.path))
+        try file.write(contentsOf: Data([0x55]))
+        try file.close()
+        let times = [before.st_atimespec, before.st_mtimespec]
+        try #require(utimensat(AT_FDCWD, retained.path, times, 0) == 0)
+        #expect(retained.matchesLiveDisk())
+        await model.performTrash(permanent: true, forceStopRunning: false)
+        guard case .finished(let report, _, _) = model.reviewPhase else { Issue.record("Expected a rejection report"); return }
+        #expect(report.items.count == 1 && report.succeeded.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: evidence.target.path))
+        #expect(FileManager.default.fileExists(atPath: retained.path))
+    }
+
+    @Test(arguments: [false, true]) func permanentDeleteVerifiesCoveredCopyAtStagedPath(rewrite: Bool) async throws {
+        let temp = try TemporaryTree()
+        let keep = try temp.file("Documents/keep", bytes: 2 << 20)
+        let copy = try temp.file("Library/Caches/Vendor/nested/copy", bytes: 2 << 20)
+        let directory = temp.canonicalPath + "/Library/Caches/Vendor"
+        let model = CleanModel(exclusionStore: CleanExclusionStore(fileURL: temp.url.appendingPathComponent("policy")),
+            trashService: TrashService(log: OperationLog(directory: temp.url.appendingPathComponent("log")), home: temp.canonicalPath))
+        model.runningOwnersProvider = { [] }
+        model.updateFullDiskAccess(true)
+        let tree = try await scan(temp)
+        defer { withExtendedLifetime(tree) {} }
+        model.analyze(tree: tree, applyDefaultChecks: false)
+        await waitUntil { model.phase == .ready && model.isPolicyReadyForSelection }
+        model.startDedupScan()
+        await waitUntil { model.dedupPhase == .ready }
+        model.setChecked(directory, true)
+        model.beginReview()
+        let item = try #require(model.reviewItems.first)
+        try #require(item.path == directory && item.duplicateEvidences.count == 1)
+        if rewrite {
+            let before = try #require(LibraryScanPaths.metadata(copy.path))
+            let handle = try FileHandle(forWritingTo: copy)
+            try handle.write(contentsOf: Data([1]))
+            try handle.close()
+            try #require(utimensat(AT_FDCWD, copy.path, [before.st_atimespec, before.st_mtimespec], 0) == 0)
+        }
+        await model.performTrash(permanent: true, forceStopRunning: false)
+        guard case .finished(let report, _, _) = model.reviewPhase else { Issue.record("Missing result"); return }
+        #expect(report.succeeded.count == (rewrite ? 0 : 1))
+        #expect(FileManager.default.fileExists(atPath: copy.path) == rewrite)
+        #expect(FileManager.default.fileExists(atPath: keep.path))
+    }
+
+    @Test func ordinaryFolderAnalysisRestartsAfterFDARevocation() async throws {
+        let temp = try TemporaryTree()
+        try temp.file("Library/Caches/Vendor/data", bytes: 4096)
+        let model = CleanModel(exclusionStore: CleanExclusionStore(fileURL: temp.url.appendingPathComponent("policy")),
+            trashService: TrashService(home: "/Users/other-home-for-test"))
+        model.updateFullDiskAccess(true)
+        model.analyze(tree: try await scan(temp), applyDefaultChecks: true)
+        #expect(model.phase == .analyzing && model.report == nil)
+        model.updateFullDiskAccess(false)
+        await waitUntil { model.phase == .ready }
+        #expect(model.report?.l1.count == 1 && model.checkedPaths.count == 1)
+        #expect(model.report?.trash == nil)
     }
 
     @Test func l1PreselectedAndL2UncheckedByDefault() async throws {
@@ -45,6 +263,32 @@ struct M10CleanModelTests {
         #expect(model.isChecked(report.l1[0].path))
         #expect(!model.isChecked(report.l2[0].path))
         #expect(model.totalCheckedCount == 1)
+    }
+
+    @Test func passiveUpdateKeepsReportUntilExplicitRefresh() async throws {
+        let temp = try TemporaryTree()
+        try temp.file("Library/Caches/One/data", bytes: 8192)
+        let first = try await scan(temp)
+        let model = CleanModel(exclusionStore: CleanExclusionStore(fileURL: temp.url.appendingPathComponent("exclusions.json")),
+            trashService: TrashService(home: temp.canonicalPath))
+        let initial = SpaceTreeSnapshotState(tree: first, isScanning: false, isAwaitingAccess: false,
+            isFromCache: false, location: .folder(temp.canonicalPath), locationGeneration: 1, userInitiated: true)
+        model.treeProvider = { initial }
+        model.updateFullDiskAccess(true)
+        model.activate()
+        await waitUntil { model.report != nil }
+        let firstDate = try #require(model.lastAnalyzedAt)
+        try temp.file("Library/Caches/Two/data", bytes: 8192)
+        var next = initial
+        next.tree = try await scan(temp)
+        next.isPassiveWatchUpdate = true
+        model.onSpaceTreeUpdated(next)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(model.lastAnalyzedAt == firstDate && model.report?.l1.count == 1)
+        next.isPassiveWatchUpdate = false
+        model.onSpaceTreeUpdated(next)
+        await waitUntil { model.report?.l1.count == 2 }
+        #expect(model.report?.l1.count == 2)
     }
 
     @Test func cachedGroupsTrackSearchReportAndSelectionIndependently() async throws {
@@ -351,12 +595,7 @@ struct M10CleanModelTests {
             }
         )
         let model = CleanModel(exclusionStore: store, trashService: trash)
-        var isRunningNow = false
-        model.runningOwnersProvider = {
-            isRunningNow
-                ? [RunningCacheOwner(bundleID: "org.example.runner", name: "Runner", executable: "Runner")]
-                : []
-        }
+        model.runningOwnersProvider = { [] }
         model.updateFullDiskAccess(true)
 
         // Cached preview stays strictly read-only.
@@ -371,7 +610,9 @@ struct M10CleanModelTests {
         await waitUntil { !model.isShowingCachedPreview && model.totalCheckedCount == 1 }
         model.beginReview()
         #expect(model.reviewItems.count == 1)
-        isRunningNow = true
+        model.runningOwnersProvider = {
+            [RunningCacheOwner(bundleID: "org.example.runner", name: "Runner", executable: "Runner")]
+        }
         await model.performTrash(permanent: false, forceStopRunning: false)
         #expect(trashed.isEmpty)
         if case .finished(let report, _, _) = model.reviewPhase {

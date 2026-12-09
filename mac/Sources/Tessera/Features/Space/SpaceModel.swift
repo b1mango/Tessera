@@ -96,6 +96,9 @@ struct SpaceTreeSnapshotState: Sendable {
     var location: SpaceLocation
     var locationGeneration: UInt64
     var userInitiated: Bool
+    var viewMode: SpaceViewMode = .folders
+    var isIdleInitial = false
+    var isPassiveWatchUpdate = false
 }
 
 /// Inputs of the space-check tab.
@@ -257,6 +260,8 @@ final class SpaceModel {
     @ObservationIgnored private var activeSearchInFlight = false
     @ObservationIgnored private var pendingSearchReschedule = false
     @ObservationIgnored private var watcher: CoreWatchThread?
+    @ObservationIgnored private var watcherPaused = false
+    @ObservationIgnored private var lastCacheSave: ContinuousClock.Instant?
     @ObservationIgnored private var watcherToken: UUID?
     @ObservationIgnored private var cacheSaveGeneration: UInt64 = 0
     /// Monotonic generation bumped only when `stopWork()` cancels active space
@@ -327,6 +332,11 @@ final class SpaceModel {
         }
     }
 
+    func setWatcherPaused(_ paused: Bool) {
+        watcherPaused = paused
+        watcher?.setPaused(paused)
+    }
+
     func triggerRefreshAfterExternalMutation() {
         if let watcher {
             watcher.triggerRefresh()
@@ -343,12 +353,16 @@ final class SpaceModel {
             isFromCache: isFromCache,
             location: location,
             locationGeneration: locationGeneration,
-            userInitiated: currentLocationUserInitiated
+            userInitiated: currentLocationUserInitiated,
+            viewMode: viewMode,
+            isIdleInitial: phase == .idle && locationGeneration == 0
         )
     }
 
-    private func notifyTreeUpdated() {
-        onTreeUpdated?(snapshotState)
+    private func notifyTreeUpdated(passive: Bool = false) {
+        var state = snapshotState
+        state.isPassiveWatchUpdate = passive
+        onTreeUpdated?(state)
     }
 
     var hasTree: Bool { treeVersion > 0 && tree != nil }
@@ -547,17 +561,12 @@ final class SpaceModel {
         progress = nil
         isFromCache = false
         cacheDate = nil
-        notifyTreeUpdated()
-
-        guard let snapshot = appSnapshotProvider?() else {
-            tree = nil
-            treeVersion += 1
-            phase = .failed(L10n.string("space.byApp.empty"))
-            return
-        }
-        guard let built = Self.buildByAppTree(apps: snapshot.apps, footprints: snapshot.footprints) else {
-            tree = nil
-            treeVersion += 1
+        tree = nil
+        treeVersion += 1
+        defer { notifyTreeUpdated() }
+        guard let snapshot = appSnapshotProvider?(),
+            let built = Self.buildByAppTree(apps: snapshot.apps, footprints: snapshot.footprints)
+        else {
             phase = .failed(L10n.string("space.byApp.empty"))
             return
         }
@@ -721,8 +730,8 @@ final class SpaceModel {
                 self.cacheDate = ScanCache.modificationDate(of: cacheURL)
                 self.install(cached)
                 self.phase = .ready
-                self.notifyTreeUpdated()
                 self.finishTree(cached, persist: false)
+                self.notifyTreeUpdated()
             } else {
                 self.startScan()
             }
@@ -768,7 +777,6 @@ final class SpaceModel {
         }
         self.session = session
         phase = .scanning
-        isFromCache = false
         scanStartedAt = Date()
         filesPerSecond = 0
         let location = self.location
@@ -785,6 +793,7 @@ final class SpaceModel {
                     if let snapshot = session.poll(includeSnapshot: true), let tree = snapshot.tree,
                         self.workGeneration == workGen, self.location == location
                     {
+                        self.isFromCache = false
                         self.install(tree)
                     }
                 }
@@ -828,6 +837,7 @@ final class SpaceModel {
     /// After a complete tree: rules, permission count, cache and FSEvents replay.
     private func finishTree(_ tree: CoreTree, persist: Bool, watch: Bool = true) {
         let rootPath = tree.rootPath
+        if persist { lastCacheSave = .now }
         cacheSaveGeneration &+= 1
         let saveGen = cacheSaveGeneration
         let workGen = workGeneration
@@ -865,27 +875,45 @@ final class SpaceModel {
         guard watch, rootPath != nil, watcher == nil, location != .demo else { return }
         let token = UUID()
         watcherToken = token
-        let watcher = CoreWatchThread(tree: tree) { next in
-            Task { @MainActor in self.applyWatched(next, token: token, workGen: workGen) }
+        let watcher = CoreWatchThread(tree: tree) { [weak self] result, explicit in
+            Task { @MainActor in
+                guard let self, self.workGeneration == workGen, self.watcherToken == token else { return }
+                switch result {
+                case .updated(let next):
+                    guard next.rootPath == self.tree?.rootPath else { return }
+                    self.applyWatched(next, workGen: workGen, passive: !explicit)
+                case .idle:
+                    // Only explicit flushes report idle. History may still be replaying;
+                    // don't publish stale post-Trash or cached state as a live snapshot.
+                    self.rescan()
+                case .error:
+                    self.watcher = nil
+                    self.watcherToken = nil
+                    if explicit || self.isFromCache { self.rescan() }
+                }
+            }
         }
         self.watcher = watcher
+        watcher.setPaused(watcherPaused)
         watcher.start()
     }
 
-    private func applyWatched(_ next: CoreTree, token: UUID, workGen: UInt64) {
-        guard self.workGeneration == workGen, watcher != nil, watcherToken == token, next.rootPath == tree?.rootPath else {
-            return
-        }
+    private func applyWatched(_ next: CoreTree, workGen: UInt64, passive: Bool) {
         install(next)
         isFromCache = false
         lastRefresh = Date()
-        notifyTreeUpdated()
+        notifyTreeUpdated(passive: passive)
         let rootPath = next.rootPath
-        cacheSaveGeneration &+= 1
+        let now = ContinuousClock.now
+        let shouldSave = !passive || (lastCacheSave.map { $0.duration(to: now) >= .seconds(120) } ?? true)
+        if shouldSave {
+            lastCacheSave = now
+            cacheSaveGeneration &+= 1
+        }
         let saveGen = cacheSaveGeneration
         let clearEpoch = ScanCacheClearEpoch.current()
         Task {
-            if let rootPath, self.workGeneration == workGen {
+            if shouldSave, let rootPath, self.workGeneration == workGen {
                 _ = await ScanCacheCoordinator.shared.saveIfLatest(
                     tree: next, rootPath: rootPath, generation: saveGen, expectedClearEpoch: clearEpoch)
             }
@@ -900,6 +928,7 @@ final class SpaceModel {
 
     private func stopWork() {
         workGeneration &+= 1
+        lastCacheSave = nil
         loadTask?.cancel()
         loadTask = nil
         scanTask?.cancel()
@@ -1239,7 +1268,7 @@ final class SpaceModel {
     }
 
     func canMark(node: UInt32) -> Bool {
-        guard location != .demo, let rawPath = path(of: node) else { return false }
+        guard tree?.isNamesLossy == false, location != .demo, let rawPath = path(of: node) else { return false }
         return trashService.rejection(for: URL(fileURLWithPath: rawPath), resolveLinks: false) == nil
     }
 
@@ -1247,7 +1276,7 @@ final class SpaceModel {
     /// descendants so bytes are never double-counted; a child whose ancestor is
     /// already marked stays covered rather than accidentally unmarking its parent.
     func toggleMark(node: UInt32) {
-        guard let tree, let rawPath = tree.nodePath(node), let info = tree.nodeInfo(node) else { return }
+        guard let tree, !tree.isNamesLossy, let rawPath = tree.nodePath(node), let info = tree.nodeInfo(node) else { return }
         let path = Self.standardized(rawPath)
         if markedPaths.contains(path) {
             removeMark(path: path)
@@ -1305,7 +1334,7 @@ final class SpaceModel {
     /// POSIX file identities (items that lacked a verified identity stay
     /// unverified and are rejected fail-closed by `TrashService`).
     func beginTrashReview() {
-        guard !markedItems.isEmpty, trashPhase == nil else { return }
+        guard tree?.isNamesLossy == false, !markedItems.isEmpty, trashPhase == nil else { return }
         reviewItems = markedItems
         trashPhase = .review
     }
@@ -1325,6 +1354,7 @@ final class SpaceModel {
     }
 
     func confirmTrash(permanent: Bool = false) {
+        guard tree?.isNamesLossy == false else { return }
         switch trashPhase {
         case .review where !permanent, .confirmingPermanent where permanent:
             break
@@ -1353,6 +1383,7 @@ final class SpaceModel {
     }
 
     func performTrash(permanent: Bool = false, forceStopRunning: Bool = false) async {
+        guard tree?.isNamesLossy == false else { return }
         let frozen = reviewItems.isEmpty ? markedItems : reviewItems
         guard !frozen.isEmpty else { return }
         reviewItems = frozen
@@ -1365,7 +1396,7 @@ final class SpaceModel {
         }
         let continueBatch: @MainActor () -> Bool = { [weak self] in
             guard let self else { return false }
-            return self.fdaEpoch == batchEpoch
+            return self.tree?.isNamesLossy == false && self.fdaEpoch == batchEpoch
         }
         let report =
             permanent
@@ -1382,13 +1413,7 @@ final class SpaceModel {
             markedItems.removeAll { removed.contains($0.path) }
             markedPaths = Set(markedItems.map(\.path))
             reviewItems.removeAll { removed.contains($0.path) }
-            if self.fdaEpoch == batchEpoch {
-                if let watcher {
-                    watcher.triggerRefresh()
-                } else if location != .demo, phase == .ready {
-                    rescan()
-                }
-            }
+            if self.fdaEpoch == batchEpoch { triggerRefreshAfterExternalMutation() }
         }
         if self.fdaEpoch != batchEpoch {
             // FDA changed during execution: filter protected paths out of the UI sheet

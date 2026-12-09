@@ -92,6 +92,32 @@ private final class LockedCommands: @unchecked Sendable {
 
 @Suite("M7 TCC audit, reset and uninstall integration")
 struct M7TCCAuditTests {
+    @Test func missingUserDatabaseIsOptionalButSymlinksAndMissingSystemDatabaseAreErrors() throws {
+        let fixture = try M7Fixture()
+        let system = try fixture.createSQLiteDB("System/TCC.db", sql: """
+            CREATE TABLE access (service TEXT, client TEXT, client_type INTEGER, allowed INTEGER);
+            INSERT INTO access VALUES ('kTCCServiceCamera', 'com.vendor.cam', 0, 1);
+            """)
+        func scan(_ user: String, _ systemPath: String) -> TCCAuditReport {
+            TCCAuditService(userDatabasePath: fixture.url(user).path, systemDatabasePath: systemPath,
+                hasFullDiskAccess: true, systemAppRoots: [], runningBundleIDsProvider: { [] },
+                isBundleIDRegistered: { _ in false }).scan(installedApps: [])
+        }
+        for path in ["AbsentParent/TCC.db", "System/absent.db"] {
+            let report = scan(path, system.path)
+            #expect(report.userDatabaseError == nil && report.systemDatabaseError == nil)
+            #expect(report.entries.count == 1 && report.entries.first?.scope == .system)
+        }
+        try FileManager.default.createSymbolicLink(at: fixture.url("db-link"), withDestinationURL: system)
+        try FileManager.default.createSymbolicLink(at: fixture.url("dir-link"), withDestinationURL: system.deletingLastPathComponent())
+        for path in ["db-link", "dir-link/TCC.db"] {
+            let report = scan(path, system.path)
+            #expect(report.userDatabaseError != nil && report.systemDatabaseError == nil)
+            #expect(report.entries.count == 1 && report.entries.first?.scope == .system)
+        }
+        #expect(scan("System/TCC.db", fixture.url("MissingSystem/TCC.db").path).systemDatabaseError != nil)
+    }
+
     @Test func requiresFullDiskAccessWithoutTouchingDatabases() throws {
         let fixture = try M7Fixture()
         let userDB = try fixture.createSQLiteDB(

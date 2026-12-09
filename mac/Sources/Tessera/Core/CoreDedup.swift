@@ -34,6 +34,8 @@ struct CoreDedupProgress: Equatable, Sendable {
 }
 
 struct CoreDedupEntry: Sendable {
+  var sharedBlocks = false
+  var reclaimableBytes: UInt64 { sharedBlocks ? 0 : allocSize }
   let path: String
   let nodeID: UInt32
   let device, inode, logicalSize, allocSize: UInt64
@@ -58,17 +60,19 @@ struct CoreDedupReport: Sendable {
     summary = CoreDedupProgress(progress)
     var groups: [CoreDedupGroup] = []
     for i in 0..<ts_dedup_report_group_count(handle) {
+      guard !Task.isCancelled else { return nil }
       var raw = TsDedupGroup()
       guard ts_dedup_report_group(handle, i, &raw), raw.entry_count >= 2,
         (0..<raw.entry_count).contains(raw.recommended_keep_index)
       else { return nil }
       var entries: [CoreDedupEntry] = []
       for j in 0..<raw.entry_count {
+        guard !Task.isCancelled else { return nil }
         var e = TsDedupEntry()
         guard ts_dedup_report_entry(handle, i, j, &e), let path = e.path.string else { return nil }
         entries.append(
           .init(
-            path: path, nodeID: e.node_id, device: e.dev, inode: e.ino,
+            sharedBlocks: e.shared_blocks, path: path, nodeID: e.node_id, device: e.dev, inode: e.ino,
             logicalSize: e.logical_size, allocSize: e.alloc_size, mtimeSeconds: e.mtime_sec,
             mtimeNanoseconds: e.mtime_nsec))
       }
@@ -82,10 +86,13 @@ struct CoreDedupReport: Sendable {
   }
 
   func validated(context: TrashService.ValidationContext) -> DedupAuditReport {
-    let validated = groups.compactMap { group -> DedupAuditReport.Group? in
+    var validated: [DedupAuditReport.Group] = []
+    for group in groups {
+      guard !Task.isCancelled else { break }
       var entries: [DedupAuditReport.Entry] = []
       var keepIndex = 0  // Core orders entries by Smart Keep, including its remaining alternatives.
       for (i, e) in group.entries.enumerated() {
+        guard !Task.isCancelled else { return DedupAuditReport(groups: []) }
         guard let id = TrashService.validate(e.path, context: context),
           UInt64(UInt32(bitPattern: id.device)) == e.device, id.inode == e.inode,
           let st = LibraryScanPaths.metadata(e.path), st.st_mode & S_IFMT == S_IFREG,
@@ -95,14 +102,14 @@ struct CoreDedupReport: Sendable {
         if i == group.recommendedKeepIndex { keepIndex = entries.count }
         entries.append(.init(file: e, identity: id))
       }
-      guard entries.count >= 2 else { return nil }
+      guard entries.count >= 2 else { continue }
       let bytes = entries.enumerated().filter { $0.offset != keepIndex }.reduce(UInt64(0)) {
-        let (total, overflow) = $0.addingReportingOverflow($1.element.file.allocSize)
+        let (total, overflow) = $0.addingReportingOverflow($1.element.file.reclaimableBytes)
         return overflow ? .max : total
       }
-      return .init(
+      validated.append(.init(
         digest: group.digest, entries: entries, recommendedKeepIndex: keepIndex,
-        reclaimableBytes: bytes)
+        reclaimableBytes: bytes))
     }
     return DedupAuditReport(groups: validated)
   }
@@ -148,6 +155,15 @@ final class CoreDedupSession: @unchecked Sendable {
   }
 
   deinit { ts_dedup_free(handle) }
+
+  nonisolated static func verifyDigest(path: String, identity: FileIdentity, logicalSize: UInt64,
+    mtimeSeconds: Int64, mtimeNanoseconds: UInt32, digest: Data) -> Bool {
+    guard digest.count == 32, !path.utf8.contains(0) else { return false }
+    return digest.withUnsafeBytes { bytes in
+      ts_dedup_verify_digest(path, UInt64(UInt32(bitPattern: identity.device)), identity.inode,
+        logicalSize, mtimeSeconds, mtimeNanoseconds, bytes.bindMemory(to: UInt8.self).baseAddress)
+    }
+  }
 
   func cancel() { withExtendedLifetime(self) { ts_dedup_cancel(handle) } }
 

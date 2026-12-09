@@ -15,7 +15,7 @@ final class CoreWatcher {
         case error
     }
 
-    private let handle: OpaquePointer
+    fileprivate let handle: OpaquePointer
     private let owner: pthread_t
 
     /// Starts replay from a complete tree. Match the original scan's
@@ -57,7 +57,10 @@ final class CoreWatchThread: @unchecked Sendable {
     /// dropping the last reference to the wrapper still stops the loop).
     private final class StopSignal: @unchecked Sendable {
         let condition = NSCondition()
+        var initialTree: CoreTree?  // consumed once on the owning thread
+        var activeHandle: OpaquePointer?  // guarded by condition, cleared before owner frees it
         var cancelled = false  // guarded by `condition`
+        var paused = false  // guarded by `condition`
         var flushNow = false  // guarded by `condition`
     }
 
@@ -70,29 +73,47 @@ final class CoreWatchThread: @unchecked Sendable {
     init(
         tree: CoreTree,
         usePrivateSize: Bool = false,
-        interval: TimeInterval = 1.5,
-        onUpdate: @escaping @Sendable (CoreTree) -> Void
+        interval: TimeInterval = 6.0,
+        onUpdate: @escaping @Sendable (CoreWatcher.RefreshResult, _ explicit: Bool) -> Void
     ) {
         let signal = StopSignal()
+        signal.initialTree = tree
         self.signal = signal
         let thread = Thread {
             // The watcher keeps its own newest snapshot after each update.
-            guard let watcher = CoreWatcher(tree: tree, usePrivateSize: usePrivateSize) else { return }
+            let watcher = signal.initialTree.flatMap { CoreWatcher(tree: $0, usePrivateSize: usePrivateSize) }
+            signal.initialTree = nil
+            guard let watcher else {
+                onUpdate(.error, false)
+                return
+            }
+            signal.condition.lock()
+            signal.activeHandle = watcher.handle
+            signal.condition.unlock()
             while true {
                 signal.condition.lock()
-                if !signal.cancelled && !signal.flushNow {
-                    _ = signal.condition.wait(until: Date(timeIntervalSinceNow: interval))
+                var deadline = Date(timeIntervalSinceNow: interval)
+                while !signal.cancelled && !signal.flushNow {
+                    if signal.paused {
+                        signal.condition.wait()
+                        deadline = Date(timeIntervalSinceNow: interval)
+                    } else if !signal.condition.wait(until: deadline) && !signal.paused {
+                        break
+                    }
                 }
                 let stop = signal.cancelled
                 let flush = signal.flushNow
                 signal.flushNow = false
                 signal.condition.unlock()
                 if stop { break }
-                if case .updated(let next) = watcher.refresh(flush: flush) {
-                    onUpdate(next)
-                }
+                let result = watcher.refresh(flush: flush)
+                if case .updated = result { onUpdate(result, flush) }
+                else if flush { onUpdate(result, true) }
             }
             // Freed here, on the owning thread.
+            signal.condition.lock()
+            signal.activeHandle = nil
+            signal.condition.unlock()
             withExtendedLifetime(watcher) {}
         }
         thread.name = "com.b1mango.tessera.watch"
@@ -102,6 +123,14 @@ final class CoreWatchThread: @unchecked Sendable {
 
     func start() {
         thread.start()
+    }
+
+    func setPaused(_ paused: Bool) {
+        signal.condition.lock()
+        defer { signal.condition.unlock() }
+        guard signal.paused != paused else { return }
+        signal.paused = paused
+        signal.condition.signal()
     }
 
     /// Wakes the watcher immediately and flushes pending FSEvents (e.g. after a deletion).
@@ -116,6 +145,7 @@ final class CoreWatchThread: @unchecked Sendable {
     func cancel() {
         signal.condition.lock()
         signal.cancelled = true
+        if let handle = signal.activeHandle { ts_watch_cancel(handle) }
         signal.condition.signal()
         signal.condition.unlock()
     }

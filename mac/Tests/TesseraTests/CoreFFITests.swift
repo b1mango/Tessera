@@ -221,6 +221,43 @@ struct CoreFFITests {
         #expect(tree.search(query: "report", limit: 1).count == 1)
     }
 
+    @Test func pausedWatcherAcceptsOneExplicitFlushAndResumesPassiveReplay() async throws {
+        let temp = try TemporaryTree()
+        try temp.file("seed", bytes: 1)
+        let tree = try await scan(temp.url.path)
+        final class Updates: @unchecked Sendable {
+            private let lock = NSLock()
+            private var seen: Set<Bool> = []
+            func record(explicit: Bool) { lock.withLock { _ = seen.insert(explicit) } }
+            func contains(explicit: Bool) -> Bool { lock.withLock { seen.contains(explicit) } }
+            func awaitUpdate(explicit: Bool) async -> Bool {
+                let deadline = ContinuousClock.now + .seconds(5)
+                while !contains(explicit: explicit), ContinuousClock.now < deadline {
+                    try? await Task.sleep(for: .milliseconds(20))
+                }
+                return contains(explicit: explicit)
+            }
+        }
+        let updates = Updates()
+        let watcher = CoreWatchThread(tree: tree, interval: 0.05) { result, flush in
+            if flush { updates.record(explicit: true) }
+            else if case .updated = result { updates.record(explicit: false) }
+        }
+        watcher.setPaused(true)
+        watcher.start()
+        defer { watcher.cancel() }
+        try temp.file("first", bytes: 1)
+        try await Task.sleep(for: .seconds(1))
+        #expect(!updates.contains(explicit: false))
+        watcher.triggerRefresh()
+        #expect(await updates.awaitUpdate(explicit: true))
+        try temp.file("second", bytes: 1)
+        try await Task.sleep(for: .seconds(1))
+        #expect(!updates.contains(explicit: false))
+        watcher.setPaused(false)
+        #expect(await updates.awaitUpdate(explicit: false))
+    }
+
     @Test func watcherRefreshesOnItsOwnThread() async throws {
         let temp = try TemporaryTree()
         try temp.file("seed.txt", bytes: 1_000)

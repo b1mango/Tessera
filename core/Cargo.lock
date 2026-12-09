@@ -421,6 +421,7 @@ dependencies = [
  "libc",
  "memchr",
  "rayon",
+ "rustix",
  "serde",
  "tempfile",
  "thiserror",

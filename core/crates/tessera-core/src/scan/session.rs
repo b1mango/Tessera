@@ -109,36 +109,47 @@ pub(super) fn during_scan(shared: &Shared, output: &Mutex<Output>, traverse: imp
         let (done, interval) = mpsc::channel::<()>();
         scope.spawn(move || {
             let mut last_count = 0;
+            let mut published = None::<std::time::Instant>;
+            let mut cost = Duration::ZERO;
             while interval.recv_timeout(INTERVAL) == Err(mpsc::RecvTimeoutError::Timeout)
                 && !shared.is_cancelled()
             {
-                let (mut tree, files, dirs, alloc_bytes) = {
+                let started;
+                let mut tree = {
                     let output = lock(output);
                     let count = output.tree.node_count();
-                    if count == last_count || output.error.is_some() {
+                    {
+                        let mut p = lock(&shared.progress);
+                        p.files = output.stats.files;
+                        p.dirs = output.stats.dirs;
+                        p.alloc_bytes = output.stats.alloc_bytes;
+                    }
+                    let floor = if count > 200_000 {
+                        Duration::from_millis(1500)
+                    } else {
+                        Duration::from_millis(250)
+                    };
+                    if count == last_count
+                        || count > 500_000
+                        || output.error.is_some()
+                        || published.is_some_and(|p| p.elapsed() < floor.max(cost * 4))
+                    {
                         continue;
                     }
                     last_count = count;
-                    (
-                        output.tree.clone(),
-                        output.stats.files,
-                        output.stats.dirs,
-                        output.stats.alloc_bytes,
-                    )
+                    started = std::time::Instant::now();
+                    output.tree.clone()
                 };
                 tree.incomplete = true;
                 tree.metadata.event_id = 0;
-                tree.finish();
+                if !tree.finish_while(|| !shared.is_cancelled()) {
+                    break;
+                }
                 let mut progress = lock(&shared.progress);
-                *progress = ScanProgress {
-                    state: ScanState::Running,
-                    generation: progress.generation + 1,
-                    files,
-                    dirs,
-                    alloc_bytes,
-                    snapshot: Some(Arc::new(tree)),
-                    error: None,
-                };
+                progress.generation += 1;
+                progress.snapshot = Some(Arc::new(tree));
+                cost = started.elapsed();
+                published = Some(std::time::Instant::now());
             }
         });
         traverse();

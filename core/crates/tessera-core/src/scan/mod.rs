@@ -10,6 +10,8 @@ mod macos;
 #[cfg(target_os = "macos")]
 use macos as platform;
 
+#[cfg(target_os = "macos")]
+pub(crate) use macos::SF_DATALESS;
 pub(crate) use platform::{
     configure_background_thread, disable_file_cache, files_share_all_physical_extents,
     first_physical_offset, inspect_regular_file, open_regular, opened_identity,
@@ -19,6 +21,7 @@ pub(crate) use platform::{
 pub(crate) struct FileIdentityInfo {
     pub dev: u64,
     pub ino: u64,
+    pub nlink: u64,
     pub logical_size: u64,
     pub alloc_size: u64,
     pub modified: std::time::SystemTime,
@@ -37,6 +40,7 @@ fn unix_identity(meta: &std::fs::Metadata) -> io::Result<Option<FileIdentityInfo
     Ok(Some(FileIdentityInfo {
         dev: meta.dev(),
         ino: meta.ino(),
+        nlink: meta.nlink(),
         logical_size: meta.len(),
         alloc_size: meta.blocks().saturating_mul(512),
         modified: meta.modified()?,
@@ -441,12 +445,29 @@ fn scan_inner(
     options: ScanOptions,
     session: Option<&session::Shared>,
 ) -> Result<ScanResult, ScanError> {
+    scan_with_cancel(path, options, session.map(|s| &s.cancelled), session)
+}
+
+pub(crate) fn scan_cancellable(
+    path: &Path,
+    options: ScanOptions,
+    cancelled: &AtomicBool,
+) -> Result<ScanResult, ScanError> {
+    scan_with_cancel(path, options, Some(cancelled), None)
+}
+
+fn scan_with_cancel(
+    path: &Path,
+    options: ScanOptions,
+    cancelled: Option<&AtomicBool>,
+    session: Option<&session::Shared>,
+) -> Result<ScanResult, ScanError> {
     let start = Instant::now();
     if options.threads == Some(0) {
         return Err(ScanError::InvalidThreadCount);
     }
     let path = fs::canonicalize(path).map_err(|err| ScanError::at(path, err))?;
-    if session.is_some_and(session::Shared::is_cancelled) {
+    if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(ScanError::Cancelled);
     }
     let snapshot_meta = crate::cache::SnapshotMetadata {
@@ -491,7 +512,7 @@ fn scan_inner(
             platform,
             hardlinks: Hardlinks::default(),
             output: Mutex::new(output),
-            cancelled: session.map(|s| &s.cancelled),
+            cancelled,
         };
         let pool = ThreadPoolBuilder::new()
             .num_threads(options.threads.unwrap_or_else(default_threads))
@@ -521,7 +542,7 @@ fn scan_inner(
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
-    if session.is_some_and(session::Shared::is_cancelled) {
+    if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(ScanError::Cancelled);
     }
     if let Some(error) = output.error {
@@ -532,7 +553,9 @@ fn scan_inner(
         mut stats,
         ..
     } = output;
-    tree.finish();
+    if !tree.finish_while(|| !cancelled.is_some_and(|c| c.load(Ordering::Relaxed))) {
+        return Err(ScanError::Cancelled);
+    }
     stats.nodes = tree.nodes.len() as u64;
     stats.alloc_bytes = tree.nodes[0].alloc_size;
     stats.logical_bytes = tree.nodes[0].logical_size;

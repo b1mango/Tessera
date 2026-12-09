@@ -676,9 +676,12 @@
 
 /* 设置窗口 */
 "settings.title" = "设置";
+"settings.menuTitle" = "设置…";
+"settings.navHeader" = "应用设置";
 "settings.tab.rules" = "清理规则";
 "settings.tab.exclusions" = "排除白名单";
-"settings.tab.general" = "通用与缓存";
+"settings.tab.general" = "通用与存储";
+"settings.tab.about" = "关于";
 "settings.rules.section" = "精准清理阈值";
 "settings.rules.buildDormant" = "项目构建产物沉睡保护";
 "settings.rules.largeFileMin" = "大文件体检阈值";
@@ -686,18 +689,29 @@
 "settings.rules.dupMin" = "重复文件最小体积";
 "settings.rules.noDelay" = "不限时间";
 "settings.rules.daysValue" = "%@ 天未修改";
+"settings.rules.resetDefaults" = "恢复默认";
 "settings.rules.footnote" = "调整阈值后会立即基于当前内存树重新计算清理建议，无需重新全盘扫描。系统路径、同步盘与内置安全例外库始终受硬保护。";
 "settings.exclusions.explain" = "加入白名单的文件或文件夹（及其祖先容器）将永远不会出现在清理建议或重复文件清单中。";
 "settings.exclusions.emptyTitle" = "暂无自定义排除项";
-"settings.exclusions.emptyBody" = "可在「清理」列表中右键任意项目选择「永不提示」，或点击右下角手动添加目录。";
+"settings.exclusions.emptyBody" = "可在「清理」列表中右键任意项目选择「永不提示」，或点击右上角手动添加目录。";
 "settings.exclusions.add" = "添加路径…";
 "settings.exclusions.addPrompt" = "加入排除白名单";
 "settings.exclusions.remove" = "移出白名单";
+"settings.general.includeSystemApps" = "「应用」页包含系统内置应用";
+"settings.general.fda" = "完全磁盘访问权限";
 "settings.storage.section" = "缓存与审计日志";
 "settings.storage.cacheSize" = "扫描快照缓存";
 "settings.storage.clearCache" = "清除缓存";
 "settings.storage.cacheCleared" = "已清除本地扫描缓存，下次扫描将重新生成。";
 "settings.storage.auditLog" = "操作审计日志";
+"settings.about.appName" = "方寸 · Tessera";
+"settings.about.tagline" = "原生 macOS 磁盘空间可视化、精准清理、应用卸载与隐私权限审计";
+"settings.about.repository" = "开源仓库";
+"settings.about.currentVersion" = "当前版本 v%@";
+"settings.about.checkReleases" = "检查更新";
+"settings.about.license" = "开源协议";
+"settings.about.environment" = "运行环境";
+"settings.about.privacyNote" = "零后台常驻、零遥测联网；一切扫描只读，一切清理默认经访达废纸篓并保留「放回原处」。";
 
 /* M11: 外接盘、空目录与 APFS 快照核对 */
 "space.location.externalVolumes" = "外接宗卷";

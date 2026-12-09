@@ -3,6 +3,21 @@ import CTesseraCore
 import Darwin
 import Foundation
 
+struct DirectoryStamp: Sendable, Equatable {
+  let seconds, nanoseconds: Int
+
+  static func capture(_ path: String, identity: FileIdentity) -> Self? {
+    guard identity.isDirectory, let st = LibraryScanPaths.metadata(path),
+      st.st_mode & S_IFMT == S_IFDIR, st.st_dev == identity.device, st.st_ino == identity.inode
+    else { return nil }
+    return Self(seconds: st.st_mtimespec.tv_sec, nanoseconds: st.st_mtimespec.tv_nsec)
+  }
+
+  func matches(_ path: String, identity: FileIdentity) -> Bool {
+    FileIdentity.capture(atPath: path) == identity && Self.capture(path, identity: identity) == self
+  }
+}
+
 struct CleanAuditItem: Sendable, Identifiable {
   var id: String { path }
   let path: String
@@ -10,10 +25,12 @@ struct CleanAuditItem: Sendable, Identifiable {
   let tier: CoreCleanTier
   let ruleID, ruleName, reason, consequence, regenerateHow: String
   let anchorEvidence: String?
+  var minDormantDays: UInt32 = 0
   let dormantDays: UInt32?
   let runningAppName, installedMatchName: String?
   var isRunningApp: Bool { runningAppName != nil }
   var defaultSelected: Bool { tier == .rebuildable && !isRunningApp }
+  var directoryStamp: DirectoryStamp? = nil
   let fileIdentity: FileIdentity
   var trashTarget: TrashTarget {
     .init(
@@ -156,7 +173,7 @@ struct CleanAuditService: Sendable {
     func add(
       _ path: String, bytes: UInt64, tier: CoreCleanTier, id: String, name: String, reason: String,
       consequence: String, regenerate: String, anchor: String? = nil, days: UInt32? = nil,
-      owner: String? = nil, match: String? = nil, expected: FileIdentity? = nil
+      minDays: UInt32 = 0, owner: String? = nil, match: String? = nil, expected: FileIdentity? = nil
     ) {
       guard bytes > 0, !exclusions.intersects(path), paths.canInspect(path, recursively: true)
       else { return }
@@ -164,8 +181,8 @@ struct CleanAuditService: Sendable {
         .init(
           path: path, bytes: bytes, tier: tier, ruleID: id, ruleName: name, reason: reason,
           consequence: consequence, regenerateHow: regenerate, anchorEvidence: anchor,
-          dormantDays: days, runningAppName: owner, installedMatchName: match,
-          fileIdentity: identity)
+          minDormantDays: minDays, dormantDays: days, runningAppName: owner, installedMatchName: match,
+          directoryStamp: DirectoryStamp.capture(path, identity: identity), fileIdentity: identity)
       })
     }
     func owner(_ path: String) -> String? {
@@ -180,7 +197,7 @@ struct CleanAuditService: Sendable {
         path, bytes: item.allocSize, tier: r.tier, id: r.id, name: zh ? r.nameZh : r.nameEn,
         reason: zh ? r.reasonZh : r.reasonEn, consequence: zh ? r.consequenceZh : r.consequenceEn,
         regenerate: zh ? r.regenerateHowZh : r.regenerateHowEn, anchor: item.anchorEvidence,
-        days: item.dormantDays, owner: r.tier == .rebuildable ? owner(path) : nil)
+        days: item.dormantDays, minDays: item.minDormantDays, owner: r.tier == .rebuildable ? owner(path) : nil)
     }
     for o in orphans
     where o.canTrash && o.fileIdentity != nil && ts_clean_supplemental_path_allowed(o.path) {
@@ -201,7 +218,15 @@ struct CleanAuditService: Sendable {
           let meta = LibraryScanPaths.metadata(path), meta.st_flags & UInt32(SF_DATALESS) == 0,
           meta.st_mode & S_IFMT == S_IFREG || ext != "dmg"
         else { continue }
-        let age = max(0, Int64(clock) - Int64(meta.st_mtimespec.tv_sec)) / 86400
+        let latestMtimeSec: Int64
+        if (meta.st_mode & S_IFMT) == S_IFDIR {
+          guard let subtreeMax = Self.latestDirectoryMtimeSeconds(at: path, rootDevice: meta.st_dev)
+          else { continue }
+          latestMtimeSec = subtreeMax
+        } else {
+          latestMtimeSec = Int64(meta.st_mtimespec.tv_sec)
+        }
+        let age = max(0, Int64(clock) - latestMtimeSec) / 86400
         guard age >= prefs.downloadInstallerMinDays else { continue }
         let stem = url.deletingPathExtension().lastPathComponent.lowercased()
         let match = installed.first { app in
@@ -216,7 +241,7 @@ struct CleanAuditService: Sendable {
           reason: zh ? "下载目录顶层的陈旧安装包。" : "An older installer at the top of Downloads.",
           consequence: zh ? "将失去此安装包的本地副本。" : "Removes the local installer copy.",
           regenerate: zh ? "从发行方重新下载。" : "Download it again from the publisher.",
-          days: UInt32(clamping: age), match: match)
+          days: UInt32(clamping: age), minDays: UInt32(clamping: prefs.downloadInstallerMinDays), match: match)
       }
     }
     for f in plan.largeFiles {
@@ -257,6 +282,34 @@ struct CleanAuditService: Sendable {
       l1: items.filter { $0.tier == .rebuildable }, l2: items.filter { $0.tier == .confirm },
       summary: plan.summary,
       trash: summary)
+  }
+
+  /// Computes the latest modification time across a bundle directory (e.g. a `.pkg`
+  /// directory in Downloads) so scan eligibility matches execution-time dormancy checks.
+  private static func latestDirectoryMtimeSeconds(at path: String, rootDevice: dev_t) -> Int64? {
+    path.withCString { pointer in
+      var argv: [UnsafeMutablePointer<CChar>?] = [UnsafeMutablePointer(mutating: pointer), nil]
+      guard let walk = fts_open(&argv, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else {
+        return nil
+      }
+      defer { fts_close(walk) }
+      var latest: Int64 = 0
+      var entries = 0
+      while true {
+        errno = 0
+        guard let entry = fts_read(walk) else { return errno == 0 ? latest : nil }
+        let e = entry.pointee
+        let kind = Int32(e.fts_info)
+        guard !Task.isCancelled, ![FTS_DNR, FTS_ERR, FTS_NS].contains(kind) else { return nil }
+        guard kind != FTS_DP, let st = e.fts_statp?.pointee else { continue }
+        guard st.st_dev == rootDevice, (st.st_flags & UInt32(SF_DATALESS)) == 0,
+          Int(e.fts_level) <= 128
+        else { return nil }
+        entries += 1
+        guard entries <= 250_000 else { return nil }
+        latest = max(latest, Int64(st.st_mtimespec.tv_sec))
+      }
+    }
   }
 
   /// Checks whether any currently running application owns the cache path.

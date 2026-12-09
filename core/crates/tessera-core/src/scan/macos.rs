@@ -22,7 +22,7 @@ use std::collections::HashSet;
 const ATTR_CMN_ERROR: u32 = 0x20000000;
 const ATTR_CMNEXT_CLONE_REFCNT: u32 = 0x00001000;
 
-pub(super) const SF_DATALESS: u32 = 0x40000000;
+pub(crate) const SF_DATALESS: u32 = 0x40000000;
 const DATA_MOUNT: &str = "/System/Volumes/Data";
 const BUFFER_SIZE: usize = 64 * 1024;
 

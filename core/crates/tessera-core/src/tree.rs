@@ -482,9 +482,19 @@ impl Tree {
     }
 
     pub(crate) fn finish(&mut self) {
+        self.finish_while(|| true);
+    }
+
+    pub(crate) fn finish_while(&mut self, continuing: impl Fn() -> bool) -> bool {
+        self.nodes.shrink_to_fit();
+        self.names.shrink_to_fit();
         // Parents precede their children even when workers append batches concurrently.
         let mut children = Vec::new();
+        let mut merged = Vec::new();
         for id in (0..self.nodes.len()).rev() {
+            if !continuing() {
+                return false;
+            }
             let node = self.nodes[id];
             if node.parent != NONE {
                 let parent = &mut self.nodes[node.parent as usize];
@@ -498,23 +508,62 @@ impl Tree {
                 continue;
             }
             children.clear();
-            children.extend(
-                self.children(id as u32)
-                    .map(|(id, node)| (Reverse(node.alloc_size), id)),
-            );
-            children.sort_unstable_by(|a, b| {
+            for (child, node) in self.children(id as u32) {
+                if !continuing() {
+                    return false;
+                }
+                children.push((Reverse(node.alloc_size), child));
+            }
+            let compare = |a: &(Reverse<u64>, u32), b: &(Reverse<u64>, u32)| {
                 a.0.cmp(&b.0)
                     .then_with(|| self.name(a.1).cmp(&self.name(b.1)))
                     .then_with(|| a.1.cmp(&b.1))
-            });
+            };
+            // Bound each non-interruptible sort. Merge sorted runs with cancellation
+            // checkpoints even for a single directory with millions of children.
+            const RUN: usize = 1024;
+            for run in children.chunks_mut(RUN) {
+                if !continuing() {
+                    return false;
+                }
+                run.sort_unstable_by(compare);
+            }
+            let mut width = RUN;
+            while width < children.len() {
+                merged.clear();
+                for pair in children.chunks(width * 2) {
+                    let (left, right) = pair.split_at(width.min(pair.len()));
+                    let (mut i, mut j) = (0, 0);
+                    while i < left.len() || j < right.len() {
+                        if !continuing() {
+                            return false;
+                        }
+                        if j == right.len()
+                            || (i < left.len() && compare(&left[i], &right[j]).is_le())
+                        {
+                            merged.push(left[i]);
+                            i += 1;
+                        } else {
+                            merged.push(right[j]);
+                            j += 1;
+                        }
+                    }
+                }
+                std::mem::swap(&mut children, &mut merged);
+                width *= 2;
+            }
             self.nodes[id].first_child = children[0].1;
             for pair in children.windows(2) {
+                if !continuing() {
+                    return false;
+                }
                 self.nodes[pair[0].1 as usize].next_sibling = pair[1].1;
             }
             if let Some(&(_, last)) = children.last() {
                 self.nodes[last as usize].next_sibling = NONE;
             }
         }
+        continuing()
     }
 }
 
@@ -586,6 +635,30 @@ impl TreeBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_directory_finish_cancels_during_merge() -> io::Result<()> {
+        let mut tree = Tree::default();
+        tree.push_node(
+            "root",
+            Node::leaf(NodeKind::Directory, Classification::DEFAULT),
+            NONE,
+        )?;
+        for id in 0..4096 {
+            tree.push_node(
+                &id.to_string(),
+                Node::leaf(NodeKind::File, Classification::DEFAULT),
+                0,
+            )?;
+        }
+        let polls = std::cell::Cell::new(0);
+        // Pass all node visits, child collection and local sorts, then cancel.
+        assert!(!tree.finish_while(|| {
+            polls.set(polls.get() + 1);
+            polls.get() < 8300
+        }));
+        Ok(())
+    }
 
     #[test]
     fn search_matches_all_tokens_in_the_name() {

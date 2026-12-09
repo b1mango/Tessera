@@ -15,6 +15,7 @@ enum TrashRejection: Error, Equatable, Sendable {
     case identityChanged
     case unverifiedIdentity
     case crossesMountPoint
+    case reviewRejected(String)
     case stagingCleanupFailed(String, String)
 
     var message: String {
@@ -30,6 +31,7 @@ enum TrashRejection: Error, Equatable, Sendable {
         case .identityChanged: L10n.string("trash.reject.identityChanged")
         case .unverifiedIdentity: L10n.string("trash.reject.unverifiedIdentity")
         case .crossesMountPoint: L10n.string("trash.reject.crossesMountPoint")
+        case .reviewRejected(let message): message
         case .stagingCleanupFailed(let stagedPath, let detail):
             L10n.format("trash.error.stagingIncomplete", stagedPath, detail)
         }
@@ -236,6 +238,9 @@ struct OperationLog: Sendable {
 /// are asked to quit gracefully, and every outcome is logged immediately.
 @MainActor
 struct TrashService {
+    enum PreExecutePhase { case intentPreflight, beforeExecute }
+    typealias PreExecuteCheck = @MainActor (TrashTarget, PreExecutePhase) async -> String?
+    typealias PostStageCheck = @Sendable (TrashTarget, URL) -> String?
     typealias Recycler = @MainActor (URL) async throws -> Void
     typealias BatchRecycler = @MainActor ([URL]) async throws -> Void
     typealias Remover = @MainActor (URL, FileIdentity) async throws -> Void
@@ -357,8 +362,18 @@ struct TrashService {
     static func removeItemPermanentlyVerified(
         _ url: URL,
         expected: FileIdentity,
-        expectedVersion: FileContentVersion?
+        expectedVersion: FileContentVersion?,
+        postStageVerify: (@Sendable (URL) -> String?)? = nil
     ) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            try removePinnedItem(url, expected: expected, expectedVersion: expectedVersion, postStageVerify: postStageVerify)
+        }.value
+    }
+
+    private nonisolated static func removePinnedItem(
+        _ url: URL, expected: FileIdentity, expectedVersion: FileContentVersion?,
+        postStageVerify: (@Sendable (URL) -> String?)?
+    ) throws {
         let standardized = url.standardized.path
         let parentURL = URL(fileURLWithPath: standardized).deletingLastPathComponent()
         let parentPath = parentURL.standardized.path
@@ -410,6 +425,19 @@ struct TrashService {
             return TrashRejection.stagingCleanupFailed(stagedFullPath, describeError(cause))
         }
 
+        func verifyStaged() throws {
+            guard let postStageVerify else { return }
+            // Bind pathname-based validators to the pinned parent and staged inode.
+            let stagedURL = URL(fileURLWithPath: stagedFullPath)
+            guard FileIdentity.capture(atPath: stagedFullPath) == expected else {
+                throw TrashRejection.identityChanged
+            }
+            if let rejection = postStageVerify(stagedURL) { throw TrashRejection.reviewRejected(rejection) }
+            guard FileIdentity.capture(atPath: stagedFullPath) == expected else {
+                throw TrashRejection.identityChanged
+            }
+        }
+
         if !isDir {
             var stagedStat = stat()
             guard fstatat(parentFD, stagingName, &stagedStat, AT_SYMLINK_NOFOLLOW) == 0,
@@ -429,6 +457,7 @@ struct TrashService {
                     throw rollbackOrReport(TrashRejection.identityChanged)
                 }
             }
+            do { try verifyStaged() } catch { throw rollbackOrReport(error) }
             if unlinkat(parentFD, stagingName, 0) != 0 {
                 let err = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 throw rollbackOrReport(err)
@@ -461,6 +490,7 @@ struct TrashService {
         // nested subdirectory crosses onto another mounted volume or cannot be read.
         do {
             try verifySameFilesystem(dirFD: stagedFD, expectedDevice: expected.device)
+            try verifyStaged()
         } catch {
             close(stagedFD)
             stagedFD = -1
@@ -481,7 +511,7 @@ struct TrashService {
     }
 
     /// Read-only preflight verifying no descendant directory crosses onto another volume.
-    private static func verifySameFilesystem(dirFD: Int32, expectedDevice: dev_t) throws {
+    private nonisolated static func verifySameFilesystem(dirFD: Int32, expectedDevice: dev_t) throws {
         let dupFD = dup(dirFD)
         guard dupFD >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         guard let dir = fdopendir(dupFD) else {
@@ -533,7 +563,7 @@ struct TrashService {
 
     /// Recursively removes contents of an already-opened, device-verified directory FD.
     /// Does not close `dirFD` (caller closes it).
-    private static func removeDirectoryContents(dirFD: Int32, expectedDevice: dev_t) throws {
+    private nonisolated static func removeDirectoryContents(dirFD: Int32, expectedDevice: dev_t) throws {
         let dupFD = dup(dirFD)
         guard dupFD >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         guard let dir = fdopendir(dupFD) else {
@@ -1028,7 +1058,7 @@ struct TrashService {
         requireIdentity: Bool = false,
         forceStopRunning: Bool = false,
         shouldContinue: (@MainActor () -> Bool)? = nil,
-        preExecuteCheck: (@MainActor (TrashTarget) -> String?)? = nil
+        preExecuteCheck: PreExecuteCheck? = nil
     ) async -> TrashBatchReport {
         await execute(
             targets, action: "trash.item", permanent: false, requireIdentity: requireIdentity,
@@ -1042,11 +1072,12 @@ struct TrashService {
         _ targets: [TrashTarget],
         forceStopRunning: Bool = false,
         shouldContinue: (@MainActor () -> Bool)? = nil,
-        preExecuteCheck: (@MainActor (TrashTarget) -> String?)? = nil
+        preExecuteCheck: PreExecuteCheck? = nil,
+        postStageCheck: PostStageCheck? = nil
     ) async -> TrashBatchReport {
         await execute(
             targets, action: "delete.permanent", permanent: true, requireIdentity: true,
-            forceStopRunning: forceStopRunning, shouldContinue: shouldContinue, preExecuteCheck: preExecuteCheck)
+            forceStopRunning: forceStopRunning, shouldContinue: shouldContinue, preExecuteCheck: preExecuteCheck, postStageCheck: postStageCheck)
     }
 
     private func execute(
@@ -1056,7 +1087,8 @@ struct TrashService {
         requireIdentity: Bool,
         forceStopRunning: Bool,
         shouldContinue: (@MainActor () -> Bool)? = nil,
-        preExecuteCheck: (@MainActor (TrashTarget) -> String?)? = nil
+        preExecuteCheck: PreExecuteCheck? = nil,
+        postStageCheck: PostStageCheck? = nil
     ) async -> TrashBatchReport {
         struct Pending {
             let index: Int
@@ -1209,7 +1241,7 @@ struct TrashService {
                 continue
             }
 
-            if let rejectionMessage = preExecuteCheck?(target) {
+            if let rejectionMessage = await preExecuteCheck?(target, .intentPreflight) {
                 outcomes[index].error = rejectionMessage
                 do {
                     try writeLog(
@@ -1398,7 +1430,7 @@ struct TrashService {
                     } catch { recordAuditError(error) }
                     continue
                 }
-                if let rejectionMessage = preExecuteCheck?(item.target) {
+                if let rejectionMessage = await preExecuteCheck?(item.target, .beforeExecute) {
                     outcomes[item.index].error = rejectionMessage
                     do {
                         try writeLog(
@@ -1409,10 +1441,16 @@ struct TrashService {
                 }
                 do {
                     if permanent {
-                        if usesDefaultPermanentRemover, let expectedVersion = item.target.expectedVersion {
+                        let target = item.target
+                        if usesDefaultPermanentRemover {
                             try await Self.removeItemPermanentlyVerified(
-                                item.target.url, expected: item.verifiedIdentity, expectedVersion: expectedVersion)
+                                target.url, expected: item.verifiedIdentity, expectedVersion: target.expectedVersion,
+                                postStageVerify: { staged in postStageCheck?(target, staged) })
                         } else {
+                            // Injected removers do not stage. Apply the same gate before dispatch.
+                            if let rejection = postStageCheck?(target, target.url) {
+                                throw TrashRejection.reviewRejected(rejection)
+                            }
                             try await removePermanently(item.target.url, item.verifiedIdentity)
                         }
                     } else {
@@ -1475,7 +1513,7 @@ struct TrashService {
                         } catch { recordAuditError(error) }
                         continue
                     }
-                    if let rejectionMessage = preExecuteCheck(item.target) {
+                    if let rejectionMessage = await preExecuteCheck(item.target, .beforeExecute) {
                         outcomes[item.index].error = rejectionMessage
                         do {
                             try writeLog(

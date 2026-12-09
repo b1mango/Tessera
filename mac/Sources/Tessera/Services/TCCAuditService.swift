@@ -160,6 +160,8 @@ struct TCCAuditService: Sendable {
             guard !Task.isCancelled else { return empty }
             do {
                 rows += try Self.readDatabase(at: path).map { (scope, $0) }
+            } catch DatabaseError.notFound where scope == .user {
+                continue
             } catch {
                 if Task.isCancelled { return empty }
                 let message = error.localizedDescription
@@ -636,11 +638,11 @@ struct TCCAuditService: Sendable {
     }
 
     private enum DatabaseError: LocalizedError {
-        case invalidFile, unsupportedSchema, concurrentModification, sqlite(Int32)
+        case notFound, invalidFile, unsupportedSchema, concurrentModification, sqlite(Int32)
 
         var errorDescription: String? {
             switch self {
-            case .invalidFile: L10n.string("tcc.error.databaseFile")
+            case .notFound, .invalidFile: L10n.string("tcc.error.databaseFile")
             case .unsupportedSchema: L10n.string("tcc.error.databaseSchema")
             case .concurrentModification: L10n.string("tcc.error.databaseBusy")
             case .sqlite(let code): L10n.format("tcc.error.databaseRead", Int(code))
@@ -696,8 +698,12 @@ struct TCCAuditService: Sendable {
         guard dirFD >= 0 else { throw DatabaseError.invalidFile }
         for component in components.dropLast() {
             let nextFD = openat(dirFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard nextFD >= 0 else {
+                let error: DatabaseError = errno == ENOENT ? .notFound : .invalidFile
+                close(dirFD)
+                throw error
+            }
             close(dirFD)
-            guard nextFD >= 0 else { throw DatabaseError.invalidFile }
             dirFD = nextFD
         }
         return (dirFD, fileName)
@@ -724,7 +730,7 @@ struct TCCAuditService: Sendable {
         maxBytes: Int = maxSnapshotBytes
     ) throws -> (bytes: [UInt8], before: FileFingerprint, after: FileFingerprint) {
         let fd = openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { throw DatabaseError.invalidFile }
+        guard fd >= 0 else { throw errno == ENOENT ? DatabaseError.notFound : DatabaseError.invalidFile }
         defer { close(fd) }
         var beforeStat = stat()
         guard fstat(fd, &beforeStat) == 0, (beforeStat.st_mode & S_IFMT) == S_IFREG else {
@@ -770,6 +776,7 @@ struct TCCAuditService: Sendable {
 
         var capturedDB: [UInt8] = []
         var capturedWAL: [UInt8]?
+        var observedMainDB = false
         var stable = false
 
         for _ in 0..<3 {
@@ -785,7 +792,13 @@ struct TCCAuditService: Sendable {
                 break
             }
 
-            let dbRead = try readRegularFileInMemory(dirFD: dirFD, name: fileName)
+            let dbRead: (bytes: [UInt8], before: FileFingerprint, after: FileFingerprint)
+            do {
+                dbRead = try readRegularFileInMemory(dirFD: dirFD, name: fileName)
+                observedMainDB = true
+            } catch DatabaseError.notFound where observedMainDB {
+                throw DatabaseError.concurrentModification
+            }
             var walRead: (bytes: [UInt8], before: FileFingerprint, after: FileFingerprint)?
             switch statRegularAt(dirFD: dirFD, name: walName) {
             case .invalid:
@@ -795,7 +808,7 @@ struct TCCAuditService: Sendable {
             case .regular:
                 do {
                     walRead = try readRegularFileInMemory(dirFD: dirFD, name: walName)
-                } catch DatabaseError.invalidFile {
+                } catch DatabaseError.notFound {
                     // WAL may have been checkpointed and unlinked mid-copy; retry cleanly if absent.
                     if case .absent = statRegularAt(dirFD: dirFD, name: walName) { continue }
                     throw DatabaseError.invalidFile
@@ -831,7 +844,9 @@ struct TCCAuditService: Sendable {
 
             let dbStable: Bool
             switch statRegularAt(dirFD: dirFD, name: fileName) {
-            case .invalid, .absent:
+            case .absent:
+                continue
+            case .invalid:
                 throw DatabaseError.invalidFile
             case .regular(let postDB):
                 dbStable = (dbRead.before == dbRead.after && postDB == dbRead.before)

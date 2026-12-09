@@ -16,6 +16,7 @@ struct CoreCleanItem: Sendable {
   let nodeID: UInt32
   let ruleIndex: Int
   let allocSize: UInt64
+  let minDormantDays: UInt32
   let dormantDays: UInt32
   let anchorEvidence: String?
 }
@@ -33,6 +34,22 @@ struct CoreCleanPlan: Sendable {
 }
 
 extension CoreTree {
+  static func directoryIsSafe(_ path: String, originalPath: String, identity: FileIdentity,
+    excludedPaths: [String], ruleID: String?, expectedAnchor: String?, minDormantDays: UInt32,
+    nowUnix: UInt32 = UInt32(clamping: Int64(Date().timeIntervalSince1970))
+  ) -> Bool {
+    guard ([path, originalPath, ruleID ?? "", expectedAnchor ?? ""] + excludedPaths)
+      .allSatisfy({ !$0.utf8.contains(0) }) else { return false }
+    let strings = excludedPaths.map { strdup($0) }
+    defer { for string in strings { free(string) } }
+    guard strings.allSatisfy({ $0 != nil }) else { return false }
+    let pointers = strings.map { $0.map { UnsafePointer($0) } }
+    return pointers.withUnsafeBufferPointer {
+      ts_clean_directory_is_safe(path, $0.baseAddress, $0.count, originalPath, ruleID ?? "supplemental",
+        expectedAnchor, minDormantDays, nowUnix, UInt64(UInt32(bitPattern: identity.device)), identity.inode)
+    }
+  }
+
   func computeCleanPlan(
     nowUnix: UInt32 = UInt32(clamping: Int64(Date().timeIntervalSince1970)),
     dormantDaysOverride: UInt32? = nil, largeFileMinBytes: UInt64 = 500 << 20,
@@ -79,7 +96,7 @@ extension CoreTree {
       items.append(
         .init(
           nodeID: raw.node_id, ruleIndex: raw.rule_index, allocSize: raw.alloc_size,
-          dormantDays: raw.dormant_days, anchorEvidence: raw.anchor.string))
+          minDormantDays: raw.min_dormant_days, dormantDays: raw.dormant_days, anchorEvidence: raw.anchor.string))
     }
     var files: [CoreLargeFile] = []
     for i in 0..<ts_clean_plan_large_file_count(plan) {

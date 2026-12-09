@@ -4,6 +4,7 @@ import SwiftUI
 /// «Apps» section: the default main view, a native multi-column inventory.
 struct AppsView: View {
     let model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var apps: AppsModel { model.apps }
 
@@ -11,14 +12,17 @@ struct AppsView: View {
         VStack(spacing: 0) {
             tabBar
             Divider()
-            switch model.maintenance.activeTab {
-            case .installed:
-                installedBody
-            case .orphans:
-                OrphansTabView(model: model)
-            case .startup:
-                StartupItemsTabView(model: model)
+            Group {
+                switch model.maintenance.activeTab {
+                case .installed:
+                    installedBody
+                case .orphans:
+                    OrphansTabView(model: model)
+                case .startup:
+                    StartupItemsTabView(model: model)
+                }
             }
+            .animation(reduceMotion ? nil : TesseraMotion.quick, value: model.maintenance.activeTab)
         }
         .sheet(
             isPresented: Binding(

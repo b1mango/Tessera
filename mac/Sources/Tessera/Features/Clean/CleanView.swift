@@ -1,17 +1,17 @@
 import AppKit
 import SwiftUI
 
-/// Primary «Clean» section: calm visual hierarchy, native grouped containers,
-/// progressive disclosure for large categories, and low-power APFS duplicate scan.
+/// Primary «Clean» section: direct single-page overview without redundant top tabs,
+/// calm visual hierarchy, native grouped containers, progressive disclosure, and
+/// smooth tactile micro-interactions.
 struct CleanView: View {
     let model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var clean: CleanModel { model.clean }
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Divider()
             if clean.phase == .awaitingAccess {
                 accessGate
             } else {
@@ -27,6 +27,8 @@ struct CleanView: View {
                 mainContent
             }
         }
+        .animation(reduceMotion ? nil : TesseraMotion.snappy, value: clean.phase)
+        .animation(reduceMotion ? nil : TesseraMotion.quick, value: clean.isShowingCachedPreview)
         .sheet(
             isPresented: Binding(
                 get: { clean.isPresentingReview },
@@ -35,54 +37,6 @@ struct CleanView: View {
         ) {
             CleanReviewSheet(clean: clean)
         }
-    }
-
-    // MARK: Header
-
-    private var header: some View {
-        HStack(spacing: 12) {
-            Picker(
-                L10n.string("clean.filter.title"),
-                selection: Binding(get: { clean.filter }, set: { clean.filter = $0 })
-            ) {
-                ForEach(CleanSectionFilter.allCases) { item in
-                    Text(item.title).tag(item)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
-            .fixedSize()
-
-            Spacer(minLength: 8)
-
-            Button {
-                clean.chooseFolder()
-            } label: {
-                Label(L10n.string("space.location.choose"), systemImage: "folder")
-            }
-            .buttonStyle(.borderless)
-            .controlSize(.small)
-
-            Button {
-                clean.rescan()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .buttonStyle(.borderless)
-            .disabled(clean.isAnalyzing)
-            .help(L10n.string("clean.action.rescan"))
-
-            Button {
-                SettingsOpener.open()
-            } label: {
-                Image(systemName: "gearshape")
-            }
-            .buttonStyle(.borderless)
-            .help(L10n.string("settings.title"))
-        }
-        .padding(.horizontal, 16)
-        .frame(height: 40)
     }
 
     // MARK: FDA Gate & Banners
@@ -150,7 +104,7 @@ struct CleanView: View {
         .background(Color.orange.opacity(0.07))
     }
 
-    // MARK: Calm Summary Strip (Single Focal Point)
+    // MARK: Calm Summary Strip (Single Focal Point + Lightweight Actions)
 
     private var summaryStrip: some View {
         let protectedCount = clean.report?.summary.skippedActiveCount ?? 0
@@ -164,10 +118,15 @@ struct CleanView: View {
                     Text(Format.bytes(clean.totalCheckedBytes))
                         .font(.system(size: 26, weight: .semibold))
                         .monospacedDigit()
+                        .contentTransition(.numericText())
+                        .animation(reduceMotion ? nil : TesseraMotion.snappy, value: clean.totalCheckedBytes)
+
                     Text(L10n.format("clean.summary.selectedCount", Format.count(clean.totalCheckedCount)))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
+                        .contentTransition(.numericText())
+                        .animation(reduceMotion ? nil : TesseraMotion.snappy, value: clean.totalCheckedCount)
                 }
 
                 if protectedCount > 0 || trashBytes > 0 {
@@ -207,50 +166,73 @@ struct CleanView: View {
 
             Spacer(minLength: 12)
 
-            HStack(spacing: 12) {
-                if hasSafeItems && clean.isPolicyReadyForSelection {
-                    HStack(spacing: 8) {
-                        Button(L10n.string("clean.action.selectSafe")) {
-                            clean.selectSafeDefaults()
-                        }
-                        .buttonStyle(.borderless)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+            VStack(alignment: .trailing, spacing: 6) {
+                HStack(spacing: 8) {
+                    Button {
+                        clean.chooseFolder()
+                    } label: {
+                        Image(systemName: "folder")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(TactileButtonStyle(pressedScale: 0.93))
+                    .help(L10n.string("space.location.choose"))
 
-                        if clean.totalCheckedCount > 0 {
-                            Text("·")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.quaternary)
-                            Button(L10n.string("clean.action.clearSelection")) {
-                                clean.clearAllChecks()
+                    Button {
+                        clean.rescan()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(TactileButtonStyle(pressedScale: 0.93))
+                    .disabled(clean.isAnalyzing)
+                    .help(L10n.string("clean.action.rescan"))
+
+                    Button {
+                        clean.beginReview()
+                    } label: {
+                        Label(L10n.string("clean.action.reviewAndTrash"), systemImage: "trash")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.large)
+                    .disabled(!clean.canExecuteCleanup)
+                }
+
+                if (hasSafeItems && clean.isPolicyReadyForSelection) || clean.totalCheckedCount > 0 {
+                    HStack(spacing: 8) {
+                        if hasSafeItems && clean.isPolicyReadyForSelection {
+                            Button(L10n.string("clean.action.selectSafe")) {
+                                animate { clean.selectSafeDefaults() }
                             }
-                            .buttonStyle(.borderless)
-                            .font(.system(size: 11.5))
+                            .buttonStyle(TactileButtonStyle(pressedScale: 0.96))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        }
+                        if hasSafeItems && clean.isPolicyReadyForSelection && clean.totalCheckedCount > 0 {
+                            Text("·")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.quaternary)
+                        }
+                        if clean.totalCheckedCount > 0 {
+                            Button(L10n.string("clean.action.clearSelection")) {
+                                animate { clean.clearAllChecks() }
+                            }
+                            .buttonStyle(TactileButtonStyle(pressedScale: 0.96))
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                         }
                     }
-                } else if clean.totalCheckedCount > 0 {
-                    Button(L10n.string("clean.action.clearSelection")) {
-                        clean.clearAllChecks()
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
                 }
-
-                Button {
-                    clean.beginReview()
-                } label: {
-                    Label(L10n.string("clean.action.reviewAndTrash"), systemImage: "trash")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .controlSize(.large)
-                .disabled(!clean.canExecuteCleanup)
             }
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 16)
+        .padding(.vertical, 14)
         .background(.bar)
     }
 
@@ -290,28 +272,24 @@ struct CleanView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .ready, .awaitingAccess:
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 24) {
-                    if clean.filter == .all || clean.filter == .safe {
-                        tierSection(
-                            title: L10n.string("clean.tier.safe.title"),
-                            symbol: "checkmark.shield.fill",
-                            tint: .green,
-                            groups: clean.l1Groups,
-                            emptyText: L10n.string("clean.tier.safe.empty")
-                        )
-                    }
-                    if clean.filter == .all || clean.filter == .confirm {
-                        tierSection(
-                            title: L10n.string("clean.tier.confirm.title"),
-                            symbol: "exclamationmark.triangle.fill",
-                            tint: .orange,
-                            groups: clean.l2Groups,
-                            emptyText: L10n.string("clean.tier.confirm.empty")
-                        )
-                    }
-                    if clean.filter == .all || clean.filter == .duplicates {
-                        duplicatesSection
-                    }
+                LazyVStack(alignment: .leading, spacing: 22) {
+                    tierSection(
+                        title: L10n.string("clean.tier.safe.title"),
+                        symbol: "checkmark.shield.fill",
+                        tint: .green,
+                        groups: clean.l1Groups,
+                        emptyText: L10n.string("clean.tier.safe.empty")
+                    )
+
+                    tierSection(
+                        title: L10n.string("clean.tier.confirm.title"),
+                        symbol: "exclamationmark.triangle.fill",
+                        tint: .orange,
+                        groups: clean.l2Groups,
+                        emptyText: L10n.string("clean.tier.confirm.empty")
+                    )
+
+                    duplicatesSection
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 18)
@@ -366,7 +344,7 @@ struct CleanView: View {
                     }
                 }
                 .background(groupedContainerBackground)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(groupedContainerBorder)
             }
         }
@@ -392,20 +370,22 @@ struct CleanView: View {
                     "",
                     isOn: Binding(
                         get: { clean.groupCheckState(group) },
-                        set: { _ in clean.toggleGroup(group) }
+                        set: { _ in animate { clean.toggleGroup(group) } }
                     )
                 )
                 .labelsHidden()
                 .toggleStyle(.checkbox)
 
                 Button {
-                    clean.toggleGroupExpanded(group.id)
+                    animate { clean.toggleGroupExpanded(group.id) }
                 } label: {
                     HStack(spacing: 8) {
-                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        Image(systemName: "chevron.right")
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(.tertiary)
                             .frame(width: 12)
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                            .animation(reduceMotion ? nil : TesseraMotion.snappy, value: expanded)
 
                         Text(group.ruleName)
                             .font(.system(size: 13, weight: .medium))
@@ -427,7 +407,7 @@ struct CleanView: View {
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileButtonStyle(pressedScale: 0.992, pressedOpacity: 0.78))
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -447,7 +427,7 @@ struct CleanView: View {
                     }
                     if remainingCount > 0 {
                         Button {
-                            clean.showMoreItems(for: group.id)
+                            animate { clean.showMoreItems(for: group.id) }
                         } label: {
                             HStack {
                                 Text(L10n.format("clean.group.showMore", Format.count(remainingCount)))
@@ -460,10 +440,11 @@ struct CleanView: View {
                             .padding(.vertical, 8)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactileButtonStyle(pressedScale: 0.99))
                     }
                 }
                 .background(Color.primary.opacity(0.018))
+                .transition(.opacity)
             }
         }
     }
@@ -477,7 +458,7 @@ struct CleanView: View {
                     "",
                     isOn: Binding(
                         get: { clean.isChecked(item.path) },
-                        set: { clean.setChecked(item.path, $0) }
+                        set: { value in animate { clean.setChecked(item.path, value) } }
                     )
                 )
                 .labelsHidden()
@@ -535,10 +516,13 @@ struct CleanView: View {
         .padding(.trailing, 14)
         .padding(.vertical, 7)
         .background(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
+        .animation(reduceMotion ? nil : TesseraMotion.quick, value: isSelected)
         .contentShape(Rectangle())
         .onTapGesture {
-            clean.selection = .audit(path: item.path)
-            model.showsInspector = true
+            animate {
+                clean.selection = .audit(path: item.path)
+                model.showsInspector = true
+            }
         }
         .contextMenu {
             Button(L10n.string("action.quickLook")) { clean.quickLook(path: item.path) }
@@ -564,34 +548,34 @@ struct CleanView: View {
                 switch clean.dedupPhase {
                 case .idle, .cancelled, .failed:
                     Button(L10n.string("clean.dedup.start")) {
-                        clean.startDedupScan()
+                        animate { clean.startDedupScan() }
                     }
                     .controlSize(.small)
                 case .running:
                     Button(L10n.string("action.cancel")) {
-                        clean.cancelDedupScan(resetReport: false)
+                        animate { clean.cancelDedupScan(resetReport: false) }
                     }
                     .controlSize(.small)
                 case .ready:
                     HStack(spacing: 10) {
                         if !(clean.dedupReport?.groups.isEmpty ?? true) {
                             Button(L10n.string("clean.dedup.selectCopies")) {
-                                clean.checkRecommendedDuplicates()
+                                animate { clean.checkRecommendedDuplicates() }
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(TactileButtonStyle(pressedScale: 0.96))
                             .font(.system(size: 11.5))
                             .foregroundStyle(Color.accentColor)
                         }
                         if !clean.checkedDuplicatePaths.isEmpty {
                             Button(L10n.string("clean.dedup.clearCopies")) {
-                                clean.clearDuplicateChecks()
+                                animate { clean.clearDuplicateChecks() }
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(TactileButtonStyle(pressedScale: 0.96))
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                         }
                         Button(L10n.string("clean.dedup.rescan")) {
-                            clean.startDedupScan()
+                            animate { clean.startDedupScan() }
                         }
                         .controlSize(.small)
                     }
@@ -637,14 +621,15 @@ struct CleanView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.red.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                    .background(Color.red.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(Color.red.opacity(0.2))
                     )
 
             case .ready:
-                if clean.filteredDuplicateGroups.isEmpty {
+                let duplicateGroups = clean.filteredDuplicateGroups
+                if duplicateGroups.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(L10n.string("clean.dedup.empty"))
                             .font(.system(size: 12))
@@ -676,7 +661,7 @@ struct CleanView: View {
                                 Text(
                                     L10n.format(
                                         "clean.dedup.summary",
-                                        Format.count(clean.filteredDuplicateGroups.count),
+                                        Format.count(duplicateGroups.count),
                                         Format.bytes(clean.duplicateReclaimableBytes)
                                     )
                                 )
@@ -703,16 +688,16 @@ struct CleanView: View {
                         }
 
                         LazyVStack(spacing: 0) {
-                            ForEach(Array(clean.filteredDuplicateGroups.enumerated()), id: \.element.digest) { idx, group in
+                            ForEach(Array(duplicateGroups.enumerated()), id: \.element.digest) { idx, group in
                                 duplicateGroupSection(group)
-                                if idx < clean.filteredDuplicateGroups.count - 1 {
+                                if idx < duplicateGroups.count - 1 {
                                     Divider()
                                 }
                             }
                         }
                     }
                     .background(groupedContainerBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(groupedContainerBorder)
                 }
             }
@@ -766,6 +751,7 @@ struct CleanView: View {
             if let fraction {
                 ProgressView(value: fraction)
                     .progressViewStyle(.linear)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: fraction)
             } else {
                 ProgressView()
                     .progressViewStyle(.linear)
@@ -842,7 +828,7 @@ struct CleanView: View {
                     "",
                     isOn: Binding(
                         get: { isChecked },
-                        set: { clean.setDuplicateChecked(path, in: group, $0) }
+                        set: { value in animate { clean.setDuplicateChecked(path, in: group, value) } }
                     )
                 )
                 .labelsHidden()
@@ -887,10 +873,13 @@ struct CleanView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 7)
         .background(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
+        .animation(reduceMotion ? nil : TesseraMotion.quick, value: isSelected)
         .contentShape(Rectangle())
         .onTapGesture {
-            clean.selection = .duplicate(groupDigest: group.digest, path: path)
-            model.showsInspector = true
+            animate {
+                clean.selection = .duplicate(groupDigest: group.digest, path: path)
+                model.showsInspector = true
+            }
         }
         .contextMenu {
             Button(L10n.string("action.quickLook")) { clean.quickLook(path: path) }
@@ -904,13 +893,21 @@ struct CleanView: View {
 
     // MARK: Styling & Helpers
 
+    private func animate(_ body: () -> Void) {
+        if reduceMotion {
+            body()
+        } else {
+            withAnimation(TesseraMotion.snappy, body)
+        }
+    }
+
     private var groupedContainerBackground: some View {
-        RoundedRectangle(cornerRadius: 10)
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
             .fill(Color(nsColor: .controlBackgroundColor))
     }
 
     private var groupedContainerBorder: some View {
-        RoundedRectangle(cornerRadius: 10)
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
             .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
     }
 
@@ -919,7 +916,7 @@ struct CleanView: View {
             .font(.system(size: 10, weight: .medium))
             .padding(.horizontal, 5)
             .padding(.vertical, 1)
-            .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 4))
+            .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
             .foregroundStyle(tint)
     }
 

@@ -73,6 +73,7 @@ pub struct DedupProgress {
 }
 #[derive(Debug)]
 pub struct DedupEntry {
+    pub(crate) shared_blocks: bool,
     pub path: PathBuf,
     pub node_id: u32,
     pub(crate) identity: FileIdentityInfo,
@@ -330,6 +331,7 @@ fn independent_files(
                 && identity.alloc_size > 0
             {
                 live.push(DedupEntry {
+                    shared_blocks: identity.nlink > 1,
                     node_id,
                     path,
                     identity,
@@ -371,6 +373,7 @@ fn independent_files(
                     entry.identity.logical_size,
                 ) {
                     Ok(true) => {
+                        reps[index].shared_blocks = true;
                         let mut s = shared.lock();
                         s.progress.ignored_clone_count += 1;
                         s.progress.ignored_clone_bytes = s
@@ -443,6 +446,37 @@ fn digest(entry: &DedupEntry, edges: bool, shared: &Shared) -> Option<blake3::Ha
     (scan::opened_identity(&file).ok()?? == entry.identity
         && scan::inspect_regular_file(&entry.path).ok()?? == entry.identity)
         .then(|| hash.finalize())
+}
+pub(crate) fn verify_digest(
+    path: &Path,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    seconds: i64,
+    nanos: u32,
+    expected: &[u8; 32],
+) -> bool {
+    let Ok(Some(identity)) = scan::inspect_regular_file(path) else {
+        return false;
+    };
+    let timestamp = match identity.modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    if nanos >= 1_000_000_000
+        || (identity.dev, identity.ino, identity.logical_size) != (dev, ino, size)
+        || timestamp != i128::from(seconds) * 1_000_000_000 + i128::from(nanos)
+    {
+        return false;
+    }
+    let entry = DedupEntry {
+        path: path.into(),
+        node_id: 0,
+        identity,
+        shared_blocks: identity.nlink > 1,
+    };
+    digest(&entry, false, &Shared::default())
+        .is_some_and(|hash| hash == blake3::Hash::from_bytes(*expected))
 }
 fn dedup_threads() -> usize {
     thread::available_parallelism().map_or(1, |n| n.get().min(2))
@@ -520,6 +554,7 @@ fn analyze(
         let reclaimable_bytes = entries
             .iter()
             .skip(1)
+            .filter(|e| !e.shared_blocks)
             .map(|e| e.identity.alloc_size)
             .fold(0, u64::saturating_add);
         groups.push(DedupGroup {
@@ -564,6 +599,18 @@ mod tests {
         let r = report(dir, options());
         assert!(r.groups.is_empty());
         assert_eq!(r.summary.ignored_hardlink_count, 1);
+    }
+    #[test]
+    fn shared_hardlink_entry_contributes_no_reclaimable_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        fs::write(dir.join("original"), [7; 16000]).unwrap();
+        fs::write(dir.join("original copy"), [7; 16000]).unwrap();
+        fs::hard_link(dir.join("original copy"), dir.join("another copy")).unwrap();
+        let r = report(dir, options());
+        assert_eq!(r.groups[0].entries.len(), 2);
+        assert!(r.groups[0].entries[1].shared_blocks);
+        assert_eq!(r.groups[0].reclaimable_bytes, 0);
     }
     #[test]
     fn sampling_collision_safety_and_smart_keep() {
@@ -652,11 +699,13 @@ mod tests {
     fn smart_keep_ranking_and_markers() {
         fn entry(path: &str, mtime: u64) -> DedupEntry {
             DedupEntry {
+                shared_blocks: false,
                 node_id: 0,
                 path: path.into(),
                 identity: FileIdentityInfo {
                     dev: 0,
                     ino: 1,
+                    nlink: 1,
                     logical_size: 1,
                     alloc_size: 1,
                     modified: UNIX_EPOCH + Duration::from_secs(mtime),

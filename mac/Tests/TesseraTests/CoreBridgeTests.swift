@@ -6,7 +6,7 @@ import Testing
 @Suite("Rust core bridge")
 struct CoreBridgeTests {
     @Test func abiVersionMatchesHeader() {
-        #expect(ts_abi_version() == 1)
+        #expect(ts_abi_version() == 2)
         #expect(ts_abi_version() == UInt32(TS_ABI_VERSION))
     }
 

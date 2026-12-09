@@ -91,6 +91,7 @@ pub(crate) fn opened_identity(file: &fs::File) -> io::Result<Option<FileIdentity
         Ok(Some(FileIdentityInfo {
             dev: info.volume_serial_number(),
             ino: info.file_index(),
+            nlink: info.number_of_links(),
             logical_size: meta.len(),
             alloc_size: meta.len(),
             modified: meta.modified()?,

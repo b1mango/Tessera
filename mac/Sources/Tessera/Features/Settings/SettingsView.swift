@@ -1,124 +1,306 @@
 import AppKit
 import SwiftUI
 
-/// Helper to open the native macOS Settings window from any view button.
-@MainActor
-enum SettingsOpener {
-    static func open() {
-        NSApp.activate(ignoringOtherApps: true)
-        if !NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil) {
-            _ = NSApp.sendAction(Selector(("showPreferencesWindow:")), to: nil, from: nil)
+/// Centered, blurred-backdrop Settings modal inspired by StreamVerse's calm
+/// split-rail sheet: cleanup rules, exclusion whitelist, general & storage,
+/// and an About view with app identity, repo, environment, and releases link.
+struct SettingsModalOverlay: View {
+    let model: AppModel
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            // Backdrop dim over the blurred window content; tap outside to dismiss.
+            Color.black.opacity(colorScheme == .dark ? 0.36 : 0.18)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    dismiss()
+                }
+
+            SettingsDialogView(model: model, onClose: dismiss)
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .opacity.combined(with: .scale(scale: 0.965))
+                )
+        }
+        // Hidden Escape key handler so pressing Esc always dismisses smoothly.
+        .background(
+            Button("") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+                .opacity(0)
+                .allowsHitTesting(false)
+        )
+        .onAppear {
+            ModalKeyboardGate.isSettingsPresented = true
+            QuickLookService.shared.close()
+            NSApp.keyWindow?.makeFirstResponder(nil)
+        }
+        .onDisappear {
+            ModalKeyboardGate.isSettingsPresented = false
+        }
+    }
+
+    private func dismiss() {
+        if reduceMotion {
+            model.closeSettings()
+        } else {
+            withAnimation(TesseraMotion.smooth) {
+                model.closeSettings()
+            }
         }
     }
 }
 
-/// Native Settings window (`⌘,`): cleanup thresholds, permanent exclusion
-/// whitelist, appearance, scan cache management and audit log access.
-struct SettingsView: View {
+struct SettingsDialogView: View {
     let model: AppModel
+    let onClose: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var clean: CleanModel { model.clean }
 
+    private static let repositoryURL = URL(string: "https://github.com/b1mango/Tessera")!
+    private static let releasesURL = URL(string: "https://github.com/b1mango/Tessera/releases")!
+
     var body: some View {
-        TabView {
-            thresholdsTab
-                .tabItem { Label(L10n.string("settings.tab.rules"), systemImage: "slider.horizontal.3") }
-            exclusionsTab
-                .tabItem { Label(L10n.string("settings.tab.exclusions"), systemImage: "hand.raised") }
-            generalTab
-                .tabItem { Label(L10n.string("settings.tab.general"), systemImage: "gearshape") }
+        HStack(spacing: 0) {
+            navRail
+            Divider()
+            contentArea
         }
-        .frame(width: 540, height: 390)
-        .onAppear {
-            Task { await clean.loadExclusionsIfNeeded() }
-            clean.refreshScanCacheSize()
+        .frame(width: 684, height: 484)
+        .background(
+            ZStack {
+                VisualEffectSurface(material: .popover, blendingMode: .withinWindow)
+                Color(nsColor: .windowBackgroundColor).opacity(colorScheme == .dark ? 0.72 : 0.84)
+            }
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(
+                    Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10),
+                    lineWidth: 0.75
+                )
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.48 : 0.20), radius: 28, y: 12)
+    }
+
+    // MARK: Left Navigation Rail
+
+    private var navRail: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(L10n.string("settings.navHeader"))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.tertiary)
+                .padding(.horizontal, 12)
+                .padding(.top, 18)
+                .padding(.bottom, 8)
+
+            ForEach(SettingsTab.allCases) { tab in
+                let isSelected = model.settingsTab == tab
+                Button {
+                    if reduceMotion {
+                        model.settingsTab = tab
+                    } else {
+                        withAnimation(TesseraMotion.snappy) {
+                            model.settingsTab = tab
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: tab.symbol)
+                            .font(.system(size: 13))
+                            .frame(width: 18)
+                            .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                        Text(tab.title)
+                            .font(.system(size: 13, weight: isSelected ? .medium : .regular))
+                            .foregroundStyle(isSelected ? .primary : .secondary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(isSelected ? Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.07) : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(TactileButtonStyle(pressedScale: 0.98))
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .frame(width: 176)
+        .background(Color.primary.opacity(colorScheme == .dark ? 0.03 : 0.025))
+    }
+
+    // MARK: Right Content Area
+
+    private var contentArea: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(model.settingsTab.title)
+                    .font(.system(size: 15, weight: .semibold))
+                Spacer()
+                Button {
+                    onClose()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                        .background(Color.primary.opacity(0.06), in: Circle())
+                }
+                .buttonStyle(TactileButtonStyle(pressedScale: 0.92))
+                .help(L10n.string("action.close"))
+            }
+            .padding(.horizontal, 20)
+            .frame(height: 50)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    switch model.settingsTab {
+                    case .rules: rulesContent
+                    case .exclusions: exclusionsContent
+                    case .general: generalContent
+                    case .about: aboutContent
+                    }
+                }
+                .padding(20)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(reduceMotion ? nil : TesseraMotion.quick, value: model.settingsTab)
         }
     }
 
-    // MARK: Rules & Thresholds
+    // MARK: 1. Cleanup Rules
 
-    private var thresholdsTab: some View {
-        Form {
-            Section(L10n.string("settings.rules.section")) {
-                Picker(
-                    L10n.string("settings.rules.buildDormant"),
-                    selection: Binding(
-                        get: { clean.exclusions.preferences.buildDormantDays },
-                        set: { value in clean.updatePreferences { $0.buildDormantDays = value } }
-                    )
-                ) {
-                    ForEach([UInt32(0), 7, 14, 30, 60], id: \.self) { days in
-                        Text(
-                            days == 0
-                                ? L10n.string("settings.rules.noDelay")
-                                : L10n.format("settings.rules.daysValue", Format.count(days))
+    private var rulesContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            settingsCard {
+                settingRow(L10n.string("settings.rules.buildDormant")) {
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { clean.exclusions.preferences.buildDormantDays },
+                            set: { value in clean.updatePreferences { $0.buildDormantDays = value } }
                         )
-                        .tag(days)
+                    ) {
+                        ForEach([UInt32(0), 7, 14, 30, 60], id: \.self) { days in
+                            Text(
+                                days == 0
+                                    ? L10n.string("settings.rules.noDelay")
+                                    : L10n.format("settings.rules.daysValue", Format.count(days))
+                            )
+                            .tag(days)
+                        }
                     }
+                    .labelsHidden()
+                    .frame(width: 150)
                 }
 
-                Picker(
-                    L10n.string("settings.rules.largeFileMin"),
-                    selection: Binding(
-                        get: { clean.exclusions.preferences.largeFileMinMB },
-                        set: { value in clean.updatePreferences { $0.largeFileMinMB = value } }
-                    )
-                ) {
-                    ForEach([UInt32(100), 200, 500, 1024, 2048], id: \.self) { mb in
-                        Text(Format.bytes(UInt64(mb) << 20)).tag(mb)
-                    }
-                }
+                Divider().padding(.leading, 14)
 
-                Picker(
-                    L10n.string("settings.rules.downloadAge"),
-                    selection: Binding(
-                        get: { clean.exclusions.preferences.downloadInstallerMinDays },
-                        set: { value in clean.updatePreferences { $0.downloadInstallerMinDays = value } }
-                    )
-                ) {
-                    ForEach([UInt32(0), 7, 14, 30], id: \.self) { days in
-                        Text(
-                            days == 0
-                                ? L10n.string("settings.rules.noDelay")
-                                : L10n.format("settings.rules.daysValue", Format.count(days))
+                settingRow(L10n.string("settings.rules.largeFileMin")) {
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { clean.exclusions.preferences.largeFileMinMB },
+                            set: { value in clean.updatePreferences { $0.largeFileMinMB = value } }
                         )
-                        .tag(days)
+                    ) {
+                        ForEach([UInt32(100), 200, 500, 1024, 2048], id: \.self) { mb in
+                            Text(Format.bytes(UInt64(mb) << 20)).tag(mb)
+                        }
                     }
+                    .labelsHidden()
+                    .frame(width: 150)
                 }
 
-                Picker(
-                    L10n.string("settings.rules.dupMin"),
-                    selection: Binding(
-                        get: { clean.exclusions.preferences.duplicateMinMB },
-                        set: { value in clean.updatePreferences { $0.duplicateMinMB = value } }
-                    )
-                ) {
-                    ForEach([UInt32(1), 10, 50, 100], id: \.self) { mb in
-                        Text(Format.bytes(UInt64(mb) << 20)).tag(mb)
+                Divider().padding(.leading, 14)
+
+                settingRow(L10n.string("settings.rules.downloadAge")) {
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { clean.exclusions.preferences.downloadInstallerMinDays },
+                            set: { value in clean.updatePreferences { $0.downloadInstallerMinDays = value } }
+                        )
+                    ) {
+                        ForEach([UInt32(0), 7, 14, 30], id: \.self) { days in
+                            Text(
+                                days == 0
+                                    ? L10n.string("settings.rules.noDelay")
+                                    : L10n.format("settings.rules.daysValue", Format.count(days))
+                            )
+                            .tag(days)
+                        }
                     }
+                    .labelsHidden()
+                    .frame(width: 150)
+                }
+
+                Divider().padding(.leading, 14)
+
+                settingRow(L10n.string("settings.rules.dupMin")) {
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { clean.exclusions.preferences.duplicateMinMB },
+                            set: { value in clean.updatePreferences { $0.duplicateMinMB = value } }
+                        )
+                    ) {
+                        ForEach([UInt32(1), 10, 50, 100], id: \.self) { mb in
+                            Text(Format.bytes(UInt64(mb) << 20)).tag(mb)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 150)
                 }
             }
-            Section {
+
+            HStack {
                 Text(L10n.string("settings.rules.footnote"))
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 12)
+                Button(L10n.string("settings.rules.resetDefaults")) {
+                    clean.updatePreferences { $0 = CleanPreferences() }
+                }
+                .controlSize(.small)
+                .disabled(clean.exclusions.preferences == CleanPreferences())
             }
         }
-        .formStyle(.grouped)
     }
 
-    // MARK: Exclusions Whitelist
+    // MARK: 2. Exclusions Whitelist
 
-    private var exclusionsTab: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(L10n.string("settings.exclusions.explain"))
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+    private var exclusionsContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+                Text(L10n.string("settings.exclusions.explain"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button {
+                    addExclusionPanel()
+                } label: {
+                    Label(L10n.string("settings.exclusions.add"), systemImage: "plus")
+                }
+                .controlSize(.small)
+            }
 
             if let err = clean.exclusionStoreError {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
                     Text(err)
@@ -130,111 +312,295 @@ struct SettingsView: View {
                     }
                     .controlSize(.small)
                 }
-                .padding(8)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                .padding(10)
+                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             }
 
             if clean.exclusions.excludedPaths.isEmpty {
-                ContentUnavailableView(
-                    L10n.string("settings.exclusions.emptyTitle"),
-                    systemImage: "hand.raised",
-                    description: Text(L10n.string("settings.exclusions.emptyBody"))
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 8) {
+                    Image(systemName: "hand.raised")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.tertiary)
+                    Text(L10n.string("settings.exclusions.emptyTitle"))
+                        .font(.system(size: 13, weight: .medium))
+                    Text(L10n.string("settings.exclusions.emptyBody"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 44)
+                .padding(.horizontal, 20)
+                .background(cardSurface)
+                .overlay(cardBorder)
             } else {
-                List {
-                    ForEach(clean.exclusions.excludedPaths, id: \.self) { path in
-                        HStack(spacing: 8) {
-                            Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                settingsCard {
+                    ForEach(Array(clean.exclusions.excludedPaths.enumerated()), id: \.element) { idx, path in
+                        HStack(spacing: 10) {
+                            Image(nsImage: clean.cachedIcon(forPath: path, isDirectory: true))
                                 .resizable()
-                                .frame(width: 18, height: 18)
+                                .frame(width: 16, height: 16)
                             Text(path)
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .textSelection(.enabled)
-                            Spacer()
+                            Spacer(minLength: 8)
                             Button {
                                 FinderService.reveal(path)
                             } label: {
-                                Image(systemName: "magnifyingglass")
+                                Image(systemName: "folder")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(TactileButtonStyle())
                             .help(L10n.string("action.revealInFinder"))
+
                             Button {
                                 clean.removeExclusion(path: path)
                             } label: {
                                 Image(systemName: "trash")
+                                    .font(.system(size: 11.5))
                                     .foregroundStyle(.red)
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(TactileButtonStyle())
                             .help(L10n.string("settings.exclusions.remove"))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+
+                        if idx < clean.exclusions.excludedPaths.count - 1 {
+                            Divider().padding(.leading, 40)
                         }
                     }
                 }
-                .listStyle(.inset)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.1)))
-            }
-
-            HStack {
-                Spacer()
-                Button {
-                    addExclusionPanel()
-                } label: {
-                    Label(L10n.string("settings.exclusions.add"), systemImage: "plus")
-                }
             }
         }
-        .padding(16)
     }
 
-    // MARK: General, Cache & Audit Log
+    // MARK: 3. General & Storage
 
-    private var generalTab: some View {
-        Form {
-            Section(L10n.string("appearance.title")) {
-                Picker(
-                    L10n.string("appearance.title"),
-                    selection: Binding(get: { model.appearance }, set: { model.appearance = $0 })
-                ) {
-                    ForEach(AppearanceMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
+    private var generalContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            settingsCard {
+                settingRow(L10n.string("appearance.title")) {
+                    Picker(
+                        "",
+                        selection: Binding(get: { model.appearance }, set: { model.appearance = $0 })
+                    ) {
+                        ForEach(AppearanceMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 210)
+                }
+
+                Divider().padding(.leading, 14)
+
+                settingRow(L10n.string("settings.general.includeSystemApps")) {
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { model.apps.includeSystemApps },
+                            set: { model.apps.includeSystemApps = $0 }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+
+                Divider().padding(.leading, 14)
+
+                settingRow(L10n.string("settings.general.fda")) {
+                    HStack(spacing: 10) {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(model.system.hasFullDiskAccess == true ? Color.green : Color.orange)
+                                .frame(width: 7, height: 7)
+                            Text(
+                                model.system.hasFullDiskAccess == true
+                                    ? L10n.string("fda.granted")
+                                    : L10n.string("fda.missing")
+                            )
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        }
+                        Button(L10n.string("permissions.action.openPane")) {
+                            SystemStatusService.openFullDiskAccessSettings()
+                        }
+                        .controlSize(.small)
                     }
                 }
-                .pickerStyle(.segmented)
             }
 
-            Section(L10n.string("settings.storage.section")) {
-                LabeledContent(L10n.string("settings.storage.cacheSize")) {
+            settingsCard {
+                settingRow(L10n.string("settings.storage.cacheSize")) {
                     HStack(spacing: 10) {
                         Text(Format.bytes(clean.scanCacheBytes))
+                            .font(.system(size: 12))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                         Button(L10n.string("settings.storage.clearCache")) {
                             clean.clearScanCache()
                         }
+                        .controlSize(.small)
                         .disabled(clean.scanCacheBytes == 0)
                     }
                 }
+
                 if let message = clean.scanCacheStatusMessage {
+                    Divider().padding(.leading, 14)
                     Text(message)
-                        .font(.system(size: 11))
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.green)
-                }
-                if let error = clean.scanCacheError {
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                } else if let error = clean.scanCacheError {
+                    Divider().padding(.leading, 14)
                     Text(error)
-                        .font(.system(size: 11))
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.red)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
                 }
-                LabeledContent(L10n.string("settings.storage.auditLog")) {
+
+                Divider().padding(.leading, 14)
+
+                settingRow(L10n.string("settings.storage.auditLog")) {
                     Button(L10n.string("trash.result.openLog")) {
                         FinderService.reveal(clean.trashService.log.fileURL.path)
                     }
+                    .controlSize(.small)
                 }
             }
         }
-        .formStyle(.grouped)
+    }
+
+    // MARK: 4. About
+
+    private var aboutContent: some View {
+        let version = Self.appVersion
+        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        let arch = Self.cpuArchitecture
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                if let icon = Self.appIcon {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 52, height: 52)
+                } else {
+                    Image(systemName: "square.grid.2x2.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 52, height: 52)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(L10n.string("settings.about.appName"))
+                            .font(.system(size: 16, weight: .semibold))
+                        Text("v\(version)")
+                            .font(.system(size: 12))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(L10n.string("settings.about.tagline"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(16)
+            .background(cardSurface)
+            .overlay(cardBorder)
+
+            settingsCard {
+                settingRow(L10n.string("settings.about.repository")) {
+                    Button {
+                        NSWorkspace.shared.open(Self.repositoryURL)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 11.5))
+                            Text("github.com/b1mango/Tessera")
+                                .font(.system(size: 12))
+                        }
+                    }
+                    .buttonStyle(.link)
+                }
+
+                Divider().padding(.leading, 14)
+
+                settingRow(L10n.format("settings.about.currentVersion", version)) {
+                    Button {
+                        NSWorkspace.shared.open(Self.releasesURL)
+                    } label: {
+                        Label(L10n.string("settings.about.checkReleases"), systemImage: "arrow.up.right.square")
+                    }
+                    .controlSize(.small)
+                }
+
+                Divider().padding(.leading, 14)
+
+                settingRow(L10n.string("settings.about.license")) {
+                    Text("MIT License")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider().padding(.leading, 14)
+
+                settingRow(L10n.string("settings.about.environment")) {
+                    Text("\(osVersion) · \(arch) · ABI v\(model.abiVersion)")
+                        .font(.system(size: 11.5))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Text(L10n.string("settings.about.privacyNote"))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.tertiary)
+                .padding(.horizontal, 4)
+        }
+    }
+
+    // MARK: Building Blocks
+
+    private func settingsCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            content()
+        }
+        .background(cardSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(cardBorder)
+    }
+
+    private func settingRow<Control: View>(_ title: String, @ViewBuilder control: () -> Control) -> some View {
+        HStack(spacing: 12) {
+            Text(title)
+                .font(.system(size: 12.5))
+                .foregroundStyle(.primary)
+            Spacer(minLength: 12)
+            control()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+    }
+
+    private var cardSurface: some View {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.65 : 0.90))
+    }
+
+    private var cardBorder: some View {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
     }
 
     private func addExclusionPanel() {
@@ -246,4 +612,27 @@ struct SettingsView: View {
         guard panel.runModal() == .OK else { return }
         clean.addExclusions(paths: panel.urls.map(\.path))
     }
+
+    private static var appVersion: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.0.1"
+    }
+
+    private static var cpuArchitecture: String {
+        #if arch(arm64)
+        return "Apple Silicon (arm64)"
+        #elseif arch(x86_64)
+        return "Intel (x86_64)"
+        #else
+        return "macOS"
+        #endif
+    }
+
+    private static let appIcon: NSImage? = {
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "png"),
+            let img = NSImage(contentsOf: url)
+        {
+            return img
+        }
+        return NSApp?.applicationIconImage
+    }()
 }

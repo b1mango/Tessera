@@ -93,7 +93,7 @@ final class TreemapNSView: NSView {
     override func makeBackingLayer() -> CALayer { metalLayer }
     override var isOpaque: Bool { state.visualStyle == .classic }
     override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { true }
+    override var acceptsFirstResponder: Bool { !ModalKeyboardGate.isSettingsPresented }
 
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
     private var backingScale: CGFloat { window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2 }
@@ -507,6 +507,10 @@ final class TreemapNSView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if ModalKeyboardGate.isSettingsPresented {
+            if event.keyCode == 53 { super.keyDown(with: event) }
+            return
+        }
         let command = event.modifierFlags.contains(.command)
         let modifiers = event.modifierFlags.intersection([.command, .control, .option])
         switch event.keyCode {

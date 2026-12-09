@@ -2,6 +2,22 @@ import AppKit
 import CTesseraCore
 import Observation
 
+/// Top-level tabs inside the centered Settings modal.
+enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
+    case rules, exclusions, general, about
+
+    var id: String { rawValue }
+    var title: String { L10n.string("settings.tab.\(rawValue)") }
+    var symbol: String {
+        switch self {
+        case .rules: "slider.horizontal.3"
+        case .exclusions: "hand.raised"
+        case .general: "gearshape"
+        case .about: "info.circle"
+        }
+    }
+}
+
 /// Top-level sections in the sidebar.
 enum AppSection: String, CaseIterable, Identifiable, Sendable {
     case clean, space, apps, permissions
@@ -89,10 +105,12 @@ final class SystemStatusModel {
 @Observable
 final class AppModel {
     let abiVersion: UInt32
-    let deviceName: String?
+    var deviceName: String? { renderer?.device.name }
+    private var isAppActive = false
 
     var section: AppSection = .clean {
         didSet {
+            space.setWatcherPaused(section != .space || !isAppActive)
             if section == .clean { clean.activate() }
             if section == .space { space.activate() }
             if section == .permissions { permissions.activate() }
@@ -100,6 +118,8 @@ final class AppModel {
     }
 
     var showsInspector = true
+    var showsSettings = false
+    var settingsTab: SettingsTab = .rules
 
     var appearance: AppearanceMode {
         didSet {
@@ -118,7 +138,15 @@ final class AppModel {
     let permissions: PermissionsModel
     let system = SystemStatusModel()
 
-    @ObservationIgnored let renderer: Renderer?
+    @ObservationIgnored private var cachedRenderer: Renderer?
+    @ObservationIgnored private var initializedRenderer = false
+    var renderer: Renderer? {
+        if !initializedRenderer {
+            initializedRenderer = true
+            cachedRenderer = try? Renderer()
+        }
+        return cachedRenderer
+    }
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var started = false
 
@@ -132,75 +160,62 @@ final class AppModel {
         space: SpaceModel? = nil,
         permissions: PermissionsModel? = nil
     ) {
-        let renderer = try? Renderer()
         self.defaults = defaults
-        self.renderer = renderer
         self.abiVersion = ts_abi_version()
-        self.deviceName = renderer?.device.name
         self.clean = clean ?? CleanModel()
         self.apps = apps ?? AppsModel(defaults: defaults)
         self.maintenance = maintenance ?? AppsMaintenanceModel()
         self.space = space ?? SpaceModel(defaults: defaults)
         self.permissions = permissions ?? PermissionsModel()
         self.appearance = AppearanceMode(rawValue: defaults.string(forKey: Self.appearanceKey) ?? "") ?? .system
+        self.space.setWatcherPaused(true)
         let clean = self.clean
         let space = self.space
         let apps = self.apps
         let maintenance = self.maintenance
         let permissions = self.permissions
         let system = self.system
-        system.onFullDiskAccessChange = {
-            apps.updateFullDiskAccess($0)
-            maintenance.updateFullDiskAccess($0)
-            permissions.updateFullDiskAccess($0)
-            space.updateFullDiskAccess($0)
-            clean.updateFullDiskAccess($0)
+        system.onFullDiskAccessChange = { [weak apps, weak maintenance, weak permissions, weak space, weak clean] granted in
+            apps?.updateFullDiskAccess(granted)
+            maintenance?.updateFullDiskAccess(granted)
+            permissions?.updateFullDiskAccess(granted)
+            space?.updateFullDiskAccess(granted)
+            clean?.updateFullDiskAccess(granted)
         }
-        let provider: @MainActor () -> (records: [AppRecord], ready: Bool, generation: UInt64) = {
-            (records: apps.records, ready: apps.lastScan != nil && !apps.isLoading, generation: apps.inventoryGeneration)
+        let provider: @MainActor () -> (records: [AppRecord], ready: Bool, generation: UInt64) = { [weak apps] in
+            guard let apps else { return ([], false, 0) }
+            return (apps.records, apps.lastScan != nil && !apps.isLoading, apps.inventoryGeneration)
         }
         maintenance.installedAppsProvider = provider
         permissions.installedAppsProvider = provider
-        permissions.onFullDiskAccessInvalidated = { [weak system] in
-            system?.invalidateFullDiskAccess()
-        }
-        apps.onRecordsUpdated = {
+        permissions.onFullDiskAccessInvalidated = { [weak system] in system?.invalidateFullDiskAccess() }
+        apps.onRecordsUpdated = { [weak apps, weak maintenance, weak permissions, weak clean] in
+            guard let apps else { return }
             let ready = apps.lastScan != nil && !apps.isLoading
-            maintenance.onInstalledAppsUpdated(ready: ready, generation: apps.inventoryGeneration)
-            permissions.onInstalledAppsUpdated(ready: ready)
-            if ready { clean.onSupplementalDataUpdated() }
+            maintenance?.onInstalledAppsUpdated(ready: ready, generation: apps.inventoryGeneration)
+            permissions?.onInstalledAppsUpdated(ready: ready)
+            if ready { clean?.onSupplementalDataUpdated() }
         }
-        maintenance.onOrphansUpdated = {
-            clean.onSupplementalDataUpdated()
+        maintenance.onOrphansUpdated = { [weak clean] in clean?.onSupplementalDataUpdated() }
+        space.appSnapshotProvider = { [weak apps] in (apps?.records ?? [], apps?.footprintsByAppPath ?? [:]) }
+        space.onRequestAppsReload = { [weak apps] in apps?.reload() }
+        space.onTreeUpdated = { [weak clean] state in clean?.onSpaceTreeUpdated(state) }
+        clean.treeProvider = { [weak space] in space?.snapshotState }
+        clean.installedAppsProvider = { [weak apps] in apps?.records ?? [] }
+        clean.orphansProvider = { [weak maintenance] in maintenance?.orphanReport.items ?? [] }
+        clean.onRequestSpaceScan = { [weak space] location in space?.load(location, userInitiated: true) }
+        clean.onRequestRescan = { [weak space] in space?.rescan() }
+        clean.onTriggerSpaceRefresh = { [weak space] in space?.triggerRefreshAfterExternalMutation() }
+        clean.onRefreshSystemStatus = { [weak system] in _ = system?.refresh() }
+        clean.onRequestOrphansScan = { [weak maintenance] in maintenance?.scanOrphans() }
+        apps.onFootprintsUpdated = { [weak space] in
+            if space?.viewMode == .byApp { space?.refreshByApp() }
         }
-        space.appSnapshotProvider = { (apps.records, apps.footprintsByAppPath) }
-        space.onRequestAppsReload = { apps.reload() }
-        space.onTreeUpdated = { state in
-            clean.onSpaceTreeUpdated(state)
-        }
-        clean.treeProvider = { space.snapshotState }
-        clean.installedAppsProvider = { apps.records }
-        clean.orphansProvider = { maintenance.orphanReport.items }
-        clean.onRequestSpaceScan = { location in
-            space.load(location, userInitiated: true)
-        }
-        clean.onRequestRescan = {
-            space.rescan()
-        }
-        clean.onTriggerSpaceRefresh = {
-            space.triggerRefreshAfterExternalMutation()
-        }
-        clean.onRefreshSystemStatus = {
-            _ = system.refresh()
-        }
-        clean.onRequestOrphansScan = {
-            maintenance.scanOrphans()
-        }
-        apps.onFootprintsUpdated = {
-            if space.viewMode == .byApp {
-                space.refreshByApp()
-            }
-        }
+    }
+
+    func setAppActive(_ active: Bool) {
+        isAppActive = active
+        space.setWatcherPaused(section != .space || !active)
     }
 
     /// Called once the window appears. Probes Full Disk Access first (fast single
@@ -209,6 +224,7 @@ final class AppModel {
     func start() {
         guard !started else { return }
         started = true
+        setAppActive(NSApp?.isActive == true)
         appearance.apply()
         let initialProbe = system.refresh()
         Task {
@@ -271,6 +287,18 @@ final class AppModel {
 
     func requestSearchFocus() {
         searchFocusRequest &+= 1
+    }
+
+    func openSettings(_ tab: SettingsTab? = nil) {
+        if let tab { settingsTab = tab }
+        showsSettings = true
+        Task { await clean.loadExclusionsIfNeeded() }
+        clean.refreshScanCacheSize()
+        _ = system.refresh()
+    }
+
+    func closeSettings() {
+        showsSettings = false
     }
 
     /// Jumps from an application row to its footprint in the treemap.

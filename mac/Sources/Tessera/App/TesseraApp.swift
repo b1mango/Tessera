@@ -1,4 +1,5 @@
 import AppKit
+@preconcurrency import QuickLookUI
 import SwiftUI
 
 /// Started from `TesseraMain`, which handles headless command-line modes first.
@@ -9,7 +10,7 @@ struct TesseraApp: App {
     private let model = AppModel()
 
     var body: some Scene {
-        WindowGroup(L10n.string("app.title")) {
+        Window(L10n.string("app.title"), id: "main") {
             RootView(model: model)
                 .frame(minWidth: 980, minHeight: 600)
         }
@@ -17,10 +18,6 @@ struct TesseraApp: App {
         .windowResizability(.contentMinSize)
         .windowToolbarStyle(.unified)
         .commands { TesseraCommands(model: model) }
-
-        Settings {
-            SettingsView(model: model)
-        }
     }
 }
 
@@ -41,6 +38,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
     }
+
+    // Fallback Quick Look controller at the root of the AppKit responder chain so
+    // sections without a custom NSView (e.g. Clean) can open Quick Look on launch.
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+        true
+    }
+
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        guard let panel else { return }
+        MainActor.assumeIsolated {
+            QuickLookService.shared.beginControl(of: panel)
+        }
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        guard let panel else { return }
+        MainActor.assumeIsolated {
+            QuickLookService.shared.endControl(of: panel)
+        }
+    }
 }
 
 /// Menu commands: ⌘F search, ⌘1–3 sections, inspector, appearance, navigation.
@@ -48,37 +65,55 @@ struct TesseraCommands: Commands {
     let model: AppModel
 
     var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button(L10n.string("settings.menuTitle")) {
+                guard !model.showsSettings else { return }
+                withAnimation(TesseraMotion.smooth) {
+                    model.openSettings()
+                }
+            }
+            .keyboardShortcut(",", modifiers: .command)
+        }
         CommandGroup(after: .textEditing) {
             Button(L10n.string("command.find")) { model.requestSearchFocus() }
                 .keyboardShortcut("f", modifiers: .command)
+                .disabled(model.showsSettings)
         }
         CommandGroup(before: .toolbar) {
             ForEach(Array(AppSection.allCases.enumerated()), id: \.element) { index, section in
                 Button(section.title) { model.section = section }
                     .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+                    .disabled(model.showsSettings)
             }
             Divider()
             Button(L10n.string("command.toggleInspector")) { model.showsInspector.toggle() }
                 .keyboardShortcut("i", modifiers: [.command, .option])
+                .disabled(model.showsSettings)
             Menu(L10n.string("appearance.title")) {
                 ForEach(AppearanceMode.allCases) { mode in
                     Button(mode.title) { model.appearance = mode }
                 }
             }
+            .disabled(model.showsSettings)
             Divider()
         }
         CommandMenu(L10n.string("command.go")) {
             Button(L10n.string("action.back")) { model.space.goBack() }
                 .keyboardShortcut("[", modifiers: .command)
+                .disabled(model.showsSettings)
             Button(L10n.string("action.forward")) { model.space.goForward() }
                 .keyboardShortcut("]", modifiers: .command)
+                .disabled(model.showsSettings)
             Button(L10n.string("action.goUp")) { model.space.goUp() }
                 .keyboardShortcut(.upArrow, modifiers: .command)
+                .disabled(model.showsSettings)
             Divider()
             Button(L10n.string("action.resetZoom")) { model.space.resetZoom() }
                 .keyboardShortcut("0", modifiers: .command)
+                .disabled(model.showsSettings)
             Button(L10n.string("action.rescan")) { model.space.rescan() }
                 .keyboardShortcut("r", modifiers: .command)
+                .disabled(model.showsSettings)
         }
     }
 }
@@ -86,27 +121,40 @@ struct TesseraCommands: Commands {
 /// Native window: sidebar (220pt), section content, collapsible inspector (300pt).
 struct RootView: View {
     let model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        NavigationSplitView {
-            SidebarView(model: model)
-                .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 280)
-        } detail: {
-            VStack(spacing: 0) {
-                Divider()
-                detail
+        ZStack {
+            NavigationSplitView {
+                SidebarView(model: model)
+                    .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 280)
+            } detail: {
+                VStack(spacing: 0) {
+                    Divider()
+                    detail
+                        .animation(reduceMotion ? nil : TesseraMotion.quick, value: model.section)
+                }
+                .navigationTitle(model.section.title)
+                .navigationSubtitle(subtitle)
             }
-            .navigationTitle(model.section.title)
-            .navigationSubtitle(subtitle)
-        }
-        .inspector(isPresented: Binding(get: { model.showsInspector }, set: { model.showsInspector = $0 })) {
-            VStack(spacing: 0) {
-                Divider()
-                inspector
+            .inspector(isPresented: Binding(get: { model.showsInspector }, set: { model.showsInspector = $0 })) {
+                VStack(spacing: 0) {
+                    Divider()
+                    inspector
+                }
+                .inspectorColumnWidth(min: 260, ideal: 300, max: 420)
             }
-            .inspectorColumnWidth(min: 260, ideal: 300, max: 420)
+            .toolbar { toolbar }
+            .blur(radius: model.showsSettings ? 6 : 0)
+            .allowsHitTesting(!model.showsSettings)
+            .animation(reduceMotion ? nil : TesseraMotion.smooth, value: model.showsSettings)
+
+            if model.showsSettings {
+                SettingsModalOverlay(model: model)
+                    .zIndex(100)
+            }
         }
-        .toolbar { toolbar }
+        .animation(reduceMotion ? nil : TesseraMotion.smooth, value: model.showsSettings)
         .background(
             WindowChromeConfigurator(
                 showsInspector: model.showsInspector,
@@ -115,7 +163,11 @@ struct RootView: View {
         )
         .onAppear { model.start() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.setAppActive(true)
             model.system.refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            model.setAppActive(false)
         }
     }
 
@@ -213,6 +265,7 @@ struct RootView: View {
                 Label(L10n.string("appearance.title"), systemImage: "circle.lefthalf.filled")
             }
             .help(L10n.string("appearance.title"))
+            .disabled(model.showsSettings)
         }
         ToolbarItem(placement: .primaryAction) {
             SearchField(
@@ -221,7 +274,7 @@ struct RootView: View {
                 focusRequest: model.searchFocusRequest
             )
             .frame(width: 240)
-            .disabled(model.section == .permissions && model.system.hasFullDiskAccess != true)
+            .disabled(model.showsSettings || (model.section == .permissions && model.system.hasFullDiskAccess != true))
         }
         ToolbarItem(placement: .primaryAction) {
             Button {
@@ -230,6 +283,7 @@ struct RootView: View {
                 Label(L10n.string("command.toggleInspector"), systemImage: "sidebar.right")
             }
             .help(L10n.string("command.toggleInspector"))
+            .disabled(model.showsSettings)
         }
     }
 }
@@ -249,13 +303,16 @@ struct SidebarView: View {
         }
         .listStyle(.sidebar)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            SidebarFooter(system: model.system)
+            SidebarFooter(model: model)
         }
     }
 }
 
 private struct SidebarFooter: View {
-    let system: SystemStatusModel
+    let model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var system: SystemStatusModel { model.system }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -294,17 +351,24 @@ private struct SidebarFooter: View {
                     Button(L10n.string("fda.open")) { SystemStatusService.openFullDiskAccessSettings() }
                         .buttonStyle(.link)
                         .font(.system(size: 11))
-                } else {
-                    Button {
-                        SettingsOpener.open()
-                    } label: {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help(L10n.string("settings.title"))
                 }
+                Button {
+                    if reduceMotion {
+                        model.openSettings()
+                    } else {
+                        withAnimation(TesseraMotion.smooth) {
+                            model.openSettings()
+                        }
+                    }
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(TactileButtonStyle(pressedScale: 0.90))
+                .help(L10n.string("settings.title"))
             }
         }
         .padding(.horizontal, 14)

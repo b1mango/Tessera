@@ -300,9 +300,10 @@ final class AppsModel {
             hasFullDiskAccess: fullDiskAccess ?? false
         )
         let service = self.service
+        let gen = inventoryGeneration
         let progress: @Sendable (Int, Int) -> Void = { done, total in
             Task { @MainActor in
-                guard self.fdaEpoch == epoch else { return }
+                guard self.inventoryGeneration == gen, self.fdaEpoch == epoch else { return }
                 self.loadProgress = (done, total)
             }
         }
@@ -399,9 +400,17 @@ final class AppsModel {
 
     /// Replaces the inventory; checks of vanished apps are dropped.
     func install(_ records: [AppRecord]) {
+        let previous = Dictionary(self.records.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        let unchanged = Set(records.compactMap { record -> String? in
+            guard let old = previous[record.path], old.version == record.version,
+                old.modifiedDate == record.modifiedDate else { return nil }
+            return record.path
+        })
+        icons = icons.filter { unchanged.contains($0.key) }
         self.records = records
         summary = AppInventorySummary(records)
         let present = Set(records.map(\.path))
+        footprintsByAppPath = footprintsByAppPath.filter { present.contains($0.key) }
         let kept = checkedPaths.intersection(present)
         if kept != checkedPaths { checkedPaths = kept }
         refilter()
@@ -420,10 +429,24 @@ final class AppsModel {
         columns = AppColumnSettings()
     }
 
-    /// Main-actor icon cache; `NSWorkspace` icons are cheap and lazily drawn.
+    /// Cache one eager Retina bitmap per app so the original icon representations can be released.
     func icon(for record: AppRecord) -> NSImage {
         if let icon = icons[record.path] { return icon }
-        let icon = NSWorkspace.shared.icon(forFile: record.path)
+        let source = NSWorkspace.shared.icon(forFile: record.path)
+        let size = NSSize(width: 48, height: 48)
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 96, pixelsHigh: 96,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        else { return source }
+        rep.size = size
+        guard let context = NSGraphicsContext(bitmapImageRep: rep) else { return source }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        context.imageInterpolation = .high
+        source.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .copy, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+        let icon = NSImage(size: size)
+        icon.addRepresentation(rep)
         icons[record.path] = icon
         return icon
     }

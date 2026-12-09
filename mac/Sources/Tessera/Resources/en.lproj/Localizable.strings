@@ -676,9 +676,12 @@
 
 /* Settings Window */
 "settings.title" = "Settings";
+"settings.menuTitle" = "Settings…";
+"settings.navHeader" = "Application Settings";
 "settings.tab.rules" = "Cleanup Rules";
 "settings.tab.exclusions" = "Whitelist";
-"settings.tab.general" = "General & Cache";
+"settings.tab.general" = "General & Storage";
+"settings.tab.about" = "About";
 "settings.rules.section" = "Precision Cleanup Thresholds";
 "settings.rules.buildDormant" = "Build artifact idle protection";
 "settings.rules.largeFileMin" = "Large file threshold";
@@ -686,18 +689,29 @@
 "settings.rules.dupMin" = "Minimum duplicate file size";
 "settings.rules.noDelay" = "Any age";
 "settings.rules.daysValue" = "%@ days idle";
+"settings.rules.resetDefaults" = "Reset Defaults";
 "settings.rules.footnote" = "Changing thresholds re-evaluates the in-memory tree immediately without a full disk rescan. System paths, sync drives, and the built-in safety database are always protected.";
 "settings.exclusions.explain" = "Files or folders in your whitelist (and their ancestor containers) are never suggested for cleanup or duplicate removal.";
 "settings.exclusions.emptyTitle" = "No Custom Exclusions";
-"settings.exclusions.emptyBody" = "Right-click any item in Clean and choose “Never Suggest”, or add a path below.";
+"settings.exclusions.emptyBody" = "Right-click any item in Clean and choose “Never Suggest”, or add a path above.";
 "settings.exclusions.add" = "Add Path…";
 "settings.exclusions.addPrompt" = "Add to Whitelist";
 "settings.exclusions.remove" = "Remove from Whitelist";
+"settings.general.includeSystemApps" = "Include system apps in Apps view";
+"settings.general.fda" = "Full Disk Access";
 "settings.storage.section" = "Cache & Audit Log";
 "settings.storage.cacheSize" = "Scan snapshot cache";
 "settings.storage.clearCache" = "Clear Cache";
 "settings.storage.cacheCleared" = "Local scan cache cleared. It will rebuild on the next scan.";
 "settings.storage.auditLog" = "Operation audit log";
+"settings.about.appName" = "Tessera";
+"settings.about.tagline" = "Native macOS disk treemap, precision cleanup, complete uninstaller, and read-only privacy audit";
+"settings.about.repository" = "Repository";
+"settings.about.currentVersion" = "Version v%@";
+"settings.about.checkReleases" = "Check Releases";
+"settings.about.license" = "License";
+"settings.about.environment" = "Environment";
+"settings.about.privacyNote" = "Zero background daemons, zero telemetry; read-only scanning, Trash-first removal with Finder Put Back.";
 
 /* M11: External Volumes, Empty Folder & APFS Snapshots */
 "space.location.externalVolumes" = "External Volumes";

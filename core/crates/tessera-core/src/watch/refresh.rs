@@ -2,12 +2,13 @@ use std::{
     collections::HashMap,
     fs, io,
     path::{Component, Path},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use crate::{
     Node, NodeKind, Tree,
     cache::timestamp,
-    scan::{ScanError, ScanOptions, scan, volume_uuid},
+    scan::{ScanError, ScanOptions, scan_cancellable, volume_uuid},
     tree::{HAS_HARDLINKS, NONE},
 };
 
@@ -27,6 +28,22 @@ impl Tree {
         changes: &ChangeSet,
         options: ScanOptions,
     ) -> Result<RefreshResult, ScanError> {
+        self.refresh_cancellable(changes, options, &AtomicBool::new(false))
+    }
+    pub(crate) fn refresh_cancellable(
+        &self,
+        changes: &ChangeSet,
+        options: ScanOptions,
+        cancelled: &AtomicBool,
+    ) -> Result<RefreshResult, ScanError> {
+        let check = || {
+            if cancelled.load(Ordering::Relaxed) {
+                Err(ScanError::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
         let root = self.root_path();
         if self.incomplete || self.nodes().is_empty() {
             return Err(ScanError::at(
@@ -45,7 +62,7 @@ impl Tree {
             changes.event_id
         };
         let full = || -> Result<RefreshResult, ScanError> {
-            let mut tree = scan(root, options)?.tree;
+            let mut tree = scan_cancellable(root, options, cancelled)?.tree;
             tree.metadata.event_id = checkpoint;
             Ok(RefreshResult {
                 tree,
@@ -58,6 +75,7 @@ impl Tree {
         }
         let mut candidates = Vec::new();
         for change in &changes.changes {
+            check()?;
             let Ok(relative) = change.path.strip_prefix(root) else {
                 continue;
             };
@@ -99,7 +117,9 @@ impl Tree {
             }
         }
         if candidates.is_empty() {
+            check()?;
             let mut tree = self.clone();
+            check()?;
             if changes.history_done && checkpoint != 0 {
                 tree.metadata.event_id = checkpoint;
             }
@@ -120,6 +140,7 @@ impl Tree {
         let mut previous = None;
         let mut replacements = HashMap::new();
         for (path, id) in candidates {
+            check()?;
             if previous.is_some_and(|parent| path.starts_with(parent)) {
                 continue;
             }
@@ -129,7 +150,7 @@ impl Tree {
                 Ok(canonical) if canonical == path => {}
                 _ => return full(),
             }
-            let replacement = match scan(path, options) {
+            let replacement = match scan_cancellable(path, options, cancelled) {
                 Ok(result) => result.tree,
                 Err(ScanError::Io { source, .. })
                     if matches!(
@@ -161,6 +182,7 @@ impl Tree {
         tree.metadata.scanned_at = timestamp();
         let mut stack = vec![(self, 0, NONE)];
         while let Some((source, id, parent)) = stack.pop() {
+            check()?;
             let original = &source.nodes()[id as usize];
             if let Some(sibling) = original.next_sibling() {
                 stack.push((source, sibling, parent));
@@ -176,6 +198,7 @@ impl Tree {
             if node.kind() == NodeKind::Directory {
                 // Restore the directory's own allocation before recomputing totals.
                 for (_, child) in source.children(id) {
+                    check()?;
                     node.alloc_size = node.alloc_size.saturating_sub(child.alloc_size);
                     node.logical_size = node.logical_size.saturating_sub(child.logical_size);
                     node.file_count = node.file_count.saturating_sub(child.file_count);
@@ -189,7 +212,9 @@ impl Tree {
                 stack.push((source, child, next));
             }
         }
-        tree.finish();
+        if !tree.finish_while(|| check().is_ok()) {
+            return Err(ScanError::Cancelled);
+        }
         Ok(RefreshResult {
             tree,
             rescanned_subtrees: replacements.len(),
@@ -219,7 +244,7 @@ fn has_hardlinks(node: &Node) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::watch::Change;
+    use crate::{scan::scan, watch::Change};
 
     fn change(path: &Path, recursive: bool) -> Change {
         Change {

@@ -49,6 +49,8 @@ final class CoreTree: @unchecked Sendable {
         try withExtendedLifetime(self) { try body(handle) }
     }
 
+    var isNamesLossy: Bool { withHandle { ts_tree_names_lossy($0) } }
+
     var nodeCount: Int {
         Int(ts_tree_node_count(handle))
     }

@@ -336,7 +336,13 @@ final class AppsTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDe
 final class AppsNSTableView: NSTableView {
     var onQuickLook: (() -> Void)?
 
+    override var acceptsFirstResponder: Bool { !ModalKeyboardGate.isSettingsPresented }
+
     override func keyDown(with event: NSEvent) {
+        if ModalKeyboardGate.isSettingsPresented {
+            if event.keyCode == 53 { super.keyDown(with: event) }
+            return
+        }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option])
         if event.keyCode == 49 && modifiers.isEmpty {
             onQuickLook?()

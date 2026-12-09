@@ -18,7 +18,6 @@ const LOST_EVENTS: u32 = (1 << 1) | (1 << 2) | (1 << 3);
 const HISTORY_DONE: u32 = 1 << 4;
 const ROOT_CHANGED: u32 = 1 << 5;
 const WATCH_VOLUME_CHANGES: u32 = (1 << 6) | (1 << 7);
-const CREATE_NO_DEFER: u32 = 1 << 1;
 const CREATE_WATCH_ROOT: u32 = 1 << 2;
 const UTF8: u32 = 0x0800_0100;
 const SINCE_NOW: u64 = u64::MAX;
@@ -81,7 +80,24 @@ pub fn current_event_id() -> Option<u64> {
     (id > 0).then_some(id)
 }
 
+fn inside_ignored(path: &Path, ignored: &[PathBuf]) -> bool {
+    ignored.iter().any(|root| path.starts_with(root))
+}
+
+fn suppress(
+    path: Option<&Path>,
+    flags: u32,
+    self_filtered_root: bool,
+    ignored: &[PathBuf],
+) -> bool {
+    !self_filtered_root
+        && flags & (MUST_SCAN_SUBDIRS | LOST_EVENTS | ROOT_CHANGED | WATCH_VOLUME_CHANGES) == 0
+        && path.is_some_and(|p| inside_ignored(p, ignored))
+}
+
 struct Pending {
+    self_filtered_root: bool,
+    ignored: Vec<PathBuf>,
     events: ChangeSet,
 }
 
@@ -102,7 +118,19 @@ impl Watcher {
         } else {
             since_event_id
         };
+        let ignored = std::env::home_dir()
+            .into_iter()
+            .flat_map(|home| {
+                [
+                    home.join("Library/Caches/com.b1mango.tessera"),
+                    home.join("Library/Caches/Tessera"),
+                    home.join("Library/Logs/Tessera"),
+                ]
+            })
+            .collect::<Vec<_>>();
         let mut pending = Box::new(Mutex::new(Pending {
+            self_filtered_root: inside_ignored(root, &ignored),
+            ignored,
             events: ChangeSet {
                 event_id: if history_lost {
                     now.unwrap_or(0)
@@ -153,8 +181,8 @@ impl Watcher {
                 &mut context,
                 paths,
                 since,
-                0.05,
-                CREATE_NO_DEFER | CREATE_WATCH_ROOT,
+                0.5,
+                CREATE_WATCH_ROOT,
             )
         };
         // SAFETY: Create has consumed the path list as needed, so release our CF reference.
@@ -255,14 +283,32 @@ unsafe extern "C" fn receive(
         )
     };
     let mut pending = lock(pending);
-    let events = &mut pending.events;
+    let Pending {
+        events,
+        ignored,
+        self_filtered_root,
+    } = &mut *pending;
     for ((&path, &flags), &id) in paths.iter().zip(flags).zip(ids) {
         if flags & HISTORY_DONE != 0 {
             events.history_done = true;
-            continue;
+            if flags & !HISTORY_DONE == 0 {
+                continue;
+            }
         }
         if flags & ROOT_CHANGED != 0 {
             events.root_changed = true;
+        }
+        // Never discard stream integrity signals, even on an excluded path. Skip
+        // ordinary self-writes before advancing the checkpoint: a checkpoint-only
+        // update would otherwise clone the tree and trigger another cache save.
+        let path = (!path.is_null()).then(|| {
+            // SAFETY: Non-null FSEvents paths are NUL-terminated and live until callback return.
+            Path::new(OsStr::from_bytes(
+                unsafe { CStr::from_ptr(path) }.to_bytes(),
+            ))
+        });
+        if suppress(path, flags, *self_filtered_root, ignored) {
+            continue;
         }
         if flags & LOST_EVENTS != 0 || events.changes.len() >= MAX_PENDING_PATHS {
             events.history_lost = true;
@@ -273,14 +319,36 @@ unsafe extern "C" fn receive(
         } else {
             events.event_id = events.event_id.max(id);
         }
-        if events.history_lost || events.root_changed || path.is_null() {
+        if events.history_lost || events.root_changed {
             continue;
         }
-        // SAFETY: This non-null pointer is a callback-owned NUL-terminated path, copied before return.
-        let path = unsafe { CStr::from_ptr(path) };
+        let Some(path) = path else { continue };
         events.changes.push(Change {
-            path: PathBuf::from(OsStr::from_bytes(path.to_bytes())),
+            path: path.to_owned(),
             recursive: flags & (MUST_SCAN_SUBDIRS | WATCH_VOLUME_CHANGES) != 0,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn explicit_cache_root_and_integrity_events_are_visible() {
+        let cache = Path::new("/Users/example/Library/Caches/com.b1mango.tessera");
+        let ignored = [cache.to_owned()];
+        let child = cache.join("snapshots");
+        for root in [cache, child.as_path()] {
+            assert!(!suppress(
+                Some(&child),
+                0,
+                inside_ignored(root, &ignored),
+                &ignored
+            ));
+        }
+        assert!(suppress(Some(&child), 0, false, &ignored));
+        for flag in [MUST_SCAN_SUBDIRS, LOST_EVENTS, ROOT_CHANGED] {
+            assert!(!suppress(Some(&child), flag, false, &ignored));
+        }
     }
 }

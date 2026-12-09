@@ -2,7 +2,10 @@ use std::{
     ffi::{CStr, c_char},
     path::Path,
     ptr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::{
@@ -11,7 +14,7 @@ use crate::{
     watch::{ChangeSet, Watcher},
 };
 
-pub const TS_ABI_VERSION: u32 = 1;
+pub const TS_ABI_VERSION: u32 = 2;
 pub const TS_RECT_FLAG_DIR: u8 = 1 << 0;
 pub const TS_RECT_FLAG_CLEANABLE: u8 = 1 << 1;
 pub const TS_RECT_FLAG_SELECTED: u8 = 1 << 2;
@@ -147,6 +150,13 @@ pub extern "C" fn ts_tree_builder_free(builder: *mut TsTreeBuilder) {
     }
 }
 
+/// Whether paths in this snapshot lost filename bytes. A missing handle is unsafe to act on.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_tree_names_lossy(tree: *const TsTree) -> bool {
+    // SAFETY: A non-null tree is a live immutable handle for the duration of this call.
+    unsafe { tree.as_ref() }.is_none_or(|tree| tree.0.names_lossy)
+}
+
 /// Returns the number of nodes, or 0 for NULL. A non-NULL tree must be live.
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_tree_node_count(tree: *const TsTree) -> u32 {
@@ -224,6 +234,10 @@ pub const TS_WATCH_UPDATED: i32 = 1;
 
 pub struct TsScan(ScanSession);
 pub struct TsWatch {
+    cancelled: Arc<AtomicBool>,
+    state: WatchState,
+}
+struct WatchState {
     stream: Watcher,
     snapshot: Arc<Tree>,
     retry: Option<ChangeSet>,
@@ -644,12 +658,15 @@ pub extern "C" fn ts_watch_start(tree: *const TsTree, use_private_size: bool) ->
         ptr::null_mut(),
         |stream| {
             Box::into_raw(Box::new(TsWatch {
-                stream,
-                snapshot: Arc::clone(&tree.0),
-                retry: None,
-                options: ScanOptions {
-                    use_private_size,
-                    ..ScanOptions::default()
+                cancelled: Arc::default(),
+                state: WatchState {
+                    stream,
+                    snapshot: Arc::clone(&tree.0),
+                    retry: None,
+                    options: ScanOptions {
+                        use_private_size,
+                        ..ScanOptions::default()
+                    },
                 },
             }))
         },
@@ -665,41 +682,63 @@ pub extern "C" fn ts_watch_refresh(
     flush: bool,
     out_tree: *mut *mut TsTree,
 ) -> i32 {
-    if out_tree.is_null() {
+    if out_tree.is_null() || watcher.is_null() {
         return TS_WATCH_ERROR;
     }
-    // SAFETY: out_tree is writable and separate from the exclusively borrowed watch handle.
-    let watcher = unsafe {
+    // SAFETY: The owner exclusively borrows state and the output. Concurrent cancel
+    // only borrows the separate immutable Arc field, never the entire watcher.
+    let (state, cancelled) = unsafe {
         out_tree.write(ptr::null_mut());
-        watcher.as_mut()
+        (&mut (*watcher).state, &(*watcher).cancelled)
     };
-    let Some(watcher) = watcher else {
-        return TS_WATCH_ERROR;
-    };
-    let changes = watcher
-        .retry
-        .take()
-        .unwrap_or_else(|| watcher.stream.poll(flush));
-    if changes.is_empty()
-        && (!changes.history_done
-            || changes.event_id == 0
-            || changes.event_id == watcher.snapshot.metadata().event_id)
-    {
+    let mut retry = state.retry.take();
+    let mut updated = false;
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return TS_WATCH_ERROR;
+        }
+        let drain_after = flush && retry.is_some();
+        let changes = retry.take().unwrap_or_else(|| state.stream.poll(flush));
+        if !changes.is_empty()
+            || (changes.history_done
+                && changes.event_id != 0
+                && changes.event_id != state.snapshot.metadata().event_id)
+        {
+            match state
+                .snapshot
+                .refresh_cancellable(&changes, state.options, cancelled)
+            {
+                Ok(result) => {
+                    state.snapshot = Arc::new(result.tree);
+                    updated = true;
+                }
+                Err(_) => {
+                    state.retry = Some(changes);
+                    return TS_WATCH_ERROR;
+                }
+            }
+        }
+        if !drain_after {
+            break;
+        }
+    }
+    if !updated {
         return TS_WATCH_IDLE;
     }
-    match watcher.snapshot.refresh(&changes, watcher.options) {
-        Ok(result) => {
-            watcher.snapshot = Arc::new(result.tree);
-            // SAFETY: out_tree is still writable and does not alias the watcher.
-            unsafe {
-                out_tree.write(tree_handle(Arc::clone(&watcher.snapshot)));
-            }
-            TS_WATCH_UPDATED
-        }
-        Err(_) => {
-            watcher.retry = Some(changes);
-            TS_WATCH_ERROR
-        }
+    // SAFETY: out_tree is separate writable storage owned by the caller.
+    unsafe {
+        out_tree.write(tree_handle(Arc::clone(&state.snapshot)));
+    }
+    TS_WATCH_UPDATED
+}
+
+/// Thread-safe cancellation. Caller must keep the watch alive through this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_watch_cancel(watcher: *const TsWatch) {
+    if !watcher.is_null() {
+        // SAFETY: Only this immutable field is borrowed across threads, with free excluded.
+        let cancelled = unsafe { &(*watcher).cancelled };
+        cancelled.store(true, Ordering::Relaxed);
     }
 }
 
@@ -751,6 +790,7 @@ pub struct TsCleanItem {
     pub rule_index: usize,
     pub node_id: u32,
     pub dormant_days: u32,
+    pub min_dormant_days: u32,
 }
 #[repr(C)]
 pub struct TsCleanRule {
@@ -847,6 +887,7 @@ pub extern "C" fn ts_clean_plan_item(
                 alloc_size: v.alloc_size,
                 rule_index: v.rule_index,
                 dormant_days: v.dormant_days,
+                min_dormant_days: v.min_dormant_days,
                 anchor: v.anchor.as_deref().map_or(TsStr::EMPTY, TsStr::borrowed),
             },
         );
@@ -965,6 +1006,75 @@ unsafe fn excluded_paths(paths: *const *const c_char, count: usize) -> Option<Ve
         .collect()
 }
 
+/// Caller lends a terminated path and `count` terminated absolute exclusions.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_clean_directory_is_safe(
+    path: *const c_char,
+    paths: *const *const c_char,
+    count: usize,
+    original: *const c_char,
+    rule_id: *const c_char,
+    expected_anchor: *const c_char,
+    min_dormant_days: u32,
+    now_unix: u32,
+    device: u64,
+    inode: u64,
+) -> bool {
+    // SAFETY: All strings and the exclusion array are borrowed for this call.
+    let (Some(path), Some(original), Some(rule), Some(excludes), anchor) = (unsafe {
+        (
+            c_path(path),
+            c_path(original),
+            c_path(rule_id),
+            excluded_paths(paths, count),
+            c_path(expected_anchor),
+        )
+    }) else {
+        return false;
+    };
+    if !expected_anchor.is_null() && anchor.is_none() {
+        return false;
+    }
+    crate::clean::directory_is_safe(
+        path,
+        &excludes,
+        crate::clean::DirectoryCheck {
+            original,
+            rule_id: rule.to_str().unwrap_or(""),
+            expected_anchor: anchor.and_then(Path::to_str),
+            min_days: min_dormant_days,
+            now: now_unix,
+            identity: (device, inode),
+        },
+    )
+}
+/// Caller lends a terminated path and exactly 32 initialized digest bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_dedup_verify_digest(
+    path: *const c_char,
+    expected_dev: u64,
+    expected_ino: u64,
+    expected_size: u64,
+    expected_mtime_sec: i64,
+    expected_mtime_nsec: u32,
+    expected_digest: *const u8,
+) -> bool {
+    // SAFETY: Both non-null inputs are readable for this call; a byte array needs no alignment.
+    let (Some(path), Some(hash)) = (unsafe { c_path(path) }, unsafe {
+        expected_digest.cast::<[u8; 32]>().as_ref()
+    }) else {
+        return false;
+    };
+    crate::dedup::verify_digest(
+        path,
+        expected_dev,
+        expected_ino,
+        expected_size,
+        expected_mtime_sec,
+        expected_mtime_nsec,
+        hash,
+    )
+}
 pub struct TsDedupSession(crate::dedup::DedupSession);
 pub struct TsDedupReport(Arc<crate::dedup::DedupReport>);
 #[repr(C)]
@@ -1018,6 +1128,7 @@ pub struct TsDedupGroup {
 }
 #[repr(C)]
 pub struct TsDedupEntry {
+    pub shared_blocks: bool,
     pub path: TsStr,
     pub dev: u64,
     pub ino: u64,
@@ -1175,6 +1286,7 @@ pub extern "C" fn ts_dedup_report_entry(
         Err(e) => -(e.duration().as_nanos() as i128),
     };
     *out = TsDedupEntry {
+        shared_blocks: entry.shared_blocks,
         path: TsStr::borrowed(path),
         dev: id.dev,
         ino: id.ino,
@@ -1446,7 +1558,7 @@ mod tests {
 
     #[test]
     fn ffi_layout_owns_stable_rects_after_tree_is_freed() {
-        assert_eq!(ts_abi_version(), 1);
+        assert_eq!(ts_abi_version(), 2);
         let tree = ts_tree_demo_create();
         assert!(!tree.is_null());
         let count = ts_tree_node_count(tree) as usize;

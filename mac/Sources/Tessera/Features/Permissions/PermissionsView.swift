@@ -6,6 +6,7 @@ import SwiftUI
 /// strictly audited `tccutil reset`.
 struct PermissionsView: View {
     let model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var permissions: PermissionsModel { model.permissions }
 
@@ -17,6 +18,7 @@ struct PermissionsView: View {
                 auditWorkspace
             }
         }
+        .animation(reduceMotion ? nil : TesseraMotion.quick, value: permissions.viewMode)
         .sheet(
             isPresented: Binding(
                 get: { permissions.activeSheet != nil },

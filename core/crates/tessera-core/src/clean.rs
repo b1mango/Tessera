@@ -74,6 +74,7 @@ pub struct CleanItem {
     pub rule_index: usize,
     pub alloc_size: u64,
     pub dormant_days: u32,
+    pub min_dormant_days: u32,
     pub anchor: Option<String>,
 }
 #[derive(Debug)]
@@ -146,6 +147,47 @@ fn browser_region(path: &Path) -> bool {
                 .any(|p| path.ends_with(p))
         })
 }
+// Index literal final components once. A typical file matches no safety suffix,
+// irrespective of how deep its directory is.
+#[derive(Default)]
+struct RegionSuffixes {
+    persistent: Vec<&'static Path>,
+    vm: Vec<&'static Path>,
+    browser: Vec<&'static Path>,
+    browser_parent: Vec<&'static Path>,
+}
+static REGION_SUFFIXES: LazyLock<HashMap<&'static str, RegionSuffixes>> = LazyLock::new(|| {
+    let mut index = HashMap::<&str, RegionSuffixes>::new();
+    for root in &SAFETY.persistent {
+        let p = Path::new(root);
+        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+            index.entry(name).or_default().persistent.push(p);
+        }
+    }
+    for root in &SAFETY.review_only {
+        let p = Path::new(root);
+        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+            index.entry(name).or_default().vm.push(p);
+        }
+    }
+    for root in &SAFETY.browser_roots {
+        let p = Path::new(root);
+        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+            index.entry(name).or_default().browser.push(p);
+        }
+        for parent in p
+            .ancestors()
+            .skip(1)
+            .take_while(|p| *p != Path::new("library/caches"))
+        {
+            if let Some(name) = parent.file_name().and_then(|s| s.to_str()) {
+                index.entry(name).or_default().browser_parent.push(parent);
+            }
+        }
+    }
+    index
+});
+
 fn matches(path: &Path, pattern: &str) -> bool {
     let mut parts = path.iter().rev();
     pattern.rsplit('/').all(|s| {
@@ -175,21 +217,188 @@ fn rule_for(path: &Path) -> Option<usize> {
         .iter()
         .find_map(|&(i, pattern)| matches(path, pattern).then_some(i))
 }
+/// Policy uses the reviewed path even when I/O targets its renamed sibling.
+pub(crate) struct DirectoryCheck<'a> {
+    pub original: &'a Path,
+    pub rule_id: &'a str,
+    pub expected_anchor: Option<&'a str>,
+    pub min_days: u32,
+    pub now: u32,
+    pub identity: (u64, u64),
+}
+
+#[cfg(unix)]
+pub(crate) fn directory_is_safe(
+    root: &Path,
+    excludes: &[String],
+    check: DirectoryCheck<'_>,
+) -> bool {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat};
+    use std::{fs::File, os::unix::fs::MetadataExt};
+    const DIRECTORY: OFlags = OFlags::RDONLY
+        .union(OFlags::CLOEXEC)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::DIRECTORY);
+    let original = check.original;
+    if !root.is_absolute()
+        || root.parent().is_none()
+        || root.parent() != original.parent()
+        || root.canonicalize().as_deref().ok() != Some(root)
+    {
+        return false;
+    }
+    let norm = normalized(original);
+    let exact = rule_for(&norm).map(|i| &RULES[i]);
+    let vm = check.rule_id == "vm-data"
+        && exact.is_some_and(|r| r.base.id == check.rule_id)
+        && SAFETY.review_only.iter().any(|p| norm.ends_with(p));
+    let pure =
+        check.rule_id == "browser-cache" && exact.is_some_and(|r| r.base.id == check.rule_id);
+    let installer = check.rule_id == "download-installer"
+        && norm.parent().is_some_and(|p| p.ends_with("downloads"))
+        && norm.extension().is_some_and(|e| e == "pkg" || e == "mpkg");
+    if excludes
+        .iter()
+        .map(|p| normalized(Path::new(p)))
+        .any(|p| p.starts_with(&norm) || norm.starts_with(p))
+        || norm.ancestors().any(|p| {
+            p.file_name().is_some_and(|s| {
+                s.to_str()
+                    .is_none_or(|n| protected_name(n) || (package(n) && !(installer && p == norm)))
+            })
+        })
+        || (!vm && (inside(&norm, &SAFETY.persistent) || inside(&norm, &SAFETY.review_only)))
+        || (!pure && browser_region(&norm))
+    {
+        return false;
+    }
+    let anchor_ok = || match check.expected_anchor {
+        Some(name) => {
+            Path::new(name).file_name().and_then(|s| s.to_str()) == Some(name)
+                && exact
+                    .is_some_and(|rule| rule.base.id == check.rule_id && anchor_matches(rule, name))
+                && root
+                    .with_file_name(name)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && !dataless(&m))
+        }
+        None => !exact.is_some_and(|r| r.base.id == check.rule_id && !r.anchor_siblings.is_empty()),
+    };
+    if !anchor_ok() {
+        return false;
+    }
+    let Ok(fd) = open(root, DIRECTORY, Mode::empty()) else {
+        return false;
+    };
+    let file = File::from(fd);
+    if !file
+        .metadata()
+        .is_ok_and(|m| (m.dev(), m.ino()) == check.identity && !dataless(&m))
+    {
+        return false;
+    }
+
+    fn walk(file: &File, path: &Path, depth: usize, budget: &mut usize) -> Option<u32> {
+        let before = file.metadata().ok()?;
+        let mut newest = before.mtime().clamp(0, i64::from(u32::MAX)) as u32;
+        if depth > 128 {
+            return None;
+        }
+        for entry in Dir::read_from(file).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_str().ok()?;
+            if name == "." || name == ".." {
+                continue;
+            }
+            *budget = budget.checked_sub(1)?;
+            let lower = name.to_lowercase();
+            let child = path.join(&lower);
+            // Inherited VM/browser regions were checked at the root. A new region
+            // boundary below it is never part of that exception.
+            if protected_name(&lower)
+                || REGION_SUFFIXES.get(lower.as_str()).is_some_and(|s| {
+                    s.persistent
+                        .iter()
+                        .chain(&s.vm)
+                        .chain(&s.browser)
+                        .chain(&s.browser_parent)
+                        .any(|p| child.ends_with(p))
+                })
+            {
+                return None;
+            }
+            let st = statat(file, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+            let kind = FileType::from_raw_mode(st.st_mode);
+            let flags = match kind {
+                FileType::Directory if !package(&lower) => DIRECTORY,
+                FileType::RegularFile => {
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
+                }
+                _ => return None,
+            };
+            let opened = File::from(openat(file, name, flags, Mode::empty()).ok()?);
+            let m = opened.metadata().ok()?;
+            if m.dev() != before.dev()
+                || m.ino() != st.st_ino
+                || dataless(&m)
+                || (m.is_dir() != (kind == FileType::Directory))
+                || (!m.is_dir() && !m.is_file())
+            {
+                return None;
+            }
+            let mtime = if m.is_dir() {
+                walk(&opened, &child, depth + 1, budget)?
+            } else {
+                m.mtime().clamp(0, i64::from(u32::MAX)) as u32
+            };
+            newest = newest.max(mtime);
+        }
+        (before.modified().ok()? == file.metadata().ok()?.modified().ok()?).then_some(newest)
+    }
+    walk(&file, &norm, 0, &mut 250_000)
+        .is_some_and(|mtime| dormant(check.now, mtime, check.min_days))
+        && anchor_ok()
+        && root
+            .symlink_metadata()
+            .is_ok_and(|m| (m.dev(), m.ino()) == check.identity)
+}
+#[cfg(target_os = "macos")]
+fn dataless(meta: &std::fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    meta.st_flags() & crate::scan::SF_DATALESS != 0
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+fn dataless(_: &std::fs::Metadata) -> bool {
+    false
+}
+#[cfg(not(unix))]
+pub(crate) fn directory_is_safe(_: &Path, _: &[String], _: DirectoryCheck<'_>) -> bool {
+    false
+}
+
+fn dormant(now: u32, newest: u32, threshold: u32) -> bool {
+    threshold == 0 || (newest > 0 && now.saturating_sub(newest) / 86400 >= threshold)
+}
+
+fn anchor_matches(rule: &CleanRule, name: &str) -> bool {
+    rule.anchor_siblings.iter().any(|p| {
+        p.strip_prefix('*').map_or_else(
+            || name.eq_ignore_ascii_case(p),
+            |ext| {
+                name.get(name.len().saturating_sub(ext.len())..)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(ext))
+            },
+        )
+    })
+}
+
 fn anchor(tree: &Tree, id: u32, rule: &CleanRule) -> Option<String> {
     let parent = tree.node(id)?.parent()?;
     tree.children(parent).find_map(|(_, n)| {
         let name = tree.node_name(n)?;
         (n.kind() == NodeKind::File
             && n.flags & (DATALESS | NO_PERMISSION) == 0
-            && rule.anchor_siblings.iter().any(|p| {
-                p.strip_prefix('*').map_or_else(
-                    || name.eq_ignore_ascii_case(p),
-                    |ext| {
-                        name.get(name.len().saturating_sub(ext.len())..)
-                            .is_some_and(|s| s.eq_ignore_ascii_case(ext))
-                    },
-                )
-            }))
+            && anchor_matches(rule, name))
         .then(|| name.to_owned())
     })
 }
@@ -215,6 +424,9 @@ pub fn analyze(tree: &Tree, options: &CleanOptions) -> CleanPlan {
     let mut blocked = vec![false; nodes.len()];
     let mut shadow = vec![false; nodes.len()];
     let mut review_only = vec![false; nodes.len()];
+    let mut in_persistent = vec![false; nodes.len()];
+    let mut in_vm = vec![false; nodes.len()];
+    let mut under_browser_root = vec![false; nodes.len()];
     let mut candidates = HashMap::new();
     let mut large = BinaryHeap::new();
     // DFS maintains one normalized path, even on multi-million-node snapshots.
@@ -262,8 +474,26 @@ pub fn analyze(tree: &Tree, options: &CleanOptions) -> CleanPlan {
             continue;
         }
         // Persistent roots only admit the explicitly catalogued, confirm-only VM subtree.
-        let persistent = inside(&path, &SAFETY.persistent);
-        let vm = inside(&path, &SAFETY.review_only);
+        let suffixes = REGION_SUFFIXES.get(name);
+        let ends_with = |patterns: &[&Path]| patterns.iter().any(|p| path.ends_with(p));
+        let index = id as usize;
+        let (persistent, vm, browser) = if let Some(parent) = n.parent() {
+            let parent = parent as usize;
+            (
+                in_persistent[parent] || suffixes.is_some_and(|s| ends_with(&s.persistent)),
+                in_vm[parent] || suffixes.is_some_and(|s| ends_with(&s.vm)),
+                under_browser_root[parent] || suffixes.is_some_and(|s| ends_with(&s.browser)),
+            )
+        } else {
+            (
+                inside(&path, &SAFETY.persistent),
+                inside(&path, &SAFETY.review_only),
+                inside(&path, &SAFETY.browser_roots),
+            )
+        };
+        in_persistent[index] = persistent;
+        in_vm[index] = vm;
+        under_browser_root[index] = browser;
         if persistent && !vm {
             blocked[id as usize] = true;
             if !SAFETY.review_only.iter().any(|s| {
@@ -281,7 +511,9 @@ pub fn analyze(tree: &Tree, options: &CleanOptions) -> CleanPlan {
         if n.alloc_size == 0 || (persistent && !vm) {
             continue;
         }
-        let in_browser = browser_region(&path);
+        // A browser root protects all descendants. A prefix such as Caches/Google
+        // protects only that exact path (including a regular file at that path).
+        let in_browser = browser || suffixes.is_some_and(|s| ends_with(&s.browser_parent));
         if !dir
             && !persistent
             && !in_browser
@@ -342,7 +574,7 @@ pub fn analyze(tree: &Tree, options: &CleanOptions) -> CleanPlan {
         } else {
             rule.min_dormant_days
         };
-        if days < threshold || (threshold > 0 && newest[id as usize] == 0) {
+        if !dormant(options.now_unix, newest[id as usize], threshold) {
             blocked[id as usize] = true;
             shadow[id as usize] = true;
             if anchored {
@@ -358,6 +590,7 @@ pub fn analyze(tree: &Tree, options: &CleanOptions) -> CleanPlan {
                 rule_index: index,
                 alloc_size: n.alloc_size,
                 dormant_days: days,
+                min_dormant_days: threshold,
                 anchor: evidence,
             },
         );
@@ -402,6 +635,68 @@ mod tests {
     use super::*;
     use crate::TreeBuilder;
     const NOW: u32 = 100 * 86400;
+    #[cfg(unix)]
+    #[test]
+    fn staged_directory_uses_original_rules_and_live_descendants() -> std::io::Result<()> {
+        use std::{fs, os::unix::fs::MetadataExt};
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        for (relative, id) in [
+            ("Library/Containers/com.docker.docker/Data/vms", "vm-data"),
+            ("Downloads/Vendor.pkg", "download-installer"),
+            ("Downloads/Vendor.mpkg", "download-installer"),
+            (
+                "Library/Caches/Google/Chrome/Default/Cache/Cache_Data",
+                "browser-cache",
+            ),
+            ("repo/target", "project-builds"),
+        ] {
+            let original = base.join(relative);
+            let staged = original.with_file_name(".tessera-test");
+            fs::create_dir_all(&original)?;
+            fs::rename(&original, &staged)?;
+            let pkg = staged.join("installer.pkg");
+            fs::write(&pkg, b"fixture")?;
+            let meta = staged.metadata()?;
+            let anchored = id == "project-builds";
+            let anchor = original.with_file_name("Cargo.toml");
+            let now = meta.mtime() as u32 + 15 * 86400;
+            let safe = || {
+                directory_is_safe(
+                    &staged,
+                    &[],
+                    DirectoryCheck {
+                        original: &original,
+                        rule_id: id,
+                        expected_anchor: anchored.then_some("Cargo.toml"),
+                        min_days: if anchored { 14 } else { 0 },
+                        now,
+                        identity: (meta.dev(), meta.ino()),
+                    },
+                )
+            };
+            if anchored {
+                fs::write(&anchor, b"")?;
+            }
+            assert!(safe(), "{relative}");
+            for name in ["Bookmarks", "CloudKit", "Nested.app"] {
+                let denied = staged.join(name);
+                fs::create_dir(&denied)?;
+                assert!(!safe(), "{relative}/{name}");
+                fs::remove_dir(denied)?;
+            }
+            if anchored {
+                fs::remove_file(&anchor)?;
+                assert!(!safe());
+                fs::write(anchor, b"")?;
+                fs::File::open(pkg)?
+                    .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(u64::from(now)))?;
+                assert!(!safe());
+            }
+            fs::remove_dir_all(staged)?;
+        }
+        Ok(())
+    }
     struct Fixture(TreeBuilder);
     impl Fixture {
         fn new(root: &str) -> Self {
@@ -424,6 +719,55 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn inherited_regions_preserve_nested_files_and_browser_siblings() {
+        let mut f = Fixture::new("/u/Library");
+        let mut expected_large = Vec::new();
+        let mut vm = None;
+        let mut dirs = HashMap::new();
+        for components in [
+            "Caches/Google/Chrome/Profile",
+            "Caches/Google/Other/Profile",
+            "Application Support/Tool/data",
+            "Containers/com.docker.docker/Data/vms/nested",
+        ] {
+            let mut parent = 0;
+            for part in components.split('/') {
+                // Share ancestor nodes, as a real filesystem would.
+                parent = *dirs
+                    .entry((parent, part))
+                    .or_insert_with(|| f.dir(parent, part));
+                if part == "vms" {
+                    vm = Some(parent);
+                }
+            }
+            let file = f.file(parent, "file", 1024, 1);
+            let path = normalized(&Path::new("/u/Library").join(components).join("file"));
+            if !inside(&path, &SAFETY.persistent) && !browser_region(&path) {
+                expected_large.push(file);
+            }
+        }
+        let plan = analyze(
+            &f.0.finish(),
+            &CleanOptions {
+                large_file_min_bytes: 1,
+                ..options()
+            },
+        );
+        assert_eq!(
+            plan.large_files
+                .iter()
+                .map(|f| f.node_id)
+                .collect::<Vec<_>>(),
+            expected_large
+        );
+        assert!(
+            plan.items
+                .iter()
+                .any(|i| Some(i.node_id) == vm && RULES[i.rule_index].base.id == "vm-data")
+        );
+    }
+
     #[test]
     fn anchors_and_max_descendant_mtime() {
         let mut f = Fixture::new("/home/me");
