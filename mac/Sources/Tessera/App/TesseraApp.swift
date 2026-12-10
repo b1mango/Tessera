@@ -123,9 +123,15 @@ struct RootView: View {
     let model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var backdropBlur: CGFloat {
+        (!reduceMotion && model.showsSettings) ? 6 : 0
+    }
+
     var body: some View {
         NavigationSplitView {
             SidebarView(model: model)
+                .blur(radius: backdropBlur, opaque: true)
+                .animation(reduceMotion ? nil : TesseraMotion.emphasized, value: model.showsSettings)
                 .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 280)
         } detail: {
             VStack(spacing: 0) {
@@ -133,6 +139,8 @@ struct RootView: View {
                 detail
                     .animation(reduceMotion ? nil : TesseraMotion.quick, value: model.section)
             }
+            .blur(radius: backdropBlur, opaque: true)
+            .animation(reduceMotion ? nil : TesseraMotion.emphasized, value: model.showsSettings)
             .navigationTitle(model.section.title)
             .navigationSubtitle(subtitle)
         }
@@ -141,6 +149,8 @@ struct RootView: View {
                 Divider()
                 inspector
             }
+            .blur(radius: backdropBlur, opaque: true)
+            .animation(reduceMotion ? nil : TesseraMotion.emphasized, value: model.showsSettings)
             .inspectorColumnWidth(min: 260, ideal: 300, max: 420)
         }
         .toolbar { toolbar }
@@ -432,7 +442,7 @@ struct CapacityBar: View {
         if let impact, !reduceMotion {
             TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
                 let elapsed = max(0, context.date.timeIntervalSince(impact.deliveredAt))
-                barContent(clamped: clamped, baseTint: baseTint, impactElapsed: elapsed < 0.44 ? elapsed : nil)
+                barContent(clamped: clamped, baseTint: baseTint, impactElapsed: elapsed < 0.60 ? elapsed : nil)
             }
             .frame(height: 7)
         } else {
@@ -442,11 +452,11 @@ struct CapacityBar: View {
     }
 
     private func barContent(clamped: Double, baseTint: Color, impactElapsed: TimeInterval?) -> some View {
-        // Gentle vertical breath: 5pt -> 6.4pt -> 5pt over 0.24s.
+        // Gentle vertical breath: 5pt -> 6.5pt -> 5pt over 0.30s as starlight pours in.
         let breath: CGFloat = {
-            guard let t = impactElapsed, t < 0.26 else { return 0 }
-            let phase = sin((t / 0.26) * .pi)
-            return CGFloat(phase) * 1.4
+            guard let t = impactElapsed, t < 0.30 else { return 0 }
+            let phase = sin((t / 0.30) * .pi)
+            return CGFloat(phase) * 1.5
         }()
         let barHeight = 5.0 + breath
 
@@ -463,20 +473,22 @@ struct CapacityBar: View {
                         .frame(width: fillWidth, height: barHeight)
                         .animation(reduceMotion ? nil : TesseraMotion.emphasized, value: clamped)
 
-                    if let t = impactElapsed, t < 0.42 {
-                        let sweepP = t / 0.42
+                    if let t = impactElapsed, t < 0.56 {
+                        let sweepP = t / 0.56
                         let eased = CubicArcSampler.easeOutSilk(sweepP)
-                        let waveWidth = max(28, fillWidth * 0.45)
-                        // Sweep smoothly from the impact right edge leftward across the filled bar.
+                        let waveWidth = max(34, fillWidth * 0.52)
+                        // Celestial starlight shimmer sweeping right-to-left across the bar.
                         let xPos = fillWidth - CGFloat(eased) * (fillWidth + waveWidth)
-                        let alpha = sin(sweepP * .pi) * 0.85
+                        let alpha = sin(sweepP * .pi) * 0.90
 
                         Capsule()
                             .fill(
                                 LinearGradient(
                                     colors: [
-                                        Color.white.opacity(0),
+                                        Color(red: 0.51, green: 0.55, blue: 0.97).opacity(0),
+                                        Color(red: 0.49, green: 0.83, blue: 0.99).opacity(alpha * 0.72),
                                         Color.white.opacity(alpha),
+                                        Color(red: 0.77, green: 0.71, blue: 0.99).opacity(alpha * 0.60),
                                         Color.white.opacity(0),
                                     ],
                                     startPoint: .leading,

@@ -223,8 +223,14 @@ struct AppDragChip: View {
         return item
     }
 
-    @MainActor private static var icon: NSImage {
-        NSApp?.applicationIconImage ?? NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+    @MainActor static var icon: NSImage {
+        if let appIcon = NSApp?.applicationIconImage { return appIcon }
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "png"),
+            let img = NSImage(contentsOf: url)
+        {
+            return img
+        }
+        return NSImage(systemSymbolName: "app.fill", accessibilityDescription: nil) ?? NSImage()
     }
 }
 
@@ -252,7 +258,9 @@ struct BundleDragSource: NSViewRepresentable {
             let item = NSDraggingItem(pasteboardWriter: AppDragChip.pasteboardItem(for: url))
             let point = convert(event.locationInWindow, from: nil)
             let frame = NSRect(x: point.x - 16, y: point.y - 16, width: 32, height: 32)
-            item.setDraggingFrame(frame, contents: NSWorkspace.shared.icon(forFile: url.path))
+            // Use the in-memory bundle icon instead of `NSWorkspace.shared.icon(forFile:)`
+            // so dragging a Desktop test build never triggers macOS's Desktop-folder TCC prompt.
+            item.setDraggingFrame(frame, contents: AppDragChip.icon)
             beginDraggingSession(with: [item], event: event, source: self)
         }
 

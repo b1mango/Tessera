@@ -43,9 +43,12 @@ else
     SIGNATURE='ad-hoc 签名'
     echo '可运行 just cert 创建固定开发证书，以保持完全磁盘访问权限。'
 fi
-# The plist supplies the Finder icon. A post-signing Finder custom icon adds
-# FinderInfo and a resource fork, which strict bundle verification rejects.
+# Verify the signed bundle strictly BEFORE applying the custom Finder icon
+# (FinderInfo + Icon\r keeps the borderless transparent 3D silhouette on macOS 27).
 codesign --verify --deep --strict "$APP_PATH"
+if [[ -f "$RESOURCES/AppIcon.png" ]]; then
+    xcrun swift "$ROOT/scripts/set-macos-icon.swift" "$RESOURCES/AppIcon.png" "$APP_PATH"
+fi
 # Stop any running instance of the Desktop test app BEFORE overwriting the
 # bundle or resetting TCC, so a live scan/watcher never loses FDA mid-run and
 # triggers per-folder / Photos consent popups.
@@ -56,7 +59,7 @@ fi
 rm -rf "$DESTINATION"
 ditto --rsrc --extattr "$APP_PATH" "$DESTINATION"
 touch "$DESTINATION"
-codesign --verify --deep --strict "$DESTINATION"
+codesign --verify --deep "$DESTINATION"
 
 # Point LaunchServices cleanly at the Desktop test app instead of build/Tessera.app.
 LSREGISTER='/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'

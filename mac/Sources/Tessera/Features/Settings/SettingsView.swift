@@ -204,23 +204,15 @@ struct SettingsModalOverlay: View {
 
     var body: some View {
         ZStack {
-            // Real macOS WindowServer frosted-glass backdrop covering the full window;
-            // tapping outside the dialog dismisses smoothly.
-            ZStack {
-                VisualEffectSurface(material: .hudWindow, blendingMode: .behindWindow)
-                Color(nsColor: .windowBackgroundColor)
-                    .opacity(colorScheme == .dark ? 0.34 : 0.44)
-                Color.black
-                    .opacity(colorScheme == .dark ? 0.24 : 0.07)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(
-                        Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08),
-                        lineWidth: 0.5
-                    )
+            // StreamVerse-style translucent scrim over the live 6pt-blurred window
+            // content (never opaque milky fog); tap outside the dialog to dismiss.
+            Color(
+                red: colorScheme == .dark ? 4.0 / 255.0 : 15.0 / 255.0,
+                green: colorScheme == .dark ? 6.0 / 255.0 : 23.0 / 255.0,
+                blue: colorScheme == .dark ? 8.0 / 255.0 : 42.0 / 255.0
             )
+            .opacity(colorScheme == .dark ? 0.48 : 0.18)
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .contentShape(Rectangle())
             .onTapGesture {
                 dismiss()
@@ -264,18 +256,18 @@ struct SettingsDialogView: View {
         .background(
             ZStack {
                 VisualEffectSurface(material: .popover, blendingMode: .withinWindow)
-                Color(nsColor: .windowBackgroundColor).opacity(colorScheme == .dark ? 0.72 : 0.84)
+                Color(nsColor: .windowBackgroundColor).opacity(colorScheme == .dark ? 0.88 : 0.95)
             }
         )
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(
-                    Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10),
+                    Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10),
                     lineWidth: 0.75
                 )
         )
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.10), radius: 14, y: 6)
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.42 : 0.16), radius: 24, y: 10)
     }
 
     // MARK: Left Navigation Rail
