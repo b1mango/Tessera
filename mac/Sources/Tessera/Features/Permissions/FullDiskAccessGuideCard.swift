@@ -109,7 +109,7 @@ struct FullDiskAccessGuideCard: View {
 
                 stepRow(number: 2, title: L10n.string("fda.guide.step2.title")) {
                     HStack(spacing: 12) {
-                        AppDragChip(selection: system.bundleDrag)
+                        AppDragChip()
                         Button(L10n.string("fda.guide.reveal")) {
                             SystemStatusService.revealApplicationInFinder()
                         }
@@ -182,60 +182,10 @@ struct FullDiskAccessGuideCard: View {
     }
 }
 
-/// Writing public.file-url delegates file access to the receiver. For a copy in a
-/// protected location, obtain consent for that single app via the system picker first.
-@MainActor
-@Observable
-final class BundleDragSelection {
-    private let bundle: URL
-    private(set) var dragURL: URL?
-
-    init(bundle: URL) {
-        self.bundle = bundle
-        dragURL = ProtectedLocations.contains(bundle.path) ? nil : bundle
-    }
-
-    func select(_ selected: URL?) {
-        guard let selected, selected.isFileURL, selected.path == bundle.path else { return }
-        dragURL = selected
-    }
-
-    func chooseBundle() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.applicationBundle]
-        panel.directoryURL = bundle.deletingLastPathComponent()
-        panel.nameFieldStringValue = bundle.lastPathComponent
-        panel.message = L10n.format("fda.guide.selectBundle", bundle.lastPathComponent)
-        while panel.runModal() == .OK {
-            select(panel.url)
-            if dragURL != nil {
-                // Put the drop target back in front after the picker closes.
-                NSWorkspace.shared.open(SystemStatusService.fullDiskAccessSettingsURL)
-                return
-            }
-            NSSound.beep()
-        }
-    }
-}
-
-/// Tessera's icon and name; drag it into System Settings › Full Disk Access
+/// Tessera's icon and name; drag it directly into System Settings › Full Disk Access
 /// to add the app when it is not listed yet.
 struct AppDragChip: View {
-    let selection: BundleDragSelection
-
     var body: some View {
-        if let url = selection.dragURL {
-            label(ready: true)
-                .overlay { BundleDragSource(url: url).accessibilityHidden(true) }
-                .help(L10n.string("fda.guide.dragHelp"))
-                .accessibilityLabel(L10n.string("fda.guide.dragHelp"))
-        } else {
-            Button { selection.chooseBundle() } label: { label(ready: false) }
-                .buttonStyle(.plain)
-        }
-    }
-
-    private func label(ready: Bool) -> some View {
         HStack(spacing: 8) {
             Image(nsImage: Self.icon)
                 .resizable()
@@ -244,11 +194,11 @@ struct AppDragChip: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(L10n.string("app.title"))
                     .font(.system(size: 12, weight: .semibold))
-                Text(L10n.string(ready ? "fda.guide.dragHint" : "fda.guide.chooseBundle"))
+                Text(L10n.string("fda.guide.dragHint"))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             }
-            Image(systemName: ready ? "hand.draw" : "folder")
+            Image(systemName: "hand.draw")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
         }
@@ -260,6 +210,9 @@ struct AppDragChip: View {
                 .strokeBorder(Color.primary.opacity(0.15), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
         )
         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay { BundleDragSource(url: SystemStatusService.applicationBundleURL).accessibilityHidden(true) }
+        .help(L10n.string("fda.guide.dragHelp"))
+        .accessibilityLabel(L10n.string("fda.guide.dragHelp"))
     }
 
     // Supply the original URL eagerly. SwiftUI's file drag can stage a second
@@ -284,12 +237,18 @@ struct AppDragChip: View {
 struct BundleDragSource: NSViewRepresentable {
     let url: URL
 
-    func makeNSView(context: Context) -> DragView { DragView() }
-    func updateNSView(_ nsView: DragView, context: Context) { nsView.url = url }
+    func makeNSView(context: Context) -> DragView {
+        let view = DragView()
+        view.url = url
+        return view
+    }
+
+    func updateNSView(_ nsView: DragView, context: Context) {
+        nsView.url = url
+    }
 
     final class DragView: NSView, NSDraggingSource {
         var url: URL?
-        private var scopedURL: URL?
 
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
             true
@@ -306,18 +265,14 @@ struct BundleDragSource: NSViewRepresentable {
         }
 
         override func mouseDragged(with event: NSEvent) {
-            guard let url else { return }
-            if url.startAccessingSecurityScopedResource() { scopedURL = url }
-            let item = NSDraggingItem(pasteboardWriter: AppDragChip.pasteboardItem(for: url))
+            let dragURL = url ?? SystemStatusService.applicationBundleURL
+            let item = NSDraggingItem(pasteboardWriter: AppDragChip.pasteboardItem(for: dragURL))
             let point = convert(event.locationInWindow, from: nil)
             let frame = NSRect(x: point.x - 16, y: point.y - 16, width: 32, height: 32)
+            // Use the in-memory bundle icon instead of `NSWorkspace.shared.icon(forFile:)`
+            // so dragging never triggers any per-folder TCC prompt.
             item.setDraggingFrame(frame, contents: AppDragChip.icon)
             beginDraggingSession(with: [item], event: event, source: self)
-        }
-
-        func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-            scopedURL?.stopAccessingSecurityScopedResource()
-            scopedURL = nil
         }
 
         func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {

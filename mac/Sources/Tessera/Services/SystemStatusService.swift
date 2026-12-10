@@ -232,7 +232,9 @@ enum SystemStatusService {
     }
 
     /// The running application bundle (what the user drags into the list).
-    static var applicationBundleURL: URL { Bundle.main.bundleURL }
+    /// Resolves symlinks (e.g. a Desktop shortcut pointing to `~/Applications`)
+    /// so dragging `public.file-url` targets the non-TCC real bundle directly.
+    static var applicationBundleURL: URL { Bundle.main.bundleURL.resolvingSymlinksInPath() }
 
     @MainActor
     static func revealApplicationInFinder() {

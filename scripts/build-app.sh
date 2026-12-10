@@ -4,7 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_PATH="$ROOT/build/Tessera.app"
 RESOURCES="$ROOT/mac/Sources/Tessera/Resources"
-DESTINATION="$HOME/Desktop/方寸-测试.app"
+INSTALL_APP="$HOME/Applications/方寸-测试.app"
+DESKTOP_LINK="$HOME/Desktop/方寸-测试.app"
 
 (cd "$ROOT/core" && cargo build --release -p tessera-core)
 (cd "$ROOT/mac" && TESSERA_CORE_LIB_DIR="$ROOT/core/target/release" swift build -c release -Xlinker -dead_strip)
@@ -49,23 +50,29 @@ codesign --verify --deep --strict "$APP_PATH"
 if [[ -f "$RESOURCES/AppIcon.png" ]]; then
     xcrun swift "$ROOT/scripts/set-macos-icon.swift" "$RESOURCES/AppIcon.png" "$APP_PATH"
 fi
-# Stop any running instance of the Desktop test app BEFORE overwriting the
-# bundle or resetting TCC, so a live scan/watcher never loses FDA mid-run and
-# triggers per-folder / Photos consent popups.
-if pkill -f "$DESTINATION/Contents/MacOS/Tessera" >/dev/null 2>&1; then
+# Stop any running instance of the test app BEFORE overwriting the bundle or
+# resetting TCC, so a live scan/watcher never loses FDA mid-run and triggers
+# per-folder / Photos consent popups.
+if pkill -f "方寸-测试.app/Contents/MacOS/Tessera" >/dev/null 2>&1; then
     sleep 0.3
 fi
 
-rm -rf "$DESTINATION"
-ditto --rsrc --extattr "$APP_PATH" "$DESTINATION"
-touch "$DESTINATION"
-codesign --verify --deep "$DESTINATION"
+# Install the real test bundle under ~/Applications (a non-TCC location so
+# dragging `public.file-url` into System Settings never triggers a Desktop-folder
+# TCC prompt) and expose a Desktop shortcut at ~/Desktop/方寸-测试.app.
+mkdir -p "$HOME/Applications"
+rm -rf "$INSTALL_APP" "$DESKTOP_LINK"
+ditto --rsrc --extattr "$APP_PATH" "$INSTALL_APP"
+touch "$INSTALL_APP"
+ln -s "$INSTALL_APP" "$DESKTOP_LINK"
+codesign --verify --deep "$INSTALL_APP"
 
-# Point LaunchServices cleanly at the Desktop test app instead of build/Tessera.app.
+# Point LaunchServices cleanly at the ~/Applications test app instead of build/Tessera.app.
 LSREGISTER='/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
 if [[ -x "$LSREGISTER" ]]; then
     "$LSREGISTER" -u "$APP_PATH" >/dev/null 2>&1 || true
-    "$LSREGISTER" -f "$DESTINATION" >/dev/null 2>&1 || true
+    "$LSREGISTER" -u "$DESKTOP_LINK" >/dev/null 2>&1 || true
+    "$LSREGISTER" -f "$INSTALL_APP" >/dev/null 2>&1 || true
 fi
 
 # Make every test build a fresh start: clear stale ad-hoc TCC entries (which
@@ -81,5 +88,5 @@ else
     STATE_NOTE='已保留现有 TCC 授权与偏好（TESSERA_KEEP_STATE=1）'
 fi
 
-echo "已生成 ${DESTINATION}（${SIGNATURE}）。"
+echo "已生成 ${INSTALL_APP}，并已在桌面创建快捷入口 ${DESKTOP_LINK}（${SIGNATURE}）。"
 echo "${STATE_NOTE}"
