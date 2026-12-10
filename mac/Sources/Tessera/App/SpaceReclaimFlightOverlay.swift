@@ -182,7 +182,7 @@ final class SpaceReclaimFlightCoordinator {
                 CGPoint(x: mainWindow.frame.midX, y: mainWindow.frame.midY + mainWindow.frame.height * 0.14)
             }
 
-        let usedFraction = min(max(usedFractionProvider?() ?? 0.55, 0.06), 0.98)
+        let usedFraction = min(max(usedFractionProvider?() ?? 0.55, 0), 1)
         let endScreen: CGPoint
         if let barView = capacityBarView,
             let barWindow = barView.window,
@@ -191,7 +191,7 @@ final class SpaceReclaimFlightCoordinator {
             let inWindow = barView.convert(barView.bounds, to: nil)
             let onScreen = barWindow.convertToScreen(inWindow)
             endScreen = CGPoint(
-                x: onScreen.minX + max(6, onScreen.width * CGFloat(usedFraction)),
+                x: onScreen.minX + max(3, onScreen.width * CGFloat(usedFraction)),
                 y: onScreen.midY
             )
         } else {
@@ -219,8 +219,7 @@ final class SpaceReclaimFlightCoordinator {
         window.ignoresMouseEvents = true
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
-        let topLevel = max(mainWindow.level.rawValue, sheetWindow?.level.rawValue ?? mainWindow.level.rawValue)
-        window.level = NSWindow.Level(rawValue: topLevel + 1)
+        let parent = sheetWindow ?? mainWindow
 
         let sampler = CubicArcSampler(start: startLocal, end: endLocal)
         let contentView = StarlightStreamCanvasView(
@@ -234,10 +233,12 @@ final class SpaceReclaimFlightCoordinator {
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         window.contentView = hosting
 
-        mainWindow.addChildWindow(window, ordered: .above)
+        // AppKit inherits the parent’s level. A child of the document window
+        // sorts behind its attached sheet even when ordered above the document.
+        parent.addChildWindow(window, ordered: .above)
         window.orderFront(nil)
         self.overlayWindow = window
-        self.attachedParentWindow = mainWindow
+        self.attachedParentWindow = parent
 
         impactTask = Task { [weak self] in
             let impactNanos = UInt64(Self.leadArrivalTime * 1_000_000_000)

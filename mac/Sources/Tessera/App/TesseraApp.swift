@@ -130,7 +130,7 @@ struct RootView: View {
     var body: some View {
         NavigationSplitView {
             SidebarView(model: model)
-                .blur(radius: backdropBlur, opaque: true)
+                .blur(radius: backdropBlur)
                 .animation(reduceMotion ? nil : TesseraMotion.emphasized, value: model.showsSettings)
                 .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 280)
         } detail: {
@@ -139,7 +139,7 @@ struct RootView: View {
                 detail
                     .animation(reduceMotion ? nil : TesseraMotion.quick, value: model.section)
             }
-            .blur(radius: backdropBlur, opaque: true)
+            .blur(radius: backdropBlur)
             .animation(reduceMotion ? nil : TesseraMotion.emphasized, value: model.showsSettings)
             .navigationTitle(model.section.title)
             .navigationSubtitle(subtitle)
@@ -149,7 +149,7 @@ struct RootView: View {
                 Divider()
                 inspector
             }
-            .blur(radius: backdropBlur, opaque: true)
+            .blur(radius: backdropBlur)
             .animation(reduceMotion ? nil : TesseraMotion.emphasized, value: model.showsSettings)
             .inspectorColumnWidth(min: 260, ideal: 300, max: 420)
         }

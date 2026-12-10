@@ -279,6 +279,8 @@
 "fda.guide.alternatives" = "Not now:";
 "fda.guide.chooseFolder" = "Choose Folder";
 "fda.guide.demo" = "Demo Treemap";
+"fda.guide.chooseBundle" = "Select this app to enable dragging";
+"fda.guide.selectBundle" = "Select the running copy of %@ to drag it into System Settings.";
 "fda.guide.dragHint" = "Drag into Settings list";
 "fda.guide.dragHelp" = "Drag the Tessera icon into the Full Disk Access list to add it";
 

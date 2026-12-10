@@ -279,6 +279,8 @@
 "fda.guide.alternatives" = "暂不授权：";
 "fda.guide.chooseFolder" = "选择文件夹";
 "fda.guide.demo" = "演示树图";
+"fda.guide.chooseBundle" = "先选取方寸，再拖入列表";
+"fda.guide.selectBundle" = "请选择当前运行的「%@」，以便将它拖入系统设置。";
 "fda.guide.dragHint" = "拖入系统设置列表";
 "fda.guide.dragHelp" = "把方寸图标拖进「完全磁盘访问权限」列表即可添加";
 

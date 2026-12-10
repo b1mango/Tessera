@@ -33,3 +33,18 @@ import Testing
     #expect(view.acceptsFirstMouse(for: event))
     #expect(view.shouldDelayWindowOrdering(for: event))
 }
+
+@MainActor
+@Test func protectedBundleRequiresSelectingTheRunningCopy() {
+    let bundle = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Desktop/方寸-测试.app", isDirectory: true)
+    let selection = BundleDragSelection(bundle: bundle)
+    #expect(selection.dragURL == nil)
+    selection.select(nil)
+    selection.select(URL(fileURLWithPath: "/Applications/方寸-测试.app", isDirectory: true))
+    #expect(selection.dragURL == nil)
+    selection.select(bundle)
+    #expect(selection.dragURL == bundle)
+    let installed = URL(fileURLWithPath: "/Applications/Tessera.app", isDirectory: true)
+    #expect(BundleDragSelection(bundle: installed).dragURL == installed)
+}

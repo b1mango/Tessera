@@ -57,6 +57,7 @@ enum AppearanceMode: String, CaseIterable, Identifiable, Sendable {
 @MainActor
 @Observable
 final class SystemStatusModel {
+    let bundleDrag = BundleDragSelection(bundle: SystemStatusService.applicationBundleURL)
     private(set) var startupVolume: VolumeSnapshot?
     private(set) var hasFullDiskAccess: Bool?
 
