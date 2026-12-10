@@ -496,12 +496,14 @@ struct AppTrashReviewSheet: View {
                 }
             }
             .padding(.top, 8)
-            .padding(.leading, 4)
+            .padding(.leading, 18)
+            .frame(maxWidth: .infinity, alignment: .leading)
         } label: {
             Text(L10n.string("uninstall.review.moreOptions"))
                 .font(TesseraFont.meta)
                 .foregroundStyle(.secondary)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 4)
     }
 

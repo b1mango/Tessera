@@ -57,9 +57,9 @@ final class AppsModel {
     /// Whether to run `pkgutil --forget` for trashed `.pkg` receipts.
     var forgetPkgReceipts = true
     /// Whether to run `tccutil reset All <bundleID>` BEFORE trashing eligible apps
-    /// (opt-in so cancelled/failed app removals never silently wipe permissions of
-    /// a still-installed app; runs before Trash to avoid macOS `-10814`).
-    var resetTCCBeforeUninstall = false
+    /// (enabled by default so uninstalled apps don't leave unremovable TCC rows behind;
+    /// skipped automatically if another copy of the app remains installed).
+    var resetTCCBeforeUninstall = true
     /// Optional status feedback after launching a bundled uninstaller.
     private(set) var bundledUninstallerResult: CommandActionResult?
     /// Disclosure flags for the simplified uninstall sheet (stored on `@Observable`
@@ -548,7 +548,7 @@ final class AppsModel {
         selectedLeftoverPaths = []
         brewCaskSelectedAppPaths = []
         forgetPkgReceipts = true
-        resetTCCBeforeUninstall = false
+        resetTCCBeforeUninstall = true
         bundledUninstallerResult = nil
         leftoverDetailsExpanded = false
         maybeRelatedExpanded = false

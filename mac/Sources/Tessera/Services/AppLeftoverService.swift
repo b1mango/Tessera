@@ -417,6 +417,33 @@ struct AppLeftoverService: Sendable {
         return UUID(uuidString: String(suffix)) != nil
     }
 
+    /// Reads `CFBundleIdentifier` values from embedded `.appex`, `LoginItems`, `XPCServices`,
+    /// and helper bundles directly inside `appURL` so uninstalling an app also cleanly catches
+    /// its own widget/share-extension containers (e.g. `com.microsoft.Outlook.CalendarWidget`).
+    private static func embeddedBundleIDs(of appURL: URL) -> [String] {
+        let fm = FileManager.default
+        var ids: [String] = []
+        var seen = Set<String>()
+        for (relRoot, ext) in AppOrphanService.embeddedRoots {
+            let dir = appURL.appendingPathComponent(relRoot, isDirectory: true)
+            guard let children = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
+            for child in children where child.pathExtension.lowercased() == ext {
+                let plistURL = child.appendingPathComponent("Contents/Info.plist")
+                let fallbackPlist = child.appendingPathComponent("Info.plist")
+                let targetPlist = fm.fileExists(atPath: plistURL.path) ? plistURL : fallbackPlist
+                guard let dict = NSDictionary(contentsOf: targetPlist),
+                    let bid = dict["CFBundleIdentifier"] as? String,
+                    !bid.isEmpty
+                else { continue }
+                let lower = bid.lowercased()
+                if seen.insert(lower).inserted {
+                    ids.append(bid)
+                }
+            }
+        }
+        return ids
+    }
+
     private static func stem(_ name: String) -> String {
         let suffixes = [".plist", ".savedstate", ".binarycookies", ".log", ".cache"]
         if let suffix = suffixes.first(where: { name.lowercased().hasSuffix($0) }) {
@@ -502,6 +529,16 @@ struct AppLeftoverService: Sendable {
 
         let team = app.teamID.lowercased()
         let teammates = team.isEmpty ? [] : others.filter { $0.teamID.lowercased() == team }
+        let otherBundleIDs = Set(others.map { $0.bundleID.lowercased() }.filter { !$0.isEmpty })
+        let appBundleLower = app.bundleID.lowercased()
+        let exclusiveEmbeddedBundleIDs: [String] = appBundleLower.isEmpty
+            ? []
+            : Self.embeddedBundleIDs(of: app.url).filter { id in
+                let lower = id.lowercased()
+                return lower.hasPrefix(appBundleLower + ".")
+                    && !otherBundleIDs.contains(lower)
+                    && !lower.hasPrefix("com.apple.")
+            }
         let teamNames = Set(teammates.map(\.name)).sorted().joined(separator: ", ")
         let otherZapPaths = Set(teammates.compactMap { zapCatalog.rule(for: $0) }.flatMap { zapPaths(for: $0) })
         let appNames = Set([app.name, app.url.deletingPathExtension().lastPathComponent].compactMap(Self.usefulName))
@@ -614,6 +651,8 @@ struct AppLeftoverService: Sendable {
                 let name = Self.normalizedName(Self.stem(child))
                 if Self.matchesBundleID(app.bundleID, name: child) {
                     add(path, .high, kind, "bundleID", app.bundleID)
+                } else if let extID = exclusiveEmbeddedBundleIDs.first(where: { Self.matchesBundleID($0, name: child) }) {
+                    add(path, .high, kind, "bundleID", extID)
                 } else if !team.isEmpty, leaf.hasPrefix(team + "."), [.groupContainers, .applicationScripts].contains(kind) {
                     add(path, .high, kind, "teamID", app.teamID)
                 } else if appNames.contains(name) {

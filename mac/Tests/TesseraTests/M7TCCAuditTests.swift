@@ -424,9 +424,9 @@ struct M7TCCAuditTests {
         }
 
         // Only `uniqueApp` is eligible for pre-trash TCC reset (`dupA` has `dupB` remaining; `symRecord` is a symlink).
-        #expect(!apps.resetTCCBeforeUninstall)
+        // Default is enabled so uninstalled apps don't leave unremovable orphan TCC rows behind.
+        #expect(apps.resetTCCBeforeUninstall)
         #expect(apps.resettableTCCAppCandidates.map { $0.bundleID } == ["com.vendor.unique"])
-        apps.resetTCCBeforeUninstall = true
         await apps.performTrash()
 
         let sequence = events.all

@@ -190,4 +190,72 @@ struct UpdateCheckServiceTests {
         #expect(!model.canBatchReset(accEntry))
         #expect(model.canBatchReset(camEntry))
     }
+
+    @Test("Embedded app extension containers match at high confidence while shared team containers stay protected")
+    func embeddedExtensionLeftoversMatchHighConfidence() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tessera-ext-leftover-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let appsDir = root.appendingPathComponent("Applications", isDirectory: true)
+        let appURL = appsDir.appendingPathComponent("MailDemo.app", isDirectory: true)
+        let extPlistDir = appURL.appendingPathComponent("Contents/PlugIns/CalendarWidget.appex/Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: extPlistDir, withIntermediateDirectories: true)
+        let plistData = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": "com.demo.mail.CalendarWidget"],
+            format: .xml, options: 0
+        )
+        try plistData.write(to: extPlistDir.appendingPathComponent("Info.plist"))
+
+        let xpcPlistDir = appURL.appendingPathComponent("Contents/XPCServices/Downloader.xpc/Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: xpcPlistDir, withIntermediateDirectories: true)
+        let thirdPartyPlist = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": "org.sparkle-project.Downloader"],
+            format: .xml, options: 0
+        )
+        try thirdPartyPlist.write(to: xpcPlistDir.appendingPathComponent("Info.plist"))
+
+        let teammateURL = appsDir.appendingPathComponent("DocsDemo.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: teammateURL, withIntermediateDirectories: true)
+
+        let extContainer = root.appendingPathComponent("Library/Containers/com.demo.mail.CalendarWidget", isDirectory: true)
+        let extScript = root.appendingPathComponent("Library/Application Scripts/com.demo.mail.CalendarWidget", isDirectory: true)
+        let sharedGroup = root.appendingPathComponent("Library/Group Containers/TEAMDEMO1.Office", isDirectory: true)
+        let thirdPartyXPC = root.appendingPathComponent("Library/Caches/org.sparkle-project.Downloader", isDirectory: true)
+        for dir in [extContainer, extScript, sharedGroup, thirdPartyXPC] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: dir.appendingPathComponent("data"))
+        }
+
+        let mailRecord = AppRecord(
+            path: appURL.path, name: "MailDemo", sizeBytes: 1000, version: "1.0",
+            bundleID: "com.demo.mail", minOS: "", publisher: "Demo", certificate: "",
+            signingKind: .developerID, teamID: "TEAMDEMO1", installDate: nil, modifiedDate: nil,
+            lastUsedDate: nil, installSource: .manual, architecture: .unknown, isSystemLocation: false
+        )
+        let docsRecord = AppRecord(
+            path: teammateURL.path, name: "DocsDemo", sizeBytes: 1000, version: "1.0",
+            bundleID: "com.demo.docs", minOS: "", publisher: "Demo", certificate: "",
+            signingKind: .developerID, teamID: "TEAMDEMO1", installDate: nil, modifiedDate: nil,
+            lastUsedDate: nil, installSource: .manual, architecture: .unknown, isSystemLocation: false
+        )
+
+        let service = AppLeftoverService(
+            home: root.path,
+            systemLibraryRoot: root.appendingPathComponent("SysLib").path,
+            selfBundle: root.appendingPathComponent("Tessera.app"),
+            hasFullDiskAccess: true
+        )
+        let plan = service.buildUninstallPlan(for: mailRecord, allApps: [mailRecord, docsRecord], includeReceiptFiles: false)
+
+        let extItems = plan.leftovers.filter { $0.name == "com.demo.mail.CalendarWidget" }
+        #expect(extItems.count == 2)
+        #expect(extItems.allSatisfy { $0.confidence == .high })
+        #expect(!plan.leftovers.contains { $0.name == "org.sparkle-project.Downloader" })
+
+        let sharedItem = try #require(plan.leftovers.first { $0.name == "TEAMDEMO1.Office" })
+        #expect(sharedItem.confidence == .low)
+        #expect(!sharedItem.defaultSelected)
+    }
 }
