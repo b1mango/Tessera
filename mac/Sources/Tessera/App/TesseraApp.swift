@@ -5,9 +5,7 @@ import SwiftUI
 /// Started from `TesseraMain`, which handles headless command-line modes first.
 struct TesseraApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    // The App value is created once per launch. A plain stored reference avoids
-    // the `@State` macro, whose SwiftUIMacros plugin ships only with Xcode.app.
-    private let model = AppModel()
+    private var model: AppModel { appDelegate.model }
 
     var body: some Scene {
         Window(L10n.string("app.title"), id: "main") {
@@ -23,6 +21,30 @@ struct TesseraApp: App {
 
 /// Lets `swift run` behave like a regular foreground app outside a bundle.
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    // The scene and quit handler must read the same last-known FDA state.
+    @MainActor lazy var model = AppModel()
+    private var privacySettingsRequestedQuit = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // The event is no longer current in applicationWillTerminate.
+        privacySettingsRequestedQuit = FullDiskAccessRelaunch.isPrivacySettingsQuit(
+            NSAppleEventManager.shared().currentAppleEvent
+        )
+        return .terminateNow
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        guard Bundle.main.bundleIdentifier == "com.b1mango.tessera",
+            FullDiskAccessRelaunch.shouldReopen(
+                settingsQuit: privacySettingsRequestedQuit,
+                previousAccess: model.system.hasFullDiskAccess,
+                currentAccess: SystemStatusService.hasFullDiskAccess()
+            )
+        else { return }
+        privacySettingsRequestedQuit = false
+        FullDiskAccessRelaunch.schedule(bundleURL: SystemStatusService.applicationBundleURL)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Use the transparent master PNG for the running Dock icon so macOS 26/27
         // keeps the borderless 3D silhouette instead of wrapping it in a gray plate.
@@ -440,9 +462,9 @@ struct CapacityBar: View {
         let baseTint: Color = fraction > 0.9 ? .orange : .accentColor
 
         if let impact, !reduceMotion {
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+            TimelineView(.animation(minimumInterval: 1.0 / 120.0)) { context in
                 let elapsed = max(0, context.date.timeIntervalSince(impact.deliveredAt))
-                barContent(clamped: clamped, baseTint: baseTint, impactElapsed: elapsed < 0.60 ? elapsed : nil)
+                barContent(clamped: clamped, baseTint: baseTint, impactElapsed: elapsed < 0.54 ? elapsed : nil)
             }
             .frame(height: 7)
         } else {
@@ -452,11 +474,11 @@ struct CapacityBar: View {
     }
 
     private func barContent(clamped: Double, baseTint: Color, impactElapsed: TimeInterval?) -> some View {
-        // Gentle vertical breath: 5pt -> 6.5pt -> 5pt over 0.30s as starlight pours in.
+        // Subtle 1.1pt vertical breath over 0.24s as the fine dust pours in.
         let breath: CGFloat = {
-            guard let t = impactElapsed, t < 0.30 else { return 0 }
-            let phase = sin((t / 0.30) * .pi)
-            return CGFloat(phase) * 1.5
+            guard let t = impactElapsed, t < 0.24 else { return 0 }
+            let phase = sin((t / 0.24) * .pi)
+            return CGFloat(phase) * 1.1
         }()
         let barHeight = 5.0 + breath
 
@@ -473,22 +495,22 @@ struct CapacityBar: View {
                         .frame(width: fillWidth, height: barHeight)
                         .animation(reduceMotion ? nil : TesseraMotion.emphasized, value: clamped)
 
-                    if let t = impactElapsed, t < 0.56 {
-                        let sweepP = t / 0.56
+                    if let t = impactElapsed, t < 0.50 {
+                        let sweepP = t / 0.50
                         let eased = CubicArcSampler.easeOutSilk(sweepP)
-                        let waveWidth = max(34, fillWidth * 0.52)
-                        // Celestial starlight shimmer sweeping right-to-left across the bar.
+                        let waveWidth = max(30, fillWidth * 0.44)
+                        // Clean ice-silver light wave gliding right-to-left across the bar.
                         let xPos = fillWidth - CGFloat(eased) * (fillWidth + waveWidth)
-                        let alpha = sin(sweepP * .pi) * 0.90
+                        let alpha = sin(sweepP * .pi) * 0.85
 
                         Capsule()
                             .fill(
                                 LinearGradient(
                                     colors: [
-                                        Color(red: 0.51, green: 0.55, blue: 0.97).opacity(0),
-                                        Color(red: 0.49, green: 0.83, blue: 0.99).opacity(alpha * 0.72),
+                                        Color.white.opacity(0),
+                                        Color(red: 0.49, green: 0.85, blue: 0.99).opacity(alpha * 0.55),
                                         Color.white.opacity(alpha),
-                                        Color(red: 0.77, green: 0.71, blue: 0.99).opacity(alpha * 0.60),
+                                        Color(red: 0.58, green: 0.77, blue: 0.99).opacity(alpha * 0.45),
                                         Color.white.opacity(0),
                                     ],
                                     startPoint: .leading,

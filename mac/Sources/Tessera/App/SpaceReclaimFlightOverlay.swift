@@ -1,9 +1,10 @@
 import AppKit
 import Observation
+import QuartzCore
 import SwiftUI
 
 /// Impact payload delivered to the bottom-left `CapacityBar` as the leading wave
-/// of the starlight particle stream pours into the bar's filled boundary.
+/// of micro-particles pours into the bar's filled boundary.
 struct CapacityBarImpact: Equatable, Sendable {
     let id: UInt64
     let freedBytes: UInt64
@@ -11,8 +12,8 @@ struct CapacityBarImpact: Equatable, Sendable {
     let deliveredAt: Date
 }
 
-/// Arc-length parameterized cubic Bézier helper so particles glide at a silky
-/// perceptual velocity along the flight curve.
+/// Arc-length parameterized cubic Bézier helper so micro-particles glide at a
+/// silky, uniform perceptual velocity along the laminar curve.
 struct CubicArcSampler: Sendable {
     let start: CGPoint
     let control1: CGPoint
@@ -22,18 +23,18 @@ struct CubicArcSampler: Sendable {
     private let cumulativeLengths: [CGFloat]
     let totalLength: CGFloat
 
-    init(start: CGPoint, end: CGPoint, segments: Int = 64) {
+    init(start: CGPoint, end: CGPoint, segments: Int = 80) {
         self.start = start
         self.end = end
 
         let dx = end.x - start.x
         let dy = end.y - start.y
-        // Lift gently upward-left out of the result sheet, then sweep smoothly
-        // down into the capacity bar at a poised landing angle.
-        let liftY = max(50, min(104, abs(dy) * 0.24))
-        let landY = max(28, min(72, abs(dy) * 0.15))
-        let c1 = CGPoint(x: start.x + dx * 0.22, y: start.y - liftY)
-        let c2 = CGPoint(x: end.x - dx * 0.24, y: end.y - landY)
+        // Poised upward-left lift out of the freed-space header, then a clean
+        // aerodynamic sweep descending gently into the capacity bar tip.
+        let liftY = max(46, min(96, abs(dy) * 0.22))
+        let landY = max(24, min(64, abs(dy) * 0.14))
+        let c1 = CGPoint(x: start.x + dx * 0.20, y: start.y - liftY)
+        let c2 = CGPoint(x: end.x - dx * 0.26, y: end.y - landY)
         self.control1 = c1
         self.control2 = c2
 
@@ -95,7 +96,7 @@ struct CubicArcSampler: Sendable {
 
     /// Unit tangent vector at normalized arc length `s`.
     func tangent(atArcFraction s: CGFloat) -> CGVector {
-        let eps: CGFloat = 0.012
+        let eps: CGFloat = 0.010
         let a = point(atArcFraction: max(0, s - eps))
         let b = point(atArcFraction: min(1, s + eps))
         let vx = b.x - a.x
@@ -110,28 +111,29 @@ struct CubicArcSampler: Sendable {
         return 1.0 - pow(1.0 - t, 3.0)
     }
 
-    /// Gentle ease-in-out glide for starlight stream particles (organic swell & deceleration).
-    static func easeInOutStar(_ x: Double) -> Double {
+    /// Fluid laminar ease: crisp glide out of the sheet, velvet deceleration into the bar.
+    static func easeLaminar(_ x: Double) -> Double {
         let t = min(max(x, 0), 1)
-        // Blended fast-launch + silky ease-out landing.
-        let out = 1.0 - pow(1.0 - t, 2.75)
-        let smooth = t * t * (3.0 - 2.0 * t)
-        return out * 0.72 + smooth * 0.28
+        // Smooth S-inflected ease-out: avoids any abrupt mechanical jump at t=0
+        // while still feeling crisp, airy, and high-framerate.
+        let s = t * t * (3.0 - 2.0 * t)
+        let out = 1.0 - pow(1.0 - t, 2.65)
+        return out * 0.62 + s * 0.38
     }
 }
 
-/// Coordinates the cross-sheet starlight particle stream from the uninstall / clean
+/// Coordinates the cross-sheet 120Hz micro-particle flight from the uninstall / clean
 /// result sheet into the sidebar's bottom-left `CapacityBar`.
 /// Zero CPU and zero window allocation when idle; creates a transient borderless
-/// click-through child window only for the ~1.15s starlight stream.
+/// click-through child window synced to `CADisplayLink` only for the ~0.94s flight.
 @MainActor
 @Observable
 final class SpaceReclaimFlightCoordinator {
     /// Non-nil while the bottom-left capacity bar is displaying its post-impact
-    /// starlight shimmer and freed-space micro badge.
+    /// shimmer and freed-space micro badge.
     private(set) var activeImpact: CapacityBarImpact?
-    /// True strictly during the ~0.62s shimmer sweep so `CapacityBar` mounts
-    /// `TimelineView` only for that brief window (0% idle CPU afterward).
+    /// True strictly during the ~0.58s shimmer sweep so `CapacityBar` animates
+    /// only for that brief window (0% idle CPU afterward).
     private(set) var isBarShimmering = false
     /// Controls the badge fade-out independently so the bar shimmer and badge
     /// linger follow distinct durations.
@@ -143,16 +145,17 @@ final class SpaceReclaimFlightCoordinator {
 
     @ObservationIgnored private var overlayWindow: NSWindow?
     @ObservationIgnored private weak var attachedParentWindow: NSWindow?
+    @ObservationIgnored private weak var activeCanvasView: MicroStarlightFlightView?
     @ObservationIgnored private var flightSequence: UInt64 = 0
     @ObservationIgnored private var impactTask: Task<Void, Never>?
     @ObservationIgnored private var cleanupTask: Task<Void, Never>?
     @ObservationIgnored private var shimmerStopTask: Task<Void, Never>?
     @ObservationIgnored private var badgeDismissTask: Task<Void, Never>?
 
-    /// Time when the leading star cluster lands on the capacity bar.
-    static let leadArrivalTime: TimeInterval = 0.50
+    /// Time when the leading micro-particles reach the capacity bar tip.
+    static let leadArrivalTime: TimeInterval = 0.45
     /// Total lifetime of the transparent overlay window before automatic disposal.
-    static let totalOverlayDuration: TimeInterval = 1.14
+    static let totalOverlayDuration: TimeInterval = 0.96
 
     func trigger(freedBytes: UInt64, permanent: Bool, sourceScreenPoint: CGPoint? = nil) {
         guard freedBytes > 0 else { return }
@@ -202,7 +205,7 @@ final class SpaceReclaimFlightCoordinator {
         if let sheet = sheetWindow {
             overlayFrame = overlayFrame.union(sheet.frame)
         }
-        overlayFrame = overlayFrame.insetBy(dx: -36, dy: -36)
+        overlayFrame = overlayFrame.insetBy(dx: -28, dy: -28)
 
         let startLocal = CGPoint(x: startScreen.x - overlayFrame.minX, y: overlayFrame.maxY - startScreen.y)
         let endLocal = CGPoint(x: endScreen.x - overlayFrame.minX, y: overlayFrame.maxY - endScreen.y)
@@ -222,23 +225,23 @@ final class SpaceReclaimFlightCoordinator {
         let parent = sheetWindow ?? mainWindow
 
         let sampler = CubicArcSampler(start: startLocal, end: endLocal)
-        let contentView = StarlightStreamCanvasView(
+        let flightView = MicroStarlightFlightView(
+            frame: NSRect(origin: .zero, size: overlayFrame.size),
             sampler: sampler,
-            startedAt: Date(),
             totalDuration: Self.totalOverlayDuration,
             seed: seq
         )
-        let hosting = NSHostingView(rootView: contentView)
-        hosting.wantsLayer = true
-        hosting.layer?.backgroundColor = NSColor.clear.cgColor
-        window.contentView = hosting
+        flightView.autoresizingMask = [.width, .height]
+        window.contentView = flightView
 
-        // AppKit inherits the parent’s level. A child of the document window
-        // sorts behind its attached sheet even when ordered above the document.
+        // AppKit inherits the parent's level. Attaching to the sheet (when open)
+        // keeps the particle stream ordered cleanly above the modal sheet.
         parent.addChildWindow(window, ordered: .above)
         window.orderFront(nil)
+        flightView.startDisplayLink()
         self.overlayWindow = window
         self.attachedParentWindow = parent
+        self.activeCanvasView = flightView
 
         impactTask = Task { [weak self] in
             let impactNanos = UInt64(Self.leadArrivalTime * 1_000_000_000)
@@ -282,7 +285,7 @@ final class SpaceReclaimFlightCoordinator {
         shimmerStopTask?.cancel()
         if isBarShimmering {
             shimmerStopTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 640_000_000)
+                try? await Task.sleep(nanoseconds: 580_000_000)
                 guard !Task.isCancelled, let self, self.activeImpact?.id == seq else { return }
                 self.isBarShimmering = false
             }
@@ -290,7 +293,7 @@ final class SpaceReclaimFlightCoordinator {
 
         badgeDismissTask?.cancel()
         badgeDismissTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 2_100_000_000)
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled, let self, self.activeImpact?.id == seq else { return }
             withAnimation(TesseraMotion.exit) {
                 self.showsImpactBadge = false
@@ -306,6 +309,8 @@ final class SpaceReclaimFlightCoordinator {
         impactTask = nil
         cleanupTask?.cancel()
         cleanupTask = nil
+        activeCanvasView?.stopDisplayLink()
+        activeCanvasView = nil
         if let window = overlayWindow {
             attachedParentWindow?.removeChildWindow(window)
             window.orderOut(nil)
@@ -331,7 +336,7 @@ struct CapacityBarAnchorView: NSViewRepresentable {
     }
 }
 
-// MARK: - Starlight Particle Stream Canvas (星辰粒子流)
+// MARK: - 120Hz Native DisplayLink Ultra-Fine Micro-Particle Stream
 
 private struct StarlightPRNG {
     private var state: UInt64
@@ -357,436 +362,398 @@ private struct StarlightPRNG {
     }
 }
 
-/// Atmospheric Starlight Particle Stream rendered at up to 120Hz via SwiftUI `Canvas`.
-/// Precomputes every particle deterministically at init so each frame does zero heap
-/// allocations and delivers refined celestial aesthetics in both Light and Dark modes.
-private struct StarlightStreamCanvasView: View {
-    let sampler: CubicArcSampler
-    let startedAt: Date
-    let totalDuration: TimeInterval
-    private let streamStars: [StreamStar]
-    private let ambientDust: [DriftingStardust]
-    private let impactSparks: [ImpactSpark]
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    private enum StarHue: Int, CaseIterable {
-        case sky = 0       // Glacier Sky Cyan
-        case aurora = 1    // Aurora Teal
-        case indigo = 2    // Twilight Indigo
-        case violet = 3    // Nebula Lavender
-        case champagne = 4 // Warm Starlight Gold
+/// Native AppKit `NSView` driven by `CADisplayLink` at up to 120Hz ProMotion.
+/// Renders ~110 microscopic diamond-dust particles (`0.55pt – 1.35pt`) flowing
+/// in a slender, cohesive laminar stream with crisp velocity-aligned micro-streaks,
+/// delicate 1px diamond glints, and zero chunky neon blobs or muddy background smears.
+@MainActor
+private final class MicroStarlightFlightView: NSView {
+    private enum Tone: Int {
+        case primary   // Glacial sapphire / ice blue
+        case sky       // Crisp sky cyan
+        case mist      // Subtle periwinkle / mist indigo
+        case highlight // Silver-white / warm champagne glint
     }
 
-    private struct StreamStar {
+    private struct MicroMote {
         let delay: TimeInterval
         let duration: TimeInterval
-        let ribbonAmplitude: CGFloat
-        let waveFrequency: Double
-        let wavePhase: Double
-        let radius: CGFloat
-        let streakLength: CGFloat
-        let hue: StarHue
-        let isHeroFlare: Bool
+        let strandIndex: Int
+        let lateralSpread: CGFloat
+        let strandFreq: Double
+        let strandPhase: Double
+        let radius: CGFloat        // Strictly 0.55pt – 1.35pt
+        let streakScale: CGFloat   // Velocity-aligned micro-tail (2.5pt – 6.5pt)
+        let tone: Tone
+        let peakAlpha: CGFloat
         let twinkleFreq: Double
         let twinklePhase: Double
-        let rotationOffset: Double
+        let hasMicroGlint: Bool    // Only 4 razor-thin 1px diamond glints
     }
 
-    private struct DriftingStardust {
+    private struct WakeSpeck {
         let spawnTime: TimeInterval
         let lifetime: TimeInterval
         let originArc: CGFloat
         let normalDrift: CGFloat
         let tangentDrag: CGFloat
-        let radius: CGFloat
-        let hue: StarHue
+        let radius: CGFloat        // Strictly 0.45pt – 0.85pt
+        let tone: Tone
         let twinkleFreq: Double
         let twinklePhase: Double
     }
 
-    private struct ImpactSpark {
+    private struct LandingMist {
         let triggerTime: TimeInterval
         let lifetime: TimeInterval
-        let velocityX: CGFloat
-        let velocityY: CGFloat
-        let radius: CGFloat
-        let hue: StarHue
+        let vx: CGFloat
+        let vy: CGFloat
+        let radius: CGFloat        // Strictly 0.50pt – 0.95pt
+        let tone: Tone
     }
 
-    init(sampler: CubicArcSampler, startedAt: Date, totalDuration: TimeInterval, seed: UInt64) {
+    private let sampler: CubicArcSampler
+    private let totalDuration: TimeInterval
+    private let motes: [MicroMote]
+    private let wakeSpecks: [WakeSpeck]
+    private let landingMist: [LandingMist]
+
+    private var displayLink: CADisplayLink?
+    private var startMediaTime: CFTimeInterval = 0
+    private var currentElapsed: TimeInterval = 0
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    init(frame: NSRect, sampler: CubicArcSampler, totalDuration: TimeInterval, seed: UInt64) {
         self.sampler = sampler
-        self.startedAt = startedAt
         self.totalDuration = totalDuration
 
-        var rng = StarlightPRNG(seed: seed ^ 0x51A7_E9C3_B01F_4D2A)
-        func pickHue(_ r: inout StarlightPRNG) -> StarHue {
+        var rng = StarlightPRNG(seed: seed ^ 0x7A41_9D02_C5F8_31E7)
+        func pickTone(_ r: inout StarlightPRNG) -> Tone {
             let roll = r.unit()
-            if roll < 0.30 { return .sky }
-            if roll < 0.50 { return .aurora }
-            if roll < 0.72 { return .indigo }
-            if roll < 0.88 { return .violet }
-            return .champagne
+            if roll < 0.42 { return .primary }
+            if roll < 0.72 { return .sky }
+            if roll < 0.90 { return .mist }
+            return .highlight
         }
 
-        // 1. 42 curated starlight particles forming a graceful celestial river:
-        //    6 leading/mid hero 4-point star flares + 36 shimmering star beads.
-        var stars: [StreamStar] = []
-        stars.reserveCapacity(42)
-        for i in 0..<42 {
-            let isHero = i < 6
-            let frac = Double(i) / 41.0
-            let delay: TimeInterval = isHero
-                ? Double(i) * 0.042 + rng.range(0, 0.015)
-                : pow(frac, 0.88) * 0.34 + rng.range(0, 0.03)
-            let duration: TimeInterval = isHero
-                ? rng.range(0.49, 0.57)
-                : rng.range(0.48, 0.64)
-            let sign: CGFloat = (i % 2 == 0) ? 1 : -1
-            let amp: CGFloat = isHero
-                ? CGFloat(rng.range(4, 11)) * sign
-                : CGFloat(rng.range(5, 22)) * sign
-            stars.append(
-                StreamStar(
+        // 1. 96 ultra-fine micro-particles sculpted into 3 slender intertwined laminar strands.
+        var builtMotes: [MicroMote] = []
+        builtMotes.reserveCapacity(96)
+        for i in 0..<96 {
+            let frac = Double(i) / 95.0
+            let isGlint = (i == 4 || i == 17 || i == 34 || i == 56)
+            // Tightly paced release over 0.28s so the stream reads as one sleek, continuous silk current.
+            let delay = pow(frac, 0.92) * 0.27 + rng.range(0, 0.022)
+            let duration = rng.range(0.43, 0.54)
+            let strand = i % 3
+            // Narrow aerodynamic envelope: core strands stay within ±4–10pt.
+            let spread = CGFloat(rng.range(-1.0, 1.0)) * (isGlint ? 4.5 : CGFloat(rng.range(3.0, 9.5)))
+            builtMotes.append(
+                MicroMote(
                     delay: delay,
                     duration: duration,
-                    ribbonAmplitude: amp,
-                    waveFrequency: rng.range(1.6, 3.2),
-                    wavePhase: rng.range(0, .pi * 2),
-                    radius: isHero ? CGFloat(rng.range(2.2, 3.0)) : CGFloat(rng.range(1.05, 2.35)),
-                    streakLength: isHero ? CGFloat(rng.range(9, 14)) : CGFloat(rng.range(4, 9.5)),
-                    hue: isHero && i == 0 ? .sky : pickHue(&rng),
-                    isHeroFlare: isHero,
-                    twinkleFreq: rng.range(11, 22),
+                    strandIndex: strand,
+                    lateralSpread: spread,
+                    strandFreq: 1.5 + Double(strand) * 0.45,
+                    strandPhase: Double(strand) * (.pi * 2.0 / 3.0) + rng.range(-0.25, 0.25),
+                    radius: isGlint ? CGFloat(rng.range(1.15, 1.35)) : CGFloat(rng.range(0.55, 1.15)),
+                    streakScale: isGlint ? CGFloat(rng.range(5.5, 7.5)) : CGFloat(rng.range(2.2, 5.8)),
+                    tone: isGlint ? .highlight : pickTone(&rng),
+                    peakAlpha: isGlint ? 0.96 : CGFloat(rng.range(0.52, 0.92)),
+                    twinkleFreq: rng.range(14, 28),
                     twinklePhase: rng.range(0, .pi * 2),
-                    rotationOffset: rng.range(0, .pi * 0.5)
+                    hasMicroGlint: isGlint
                 )
             )
         }
-        self.streamStars = stars
+        self.motes = builtMotes
 
-        // 2. 16 delicate stardust motes shedding softly off the stream with subtle twinkle.
-        var dust: [DriftingStardust] = []
-        dust.reserveCapacity(16)
-        for i in 0..<16 {
-            let arc = CGFloat(0.12 + (Double(i) / 15.0) * 0.72)
-            let spawn = Double(arc) * 0.52 + rng.range(0.02, 0.14)
+        // 2. 26 microscopic wake specks evaporating delicately off the air current.
+        var builtWake: [WakeSpeck] = []
+        builtWake.reserveCapacity(26)
+        for i in 0..<26 {
+            let arc = CGFloat(0.10 + (Double(i) / 25.0) * 0.78)
+            let spawn = Double(arc) * 0.44 + rng.range(0.01, 0.16)
             let side: CGFloat = (i % 2 == 0) ? 1 : -1
-            dust.append(
-                DriftingStardust(
+            builtWake.append(
+                WakeSpeck(
                     spawnTime: spawn,
-                    lifetime: rng.range(0.24, 0.40),
+                    lifetime: rng.range(0.18, 0.30),
                     originArc: arc,
-                    normalDrift: CGFloat(rng.range(9, 24)) * side,
-                    tangentDrag: CGFloat(rng.range(6, 16)),
-                    radius: CGFloat(rng.range(0.95, 1.65)),
-                    hue: pickHue(&rng),
-                    twinkleFreq: rng.range(16, 28),
+                    normalDrift: CGFloat(rng.range(4, 13)) * side,
+                    tangentDrag: CGFloat(rng.range(4, 11)),
+                    radius: CGFloat(rng.range(0.45, 0.85)),
+                    tone: pickTone(&rng),
+                    twinkleFreq: rng.range(18, 32),
                     twinklePhase: rng.range(0, .pi * 2)
                 )
             )
         }
-        self.ambientDust = dust
+        self.wakeSpecks = builtWake
 
-        // 3. 8 subtle horizontal starfall sparks gliding along the CapacityBar axis upon landing.
-        var sparks: [ImpactSpark] = []
-        sparks.reserveCapacity(8)
-        for i in 0..<8 {
-            let dir: CGFloat = (i % 2 == 0) ? -1 : 1
-            sparks.append(
-                ImpactSpark(
-                    triggerTime: 0.49 + Double(i) * 0.042 + rng.range(0, 0.02),
-                    lifetime: rng.range(0.22, 0.34),
-                    velocityX: dir * CGFloat(rng.range(16, 44)),
-                    velocityY: CGFloat(rng.range(-7, 7)),
-                    radius: CGFloat(rng.range(1.0, 1.7)),
-                    hue: pickHue(&rng)
+        // 3. 14 fine horizontal mist specks dispersing cleanly along the CapacityBar axis on impact.
+        var builtLanding: [LandingMist] = []
+        builtLanding.reserveCapacity(14)
+        for i in 0..<14 {
+            // Bias slightly leftward along the filled bar to echo space reclaiming.
+            let dir: CGFloat = (i % 3 == 0) ? 1 : -1
+            builtLanding.append(
+                LandingMist(
+                    triggerTime: 0.44 + Double(i) * 0.024 + rng.range(0, 0.015),
+                    lifetime: rng.range(0.18, 0.28),
+                    vx: dir * CGFloat(rng.range(12, 42)),
+                    vy: CGFloat(rng.range(-4.5, 4.5)),
+                    radius: CGFloat(rng.range(0.50, 0.95)),
+                    tone: pickTone(&rng)
                 )
             )
         }
-        self.impactSparks = sparks
+        self.landingMist = builtLanding
+
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
     }
 
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 120.0)) { context in
-            let elapsed = max(0, context.date.timeIntervalSince(startedAt))
-            Canvas { ctx, _ in
-                guard elapsed <= totalDuration else { return }
-                drawFrame(in: &ctx, elapsed: elapsed)
-            }
-            .allowsHitTesting(false)
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func startDisplayLink() {
+        stopDisplayLink()
+        startMediaTime = CACurrentMediaTime()
+        currentElapsed = 0
+        let link = displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        self.displayLink = link
+        needsDisplay = true
+    }
+
+    func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            stopDisplayLink()
         }
-        .ignoresSafeArea()
     }
 
-    private func paletteColor(_ hue: StarHue, isDark: Bool) -> Color {
+    @objc private func handleDisplayLink(_ link: CADisplayLink) {
+        let elapsed = CACurrentMediaTime() - startMediaTime
+        currentElapsed = max(0, elapsed)
+        if currentElapsed > totalDuration {
+            stopDisplayLink()
+        }
+        needsDisplay = true
+    }
+
+    private func rgba(_ tone: Tone, isDark: Bool) -> (CGFloat, CGFloat, CGFloat) {
         if isDark {
-            switch hue {
-            case .sky: Color(red: 0.49, green: 0.83, blue: 0.99)       // #7DD3FC
-            case .aurora: Color(red: 0.37, green: 0.92, blue: 0.83)    // #5EEAD4
-            case .indigo: Color(red: 0.51, green: 0.55, blue: 0.97)    // #818CF8
-            case .violet: Color(red: 0.77, green: 0.71, blue: 0.99)    // #C4B5FD
-            case .champagne: Color(red: 0.99, green: 0.90, blue: 0.54) // #FDE68A
+            switch tone {
+            case .primary: (0.58, 0.77, 0.99)   // Ice Blue #93C5FD
+            case .sky: (0.49, 0.85, 0.99)       // Crisp Sky #7DD3FC
+            case .mist: (0.65, 0.71, 0.99)      // Whisper Periwinkle #A5B4FC
+            case .highlight: (1.00, 0.98, 0.92) // Warm Starlight Ivory #FFFBEB
             }
         } else {
-            switch hue {
-            case .sky: Color(red: 0.01, green: 0.52, blue: 0.78)       // #0284C7
-            case .aurora: Color(red: 0.05, green: 0.58, blue: 0.53)    // #0D9488
-            case .indigo: Color(red: 0.31, green: 0.27, blue: 0.90)    // #4F46E5
-            case .violet: Color(red: 0.49, green: 0.23, blue: 0.93)    // #7C3AED
-            case .champagne: Color(red: 0.85, green: 0.47, blue: 0.02) // #D97706
+            switch tone {
+            case .primary: (0.15, 0.39, 0.92)   // Slate Sapphire #2563EB
+            case .sky: (0.06, 0.65, 0.91)       // Glacial Sky #0EA5E9
+            case .mist: (0.39, 0.40, 0.95)      // Cool Mist Indigo #6366F1
+            case .highlight: (0.98, 0.99, 1.00) // Pure Optical White
             }
         }
     }
 
-    private func drawFrame(in ctx: inout GraphicsContext, elapsed: TimeInterval) {
-        let isDark = colorScheme == .dark
-        let coreWhite = isDark ? Color(red: 1.0, green: 0.99, blue: 0.97) : Color.white
-        let skyColor = paletteColor(.sky, isDark: isDark)
-        let indigoColor = paletteColor(.indigo, isDark: isDark)
-        let violetColor = paletteColor(.violet, isDark: isDark)
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.clear(bounds)
+        let elapsed = currentElapsed
+        guard elapsed <= totalDuration else { return }
 
-        // 1. Atmospheric origin bloom (0.00s -> 0.28s) as the starlight stream ignites.
-        if elapsed < 0.28 {
-            let p = elapsed / 0.28
-            let alpha = sin(p * .pi) * (isDark ? 0.46 : 0.30)
-            let radius: CGFloat = 10 + CGFloat(CubicArcSampler.easeOutSilk(p)) * 22
-            let rect = CGRect(
-                x: sampler.start.x - radius,
-                y: sampler.start.y - radius,
-                width: radius * 2,
-                height: radius * 2
-            )
-            ctx.fill(
-                Path(ellipseIn: rect),
-                with: .radialGradient(
-                    Gradient(colors: [
-                        coreWhite.opacity(alpha * 0.95),
-                        skyColor.opacity(alpha * 0.65),
-                        indigoColor.opacity(alpha * 0.30),
-                        indigoColor.opacity(0),
-                    ]),
-                    center: sampler.start,
-                    startRadius: 0,
-                    endRadius: radius
-                )
-            )
-        }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        ctx.setShouldAntialias(true)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setLineCap(.round)
 
-        // 2. Subtle atmospheric nebula veil softly uniting the flowing stars.
-        let veilHead = CubicArcSampler.easeInOutStar(min(elapsed / 0.54, 1.0))
-        let veilTail = elapsed <= 0.34
+        // 1. Hairline laminar airflow filament (1.1pt silk whisper guiding the eye; zero muddy smear).
+        let headArc = CubicArcSampler.easeLaminar(min(elapsed / 0.46, 1.0))
+        let tailArc = elapsed <= 0.24
             ? 0.0
-            : CubicArcSampler.easeInOutStar(min((elapsed - 0.34) / 0.56, 1.0))
-        let veilSpan = veilHead - veilTail
-        if veilSpan > 0.015 {
-            let segments = 24
-            let veilAlphaBase: Double = isDark ? 0.16 : 0.11
-            for i in 0..<segments {
-                let f0 = Double(i) / Double(segments)
-                let f1 = Double(i + 1) / Double(segments)
-                let s0 = veilTail + veilSpan * f0
-                let s1 = veilTail + veilSpan * f1
-                let p0 = sampler.point(atArcFraction: CGFloat(s0))
-                let p1 = sampler.point(atArcFraction: CGFloat(s1))
-
-                var path = Path()
-                path.move(to: p0)
-                path.addLine(to: p1)
-
+            : CubicArcSampler.easeLaminar(min((elapsed - 0.24) / 0.50, 1.0))
+        let arcSpan = headArc - tailArc
+        if arcSpan > 0.01 {
+            let steps = 28
+            let (r, g, b) = rgba(.sky, isDark: isDark)
+            let baseOpacity: CGFloat = isDark ? 0.20 : 0.14
+            for i in 0..<steps {
+                let f0 = Double(i) / Double(steps)
+                let f1 = Double(i + 1) / Double(steps)
+                let p0 = sampler.point(atArcFraction: CGFloat(tailArc + arcSpan * f0))
+                let p1 = sampler.point(atArcFraction: CGFloat(tailArc + arcSpan * f1))
                 let mid = (f0 + f1) * 0.5
-                let env = sin(mid * .pi)
-                let blendColor: Color = mid < 0.4 ? violetColor : (mid < 0.72 ? indigoColor : skyColor)
-                ctx.stroke(
-                    path,
-                    with: .color(blendColor.opacity(env * veilAlphaBase)),
-                    style: StrokeStyle(lineWidth: 6 + CGFloat(env) * 14, lineCap: .round)
-                )
+                let env = CGFloat(sin(mid * .pi))
+                ctx.setStrokeColor(red: r, green: g, blue: b, alpha: env * baseOpacity)
+                ctx.setLineWidth(0.5 + env * 1.1)
+                ctx.beginPath()
+                ctx.move(to: p0)
+                ctx.addLine(to: p1)
+                ctx.strokePath()
             }
         }
 
-        // 3. Flowing Starlight River (42 shimmering stars + 6 four-point flares).
-        for star in streamStars {
-            let localElapsed = elapsed - star.delay
-            guard localElapsed >= 0 && localElapsed <= star.duration else { continue }
+        // 2. 96 ultra-fine diamond-dust micro-particles with velocity-aligned micro-streaks.
+        for mote in motes {
+            let localT = elapsed - mote.delay
+            guard localT >= 0 && localT <= mote.duration else { continue }
 
-            let p = localElapsed / star.duration
-            let arc = CGFloat(CubicArcSampler.easeInOutStar(p))
+            let p = localT / mote.duration
+            let arc = CGFloat(CubicArcSampler.easeLaminar(p))
             let basePt = sampler.point(atArcFraction: arc)
             let tan = sampler.tangent(atArcFraction: arc)
             let norm = CGVector(dx: -tan.dy, dy: tan.dx)
 
-            // Smooth spatial envelope: emerges tightly from origin, fans into a
-            // graceful river mid-flight, then funnels cleanly into the bar tip.
-            let envelope = CGFloat(pow(sin(Double(arc) * .pi), 0.85))
-            let wave = CGFloat(sin(Double(arc) * .pi * star.waveFrequency + star.wavePhase))
-            let offset = star.ribbonAmplitude * envelope * (0.45 + 0.55 * wave)
-            let pos = CGPoint(x: basePt.x + norm.dx * offset, y: basePt.y + norm.dy * offset)
+            // Coherent laminar ribbon envelope: needle-tight at start & landing, graceful ~8pt waist mid-arc.
+            let env = CGFloat(pow(sin(Double(arc) * .pi), 0.90))
+            let strandWave = CGFloat(sin(Double(arc) * .pi * mote.strandFreq + mote.strandPhase))
+            let lateral = (mote.lateralSpread * 0.55 + strandWave * 3.2) * env
+            let pos = CGPoint(x: basePt.x + norm.dx * lateral, y: basePt.y + norm.dy * lateral)
 
-            // Smooth entry/exit fade + delicate celestial twinkle.
-            let entryFade = min(p / 0.12, 1.0)
-            let exitFade = min((1.0 - p) / 0.10, 1.0)
-            let twinkle = 0.72 + 0.28 * sin(localElapsed * star.twinkleFreq + star.twinklePhase)
-            let alpha = entryFade * exitFade * twinkle
-            let color = paletteColor(star.hue, isDark: isDark)
+            let entry = min(p / 0.10, 1.0)
+            let exit = min((1.0 - p) / 0.10, 1.0)
+            let twinkle = 0.72 + 0.28 * sin(localT * mote.twinkleFreq + mote.twinklePhase)
+            let alpha = CGFloat(entry * exit * twinkle) * mote.peakAlpha
 
-            // Subtle luminous velocity streak behind each moving star.
-            let streakEnd = CGPoint(x: pos.x - tan.dx * star.streakLength, y: pos.y - tan.dy * star.streakLength)
-            var streak = Path()
-            streak.move(to: streakEnd)
-            streak.addLine(to: pos)
-            ctx.stroke(
-                streak,
-                with: .linearGradient(
-                    Gradient(colors: [
-                        color.opacity(0),
-                        color.opacity((isDark ? 0.55 : 0.48) * alpha),
-                    ]),
-                    startPoint: streakEnd,
-                    endPoint: pos
-                ),
-                style: StrokeStyle(lineWidth: max(0.8, star.radius * 0.85), lineCap: .round)
-            )
+            // Velocity factor peaks mid-flight so fast particles elongate subtly into crisp silk micro-streaks.
+            let speedFactor = CGFloat(sin(p * .pi))
+            let streakLen = mote.streakScale * (0.45 + 0.85 * speedFactor)
 
-            // Soft celestial halo
-            let haloR = star.radius * (star.isHeroFlare ? 4.4 : 3.2)
-            let haloRect = CGRect(x: pos.x - haloR, y: pos.y - haloR, width: haloR * 2, height: haloR * 2)
-            ctx.fill(
-                Path(ellipseIn: haloRect),
-                with: .radialGradient(
-                    Gradient(colors: [
-                        coreWhite.opacity((isDark ? 0.90 : 0.82) * alpha),
-                        color.opacity((isDark ? 0.62 : 0.54) * alpha),
-                        color.opacity(0),
-                    ]),
-                    center: pos,
-                    startRadius: 0.2,
-                    endRadius: haloR
+            let (r, g, b) = rgba(mote.tone, isDark: isDark)
+
+            // Velocity-aligned hairline micro-streak (the key visual cue for buttery 120Hz fluidity).
+            let tailPt = CGPoint(x: pos.x - tan.dx * streakLen, y: pos.y - tan.dy * streakLen)
+            ctx.setStrokeColor(red: r, green: g, blue: b, alpha: alpha * (isDark ? 0.42 : 0.36))
+            ctx.setLineWidth(max(0.55, mote.radius * 0.95))
+            ctx.beginPath()
+            ctx.move(to: tailPt)
+            ctx.addLine(to: pos)
+            ctx.strokePath()
+
+            // Tight micro-sheen (strictly <= 2.5pt radius — crisp optical sparkle, NEVER fat neon blobs).
+            let sheenR = mote.radius * 1.95
+            ctx.setFillColor(red: r, green: g, blue: b, alpha: alpha * (isDark ? 0.34 : 0.28))
+            ctx.fillEllipse(in: CGRect(x: pos.x - sheenR, y: pos.y - sheenR, width: sheenR * 2, height: sheenR * 2))
+
+            // Razor-sharp bright pinpoint core.
+            let coreR = mote.radius * 0.82
+            if isDark || mote.tone == .highlight {
+                ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: min(1.0, alpha * 1.05))
+            } else {
+                // In Light mode, blend white-tinted sapphire core so specks stay crisp against white chrome.
+                ctx.setFillColor(
+                    red: min(1.0, r * 0.55 + 0.45),
+                    green: min(1.0, g * 0.55 + 0.45),
+                    blue: min(1.0, b * 0.55 + 0.45),
+                    alpha: alpha
                 )
-            )
+            }
+            ctx.fillEllipse(in: CGRect(x: pos.x - coreR, y: pos.y - coreR, width: coreR * 2, height: coreR * 2))
 
-            // Crisp starlight core
-            let coreR = star.radius * 0.72
-            let coreRect = CGRect(x: pos.x - coreR, y: pos.y - coreR, width: coreR * 2, height: coreR * 2)
-            ctx.fill(Path(ellipseIn: coreRect), with: .color(coreWhite.opacity(0.98 * alpha)))
+            // 4 razor-thin 1px diamond glints catching light briefly as the stream crests.
+            if mote.hasMicroGlint && speedFactor > 0.35 {
+                let glintAlpha = alpha * CGFloat((speedFactor - 0.35) / 0.65)
+                let arm = 3.2 + CGFloat(twinkle) * 2.2
+                ctx.setStrokeColor(red: r, green: g, blue: b, alpha: glintAlpha * 0.55)
+                ctx.setLineWidth(0.9)
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: pos.x - arm, y: pos.y))
+                ctx.addLine(to: CGPoint(x: pos.x + arm, y: pos.y))
+                ctx.move(to: CGPoint(x: pos.x, y: pos.y - arm * 0.85))
+                ctx.addLine(to: CGPoint(x: pos.x, y: pos.y + arm * 0.85))
+                ctx.strokePath()
 
-            // Delicate 4-point star flare (✦) on the 6 hero stars
-            if star.isHeroFlare {
-                let flareArm = star.radius * CGFloat(2.9 + 0.7 * twinkle)
-                let angle = star.rotationOffset + localElapsed * 1.4
-                drawStarFlare(
-                    in: &ctx,
-                    center: pos,
-                    armLength: flareArm,
-                    angle: angle,
-                    color: coreWhite.opacity(0.92 * alpha),
-                    tint: color.opacity(0.65 * alpha)
-                )
+                ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: glintAlpha * 0.90)
+                ctx.setLineWidth(0.55)
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: pos.x - arm * 0.72, y: pos.y))
+                ctx.addLine(to: CGPoint(x: pos.x + arm * 0.72, y: pos.y))
+                ctx.move(to: CGPoint(x: pos.x, y: pos.y - arm * 0.62))
+                ctx.addLine(to: CGPoint(x: pos.x, y: pos.y + arm * 0.62))
+                ctx.strokePath()
             }
         }
 
-        // 4. Drifting twinkling stardust shedding off the river.
-        for mote in ambientDust {
-            let age = elapsed - mote.spawnTime
-            guard age >= 0 && age <= mote.lifetime else { continue }
-            let p = age / mote.lifetime
+        // 3. 26 microscopic wake specks gently evaporating like mist off glass.
+        for speck in wakeSpecks {
+            let age = elapsed - speck.spawnTime
+            guard age >= 0 && age <= speck.lifetime else { continue }
+            let p = age / speck.lifetime
             let drift = CGFloat(CubicArcSampler.easeOutSilk(p))
-            let origin = sampler.point(atArcFraction: mote.originArc)
-            let tan = sampler.tangent(atArcFraction: mote.originArc)
+            let origin = sampler.point(atArcFraction: speck.originArc)
+            let tan = sampler.tangent(atArcFraction: speck.originArc)
             let norm = CGVector(dx: -tan.dy, dy: tan.dx)
 
             let pos = CGPoint(
-                x: origin.x + norm.dx * mote.normalDrift * drift - tan.dx * mote.tangentDrag * drift,
-                y: origin.y + norm.dy * mote.normalDrift * drift - tan.dy * mote.tangentDrag * drift
+                x: origin.x + norm.dx * speck.normalDrift * drift - tan.dx * speck.tangentDrag * drift,
+                y: origin.y + norm.dy * speck.normalDrift * drift - tan.dy * speck.tangentDrag * drift
             )
-            let twinkle = 0.55 + 0.45 * sin(age * mote.twinkleFreq + mote.twinklePhase)
-            let alpha = (1.0 - p) * (1.0 - p) * twinkle * (isDark ? 0.90 : 0.78)
-            let color = paletteColor(mote.hue, isDark: isDark)
+            let twinkle = 0.55 + 0.45 * sin(age * speck.twinkleFreq + speck.twinklePhase)
+            let alpha = CGFloat((1.0 - p) * (1.0 - p) * twinkle) * (isDark ? 0.80 : 0.66)
+            let r = max(0.35, speck.radius * CGFloat(1.0 - p * 0.5))
+            let (cr, cg, cb) = rgba(speck.tone, isDark: isDark)
 
-            let glowR = mote.radius * 2.8
-            let glowRect = CGRect(x: pos.x - glowR, y: pos.y - glowR, width: glowR * 2, height: glowR * 2)
-            ctx.fill(Path(ellipseIn: glowRect), with: .color(color.opacity(alpha * 0.45)))
-
-            let r = max(0.45, mote.radius * CGFloat(1.0 - p * 0.55))
-            let rect = CGRect(x: pos.x - r, y: pos.y - r, width: r * 2, height: r * 2)
-            ctx.fill(Path(ellipseIn: rect), with: .color(coreWhite.opacity(alpha)))
+            ctx.setFillColor(red: cr, green: cg, blue: cb, alpha: alpha)
+            ctx.fillEllipse(in: CGRect(x: pos.x - r, y: pos.y - r, width: r * 2, height: r * 2))
         }
 
-        // 5. Starfall absorption bloom & horizontal micro-sparks at the CapacityBar tip.
-        let impactStart = 0.47
+        // 4. Crisp, understated landing impulse along the CapacityBar axis.
+        let impactStart = 0.43
         if elapsed >= impactStart {
-            let impactP = min((elapsed - impactStart) / (totalDuration - impactStart), 1.0)
-            // Sustain glow while stars pour in, then softly dim out.
-            let pulse = impactP < 0.25
-                ? (impactP / 0.25)
-                : pow(max(0, 1.0 - (impactP - 0.25) / 0.75), 1.55)
-            let width: CGFloat = 18 + CGFloat(CubicArcSampler.easeOutSilk(impactP)) * 58
-            let height: CGFloat = 6 + CGFloat(pulse) * 6
-            let rippleRect = CGRect(
-                x: sampler.end.x - width * 0.5,
-                y: sampler.end.y - height * 0.5,
-                width: width,
-                height: height
+            let p = min((elapsed - impactStart) / (totalDuration - impactStart), 1.0)
+            let env = p < 0.22 ? (p / 0.22) : pow(max(0, 1.0 - (p - 0.22) / 0.78), 1.8)
+            let w: CGFloat = 10 + CGFloat(CubicArcSampler.easeOutSilk(p)) * 34
+            let h: CGFloat = 3.2 + CGFloat(env) * 2.4
+            let (r, g, b) = rgba(.sky, isDark: isDark)
+            ctx.setFillColor(red: r, green: g, blue: b, alpha: CGFloat(env) * (isDark ? 0.40 : 0.28))
+            let pill = CGPath(
+                roundedRect: CGRect(x: sampler.end.x - w * 0.5, y: sampler.end.y - h * 0.5, width: w, height: h),
+                cornerWidth: h * 0.5,
+                cornerHeight: h * 0.5,
+                transform: nil
             )
-            ctx.fill(
-                Path(roundedRect: rippleRect, cornerRadius: height * 0.5),
-                with: .radialGradient(
-                    Gradient(colors: [
-                        coreWhite.opacity((isDark ? 0.90 : 0.78) * pulse),
-                        skyColor.opacity((isDark ? 0.62 : 0.48) * pulse),
-                        indigoColor.opacity((isDark ? 0.30 : 0.22) * pulse),
-                        indigoColor.opacity(0),
-                    ]),
-                    center: sampler.end,
-                    startRadius: 1,
-                    endRadius: width * 0.5
-                )
-            )
+            ctx.addPath(pill)
+            ctx.fillPath()
         }
 
-        for spark in impactSparks {
-            let age = elapsed - spark.triggerTime
-            guard age >= 0 && age <= spark.lifetime else { continue }
-            let p = age / spark.lifetime
+        for mist in landingMist {
+            let age = elapsed - mist.triggerTime
+            guard age >= 0 && age <= mist.lifetime else { continue }
+            let p = age / mist.lifetime
             let eased = CGFloat(CubicArcSampler.easeOutSilk(p))
-            let pos = CGPoint(
-                x: sampler.end.x + spark.velocityX * eased,
-                y: sampler.end.y + spark.velocityY * eased
-            )
-            let alpha = (1.0 - p) * (1.0 - p) * (isDark ? 0.92 : 0.80)
-            let color = paletteColor(spark.hue, isDark: isDark)
-            let r = max(0.5, spark.radius * CGFloat(1.0 - p * 0.5))
-            let glowR = r * 2.6
-            ctx.fill(
-                Path(ellipseIn: CGRect(x: pos.x - glowR, y: pos.y - glowR, width: glowR * 2, height: glowR * 2)),
-                with: .color(color.opacity(alpha * 0.50))
-            )
-            ctx.fill(
-                Path(ellipseIn: CGRect(x: pos.x - r, y: pos.y - r, width: r * 2, height: r * 2)),
-                with: .color(coreWhite.opacity(alpha))
-            )
+            let pos = CGPoint(x: sampler.end.x + mist.vx * eased, y: sampler.end.y + mist.vy * eased)
+            let alpha = CGFloat((1.0 - p) * (1.0 - p)) * (isDark ? 0.88 : 0.72)
+            let r = max(0.35, mist.radius * CGFloat(1.0 - p * 0.45))
+            let (cr, cg, cb) = rgba(mist.tone, isDark: isDark)
+
+            // Micro horizontal skim streak
+            let prevEased = CGFloat(CubicArcSampler.easeOutSilk(max(0, p - 0.08)))
+            let prevPos = CGPoint(x: sampler.end.x + mist.vx * prevEased, y: sampler.end.y + mist.vy * prevEased)
+            ctx.setStrokeColor(red: cr, green: cg, blue: cb, alpha: alpha * 0.45)
+            ctx.setLineWidth(r * 1.2)
+            ctx.beginPath()
+            ctx.move(to: prevPos)
+            ctx.addLine(to: pos)
+            ctx.strokePath()
+
+            ctx.setFillColor(red: isDark ? 1 : cr, green: isDark ? 1 : cg, blue: isDark ? 1 : cb, alpha: alpha)
+            ctx.fillEllipse(in: CGRect(x: pos.x - r, y: pos.y - r, width: r * 2, height: r * 2))
         }
-    }
-
-    private func drawStarFlare(
-        in ctx: inout GraphicsContext,
-        center: CGPoint,
-        armLength: CGFloat,
-        angle: Double,
-        color: Color,
-        tint: Color
-    ) {
-        let cosA = CGFloat(cos(angle))
-        let sinA = CGFloat(sin(angle))
-        let minor = armLength * 0.68
-
-        var primary = Path()
-        primary.move(to: CGPoint(x: center.x - cosA * armLength, y: center.y - sinA * armLength))
-        primary.addLine(to: CGPoint(x: center.x + cosA * armLength, y: center.y + sinA * armLength))
-        primary.move(to: CGPoint(x: center.x + sinA * minor, y: center.y - cosA * minor))
-        primary.addLine(to: CGPoint(x: center.x - sinA * minor, y: center.y + cosA * minor))
-
-        ctx.stroke(primary, with: .color(tint), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
-        ctx.stroke(primary, with: .color(color), style: StrokeStyle(lineWidth: 0.75, lineCap: .round))
     }
 }
