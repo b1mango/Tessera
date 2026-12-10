@@ -258,4 +258,55 @@ struct UpdateCheckServiceTests {
         #expect(sharedItem.confidence == .low)
         #expect(!sharedItem.defaultSelected)
     }
+
+    @Test("CubicArcSampler smoothly lifts and lands on exact endpoints")
+    func cubicArcSamplerEndpointsAndLift() {
+        let start = CGPoint(x: 680, y: 240)
+        let end = CGPoint(x: 160, y: 760)
+        let sampler = CubicArcSampler(start: start, end: end)
+        #expect(sampler.point(atArcFraction: 0) == start)
+        #expect(sampler.point(atArcFraction: 1) == end)
+        #expect(sampler.totalLength > hypot(end.x - start.x, end.y - start.y))
+        #expect(CubicArcSampler.easeOutSilk(0) == 0)
+        #expect(CubicArcSampler.easeOutSilk(1) == 1)
+        #expect(CubicArcSampler.easeOutSilk(0.5) > 0.75)
+    }
+
+    @MainActor
+    @Test("Virtual test uninstall fixture simulates completion and emits reclaim flight without disk IO")
+    func virtualTestAppSimulatesUninstallAndTriggersFlight() async throws {
+        let suite = "tessera.test.virtual.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let model = AppsModel(defaults: defaults, includeVirtualTestApp: true)
+        model.install([])
+        #expect(model.visibleRecords.first?.path == AppsModel.virtualTestAppPath)
+
+        var reclaimedBytes: UInt64 = 0
+        var reclaimedPermanent: Bool?
+        model.onSpaceReclaimed = { bytes, permanent in
+            reclaimedBytes = bytes
+            reclaimedPermanent = permanent
+        }
+
+        let demo = try #require(model.visibleRecords.first)
+        model.beginUninstall(for: demo)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        #expect(model.trashPhase == .review)
+        #expect(model.highLeftovers.count == 2)
+        #expect(model.hasVerifiedTrashCandidates)
+
+        await model.performTrash(forceStopRunning: false)
+        if case .finished(let report) = model.trashPhase {
+            #expect(report.failed.isEmpty)
+            #expect(report.freedBytes == 1_532_000_000)
+        } else {
+            Issue.record("Expected finished phase after simulated virtual uninstall")
+        }
+        #expect(reclaimedBytes == 1_532_000_000)
+        #expect(reclaimedPermanent == false)
+        // Repeatable fixture stays available in the list for subsequent animation checks.
+        #expect(model.visibleRecords.contains { $0.path == AppsModel.virtualTestAppPath })
+    }
 }

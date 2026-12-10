@@ -124,40 +124,37 @@ struct RootView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ZStack {
-            NavigationSplitView {
-                SidebarView(model: model)
-                    .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 280)
-            } detail: {
-                VStack(spacing: 0) {
-                    Divider()
-                    detail
-                        .animation(reduceMotion ? nil : TesseraMotion.quick, value: model.section)
-                }
-                .navigationTitle(model.section.title)
-                .navigationSubtitle(subtitle)
+        NavigationSplitView {
+            SidebarView(model: model)
+                .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 280)
+        } detail: {
+            VStack(spacing: 0) {
+                Divider()
+                detail
+                    .animation(reduceMotion ? nil : TesseraMotion.quick, value: model.section)
             }
-            .inspector(isPresented: Binding(get: { model.showsInspector }, set: { model.showsInspector = $0 })) {
-                VStack(spacing: 0) {
-                    Divider()
-                    inspector
-                }
-                .inspectorColumnWidth(min: 260, ideal: 300, max: 420)
-            }
-            .toolbar { toolbar }
-            .allowsHitTesting(!model.showsSettings)
-
-            if model.showsSettings {
-                SettingsModalOverlay(model: model)
-                    .zIndex(100)
-            }
+            .navigationTitle(model.section.title)
+            .navigationSubtitle(subtitle)
         }
-        .animation(reduceMotion ? nil : TesseraMotion.smooth, value: model.showsSettings)
+        .inspector(isPresented: Binding(get: { model.showsInspector }, set: { model.showsInspector = $0 })) {
+            VStack(spacing: 0) {
+                Divider()
+                inspector
+            }
+            .inspectorColumnWidth(min: 260, ideal: 300, max: 420)
+        }
+        .toolbar { toolbar }
         .background(
-            WindowChromeConfigurator(
-                showsInspector: model.showsInspector,
-                section: model.section
-            )
+            ZStack {
+                WindowChromeConfigurator(
+                    showsInspector: model.showsInspector,
+                    section: model.section
+                )
+                SettingsWindowPresenter(
+                    model: model,
+                    isPresented: model.showsSettings
+                )
+            }
         )
         .onAppear { model.start() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -331,13 +328,40 @@ private struct SidebarFooter: View {
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
-                    CapacityBar(fraction: volume.usedFraction)
-                    Text(L10n.format("sidebar.capacity", Format.bytes(volume.usedBytes), Format.bytes(volume.availableBytes)))
-                        .font(.system(size: 10.5))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    CapacityBar(
+                        fraction: volume.usedFraction,
+                        impact: model.reclaimFlight.isBarShimmering ? model.reclaimFlight.activeImpact : nil
+                    )
+                    .background(CapacityBarAnchorView(coordinator: model.reclaimFlight))
+
+                    if model.reclaimFlight.showsImpactBadge,
+                        let impact = model.reclaimFlight.activeImpact
+                    {
+                        let key = impact.permanent
+                            ? "sidebar.capacity.reclaimedPermanent"
+                            : "sidebar.capacity.reclaimedTrash"
+                        HStack(spacing: 4) {
+                            Image(systemName: "sparkle")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text(L10n.format(key, Format.bytes(impact.freedBytes)))
+                                .font(.system(size: 10.5, weight: .medium))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color.accentColor)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    } else {
+                        Text(L10n.format("sidebar.capacity", Format.bytes(volume.usedBytes), Format.bytes(volume.availableBytes)))
+                            .font(.system(size: 10.5))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .contentTransition(reduceMotion ? .identity : .numericText(value: Double(volume.availableBytes)))
+                            .animation(reduceMotion ? nil : TesseraMotion.emphasized, value: volume.availableBytes)
+                            .transition(.opacity)
+                    }
                 }
+                .animation(reduceMotion ? nil : TesseraMotion.emphasized, value: model.reclaimFlight.showsImpactBadge)
             }
             HStack(spacing: 6) {
                 Circle()
@@ -394,19 +418,80 @@ private struct SidebarFooter: View {
 }
 
 /// Thin used/total bar; accent until 90 %, then orange.
+/// Responds to `SpaceReclaimFlightCoordinator` impacts with a brief right-to-left
+/// luminous shimmer wave and subtle damped height breath (0% idle CPU when quiet).
 struct CapacityBar: View {
     let fraction: Double
+    var impact: CapacityBarImpact? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        GeometryReader { proxy in
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.primary.opacity(0.10))
-                Capsule()
-                    .fill(fraction > 0.9 ? Color.orange : Color.accentColor)
-                    .frame(width: max(3, proxy.size.width * min(max(fraction, 0), 1)))
+        let clamped = min(max(fraction, 0), 1)
+        let baseTint: Color = fraction > 0.9 ? .orange : .accentColor
+
+        if let impact, !reduceMotion {
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                let elapsed = max(0, context.date.timeIntervalSince(impact.deliveredAt))
+                barContent(clamped: clamped, baseTint: baseTint, impactElapsed: elapsed < 0.44 ? elapsed : nil)
             }
+            .frame(height: 7)
+        } else {
+            barContent(clamped: clamped, baseTint: baseTint, impactElapsed: nil)
+                .frame(height: 7)
         }
-        .frame(height: 5)
+    }
+
+    private func barContent(clamped: Double, baseTint: Color, impactElapsed: TimeInterval?) -> some View {
+        // Gentle vertical breath: 5pt -> 6.4pt -> 5pt over 0.24s.
+        let breath: CGFloat = {
+            guard let t = impactElapsed, t < 0.26 else { return 0 }
+            let phase = sin((t / 0.26) * .pi)
+            return CGFloat(phase) * 1.4
+        }()
+        let barHeight = 5.0 + breath
+
+        return GeometryReader { proxy in
+            let fillWidth = max(3, proxy.size.width * clamped)
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.primary.opacity(0.10))
+                    .frame(height: barHeight)
+
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(baseTint)
+                        .frame(width: fillWidth, height: barHeight)
+                        .animation(reduceMotion ? nil : TesseraMotion.emphasized, value: clamped)
+
+                    if let t = impactElapsed, t < 0.42 {
+                        let sweepP = t / 0.42
+                        let eased = CubicArcSampler.easeOutSilk(sweepP)
+                        let waveWidth = max(28, fillWidth * 0.45)
+                        // Sweep smoothly from the impact right edge leftward across the filled bar.
+                        let xPos = fillWidth - CGFloat(eased) * (fillWidth + waveWidth)
+                        let alpha = sin(sweepP * .pi) * 0.85
+
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(0),
+                                        Color.white.opacity(alpha),
+                                        Color.white.opacity(0),
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: waveWidth, height: barHeight)
+                            .offset(x: xPos)
+                            .frame(width: fillWidth, height: barHeight, alignment: .leading)
+                            .clipShape(Capsule())
+                    }
+                }
+            }
+            .frame(maxHeight: .infinity, alignment: .center)
+        }
     }
 }
 

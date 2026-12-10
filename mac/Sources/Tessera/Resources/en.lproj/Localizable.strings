@@ -822,3 +822,5 @@
 "clean.error.duplicateChanged" = "Skipped safely because this duplicate file changed after review.";
 "clean.error.duplicateRetainedMissing" = "Skipped safely because the retained original changed or disappeared after review.";
 "settings.storage.cacheClearedCount" = "Cleared %@ scan snapshot cache files.";
+"sidebar.capacity.reclaimedTrash" = "+%@ moved to Trash";
+"sidebar.capacity.reclaimedPermanent" = "+%@ freed";

@@ -1,30 +1,232 @@
 import AppKit
 import SwiftUI
 
-/// Centered, blurred-backdrop Settings modal inspired by StreamVerse's calm
+/// Presents `SettingsModalOverlay` in a borderless frosted-glass child `NSPanel`
+/// aligned to the main window's exact frame. Keeping Settings out of `RootView`'s
+/// SwiftUI `ZStack` guarantees `NavigationSplitView` never loses its unified
+/// toolbar safe-area inset (zero top-bar overlap) while delivering true macOS
+/// WindowServer `.behindWindow` frosted-glass blur across the entire window.
+struct SettingsWindowPresenter: NSViewRepresentable {
+    let model: AppModel
+    let isPresented: Bool
+
+    func makeCoordinator() -> SettingsOverlayController {
+        SettingsOverlayController(model: model)
+    }
+
+    func makeNSView(context: Context) -> SettingsHostAnchorView {
+        let view = SettingsHostAnchorView()
+        view.onWindowChange = { [weak controller = context.coordinator] window in
+            controller?.attach(parentWindow: window)
+            controller?.setPresented(isPresented)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: SettingsHostAnchorView, context: Context) {
+        context.coordinator.attach(parentWindow: nsView.window)
+        context.coordinator.setPresented(isPresented)
+    }
+}
+
+final class SettingsHostAnchorView: NSView {
+    var onWindowChange: ((NSWindow?) -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onWindowChange?(window)
+    }
+}
+
+private final class SettingsOverlayPanel: NSPanel {
+    var onEscape: (() -> Void)?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscape?()
+    }
+}
+
+@MainActor
+final class SettingsOverlayController {
+    private let model: AppModel
+    private weak var parentWindow: NSWindow?
+    private var panel: SettingsOverlayPanel?
+    private var resizeObserver: NSObjectProtocol?
+    private var moveObserver: NSObjectProtocol?
+    private var closeObserver: NSObjectProtocol?
+    private var isCurrentlyPresented = false
+
+    init(model: AppModel) {
+        self.model = model
+    }
+
+    func attach(parentWindow: NSWindow?) {
+        if self.parentWindow !== parentWindow {
+            if isCurrentlyPresented {
+                hide(animated: false)
+            }
+            self.parentWindow = parentWindow
+        }
+    }
+
+    func setPresented(_ presented: Bool) {
+        if presented == isCurrentlyPresented { return }
+        if presented {
+            show()
+        } else {
+            hide(animated: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        }
+    }
+
+    private func show() {
+        guard let parent = parentWindow else { return }
+        isCurrentlyPresented = true
+        ModalKeyboardGate.isSettingsPresented = true
+        QuickLookService.shared.close()
+        parent.makeFirstResponder(nil)
+
+        let cornerRadius = Self.windowCornerRadius(for: parent)
+        let panel = SettingsOverlayPanel(
+            contentRect: parent.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
+        panel.level = NSWindow.Level(rawValue: parent.level.rawValue + 1)
+        panel.onEscape = { [weak model] in
+            model?.closeSettings()
+        }
+
+        let rootView = SettingsModalOverlay(model: model, cornerRadius: cornerRadius)
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        panel.contentView = hosting
+
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        panel.alphaValue = reduceMotion ? 1.0 : 0.0
+        parent.addChildWindow(panel, ordered: .above)
+        panel.makeKeyAndOrderFront(nil)
+        self.panel = panel
+
+        if !reduceMotion {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                panel.animator().alphaValue = 1.0
+            }
+        }
+
+        let center = NotificationCenter.default
+        resizeObserver = center.addObserver(
+            forName: NSWindow.didResizeNotification, object: parent, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncFrame() }
+        }
+        moveObserver = center.addObserver(
+            forName: NSWindow.didMoveNotification, object: parent, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncFrame() }
+        }
+        closeObserver = center.addObserver(
+            forName: NSWindow.willCloseNotification, object: parent, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.model.closeSettings()
+                self?.hide(animated: false)
+            }
+        }
+    }
+
+    private func syncFrame() {
+        guard let parent = parentWindow, let panel else { return }
+        panel.setFrame(parent.frame, display: true)
+    }
+
+    private func hide(animated: Bool) {
+        isCurrentlyPresented = false
+        ModalKeyboardGate.isSettingsPresented = false
+        removeObservers()
+        guard let panel else { return }
+        let parent = parentWindow
+        self.panel = nil
+
+        let finish: @MainActor () -> Void = {
+            parent?.removeChildWindow(panel)
+            panel.orderOut(nil)
+            parent?.makeKey()
+        }
+
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                panel.animator().alphaValue = 0.0
+            }, completionHandler: {
+                Task { @MainActor in finish() }
+            })
+        } else {
+            finish()
+        }
+    }
+
+    private func removeObservers() {
+        let center = NotificationCenter.default
+        if let obs = resizeObserver { center.removeObserver(obs); resizeObserver = nil }
+        if let obs = moveObserver { center.removeObserver(obs); moveObserver = nil }
+        if let obs = closeObserver { center.removeObserver(obs); closeObserver = nil }
+    }
+
+    private static func windowCornerRadius(for window: NSWindow) -> CGFloat {
+        if let radius = window.contentView?.superview?.layer?.cornerRadius, radius > 0 {
+            return radius
+        }
+        return ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 ? 16 : 10
+    }
+}
+
+/// Centered, frosted-glass backdrop Settings modal inspired by StreamVerse's calm
 /// split-rail sheet: cleanup rules, exclusion whitelist, general & storage,
 /// and an About view with app identity, repo, environment, and releases link.
 struct SettingsModalOverlay: View {
     let model: AppModel
+    var cornerRadius: CGFloat = 14
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
-            // Backdrop dim over the blurred window content; tap outside to dismiss.
-            Color.black.opacity(colorScheme == .dark ? 0.36 : 0.18)
-                .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    dismiss()
-                }
+            // Real macOS WindowServer frosted-glass backdrop covering the full window;
+            // tapping outside the dialog dismisses smoothly.
+            ZStack {
+                VisualEffectSurface(material: .hudWindow, blendingMode: .behindWindow)
+                Color(nsColor: .windowBackgroundColor)
+                    .opacity(colorScheme == .dark ? 0.34 : 0.44)
+                Color.black
+                    .opacity(colorScheme == .dark ? 0.24 : 0.07)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08),
+                        lineWidth: 0.5
+                    )
+            )
+            .contentShape(Rectangle())
+            .onTapGesture {
+                dismiss()
+            }
 
             SettingsDialogView(model: model, onClose: dismiss)
-                .transition(
-                    reduceMotion
-                        ? .opacity
-                        : .opacity.combined(with: .scale(scale: 0.965))
-                )
         }
         // Hidden Escape key handler so pressing Esc always dismisses smoothly.
         .background(
@@ -33,24 +235,10 @@ struct SettingsModalOverlay: View {
                 .opacity(0)
                 .allowsHitTesting(false)
         )
-        .onAppear {
-            ModalKeyboardGate.isSettingsPresented = true
-            QuickLookService.shared.close()
-            NSApp.keyWindow?.makeFirstResponder(nil)
-        }
-        .onDisappear {
-            ModalKeyboardGate.isSettingsPresented = false
-        }
     }
 
     private func dismiss() {
-        if reduceMotion {
-            model.closeSettings()
-        } else {
-            withAnimation(TesseraMotion.smooth) {
-                model.closeSettings()
-            }
-        }
+        model.closeSettings()
     }
 }
 

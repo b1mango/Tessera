@@ -822,3 +822,5 @@
 "clean.error.duplicateChanged" = "该重复文件在复核后已被修改或替换，已安全跳过。";
 "clean.error.duplicateRetainedMissing" = "该组保留原件在复核后已被移动、删除或修改，为防止清空最后一份副本已跳过整组。";
 "settings.storage.cacheClearedCount" = "已清除 %@ 个扫描快照缓存文件。";
+"sidebar.capacity.reclaimedTrash" = "+%@ 已移入废纸篓";
+"sidebar.capacity.reclaimedPermanent" = "+%@ 空间已释放";

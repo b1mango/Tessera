@@ -228,12 +228,24 @@ struct AppDragChip: View {
     }
 }
 
-private struct BundleDragSource: NSViewRepresentable {
+struct BundleDragSource: NSViewRepresentable {
     func makeNSView(context: Context) -> DragView { DragView() }
     func updateNSView(_ nsView: DragView, context: Context) {}
 
     final class DragView: NSView, NSDraggingSource {
-        override func mouseDown(with event: NSEvent) {}
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+            true
+        }
+
+        override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool {
+            true
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            // Keep System Settings pinned in the foreground while the user grabs
+            // the drag chip from Tessera in the background.
+            NSApp.preventWindowOrdering()
+        }
 
         override func mouseDragged(with event: NSEvent) {
             let url = SystemStatusService.applicationBundleURL

@@ -141,6 +141,7 @@ final class AppModel {
     let space: SpaceModel
     let permissions: PermissionsModel
     let system = SystemStatusModel()
+    let reclaimFlight = SpaceReclaimFlightCoordinator()
 
     @ObservationIgnored private var cachedRenderer: Renderer?
     @ObservationIgnored private var initializedRenderer = false
@@ -179,6 +180,19 @@ final class AppModel {
         let maintenance = self.maintenance
         let permissions = self.permissions
         let system = self.system
+        let reclaimFlight = self.reclaimFlight
+        reclaimFlight.usedFractionProvider = { [weak system] in
+            system?.startupVolume?.usedFraction ?? 0.55
+        }
+        reclaimFlight.onImpact = { [weak system] in
+            _ = system?.refresh()
+        }
+        apps.onSpaceReclaimed = { [weak reclaimFlight] bytes, permanent in
+            reclaimFlight?.trigger(freedBytes: bytes, permanent: permanent)
+        }
+        clean.onSpaceReclaimed = { [weak reclaimFlight] bytes, permanent in
+            reclaimFlight?.trigger(freedBytes: bytes, permanent: permanent)
+        }
         system.onFullDiskAccessChange = { [weak apps, weak maintenance, weak permissions, weak space, weak clean] granted in
             apps?.updateFullDiskAccess(granted)
             maintenance?.updateFullDiskAccess(granted)

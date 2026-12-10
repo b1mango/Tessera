@@ -200,6 +200,7 @@ final class CleanModel {
     @ObservationIgnored var onTriggerSpaceRefresh: (@MainActor () -> Void)?
     @ObservationIgnored var onRefreshSystemStatus: (@MainActor () -> Void)?
     @ObservationIgnored var onRequestOrphansScan: (@MainActor () -> Void)?
+    @ObservationIgnored var onSpaceReclaimed: (@MainActor (UInt64, Bool) -> Void)?
 
     @ObservationIgnored private var requestedInitialOrphans = false
     @ObservationIgnored private var activated = false
@@ -1630,6 +1631,9 @@ final class CleanModel {
 
         trashProgress = nil
         reviewPhase = .finished(report: executedReport, permanent: permanent, trashSummary: freshTrash)
+        if executedReport.freedBytes > 0 {
+            onSpaceReclaimed?(executedReport.freedBytes, permanent)
+        }
     }
 
     func dismissReview() {
