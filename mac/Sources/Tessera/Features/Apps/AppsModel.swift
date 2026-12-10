@@ -123,83 +123,6 @@ final class AppsModel {
 
     static let includeSystemKey = "apps.includeSystem"
 
-    // MARK: Temporary Test-App Virtual Uninstall Fixture
-    // Active ONLY when running `方寸-测试.app` (never in release builds or unit tests
-    // unless opted in), so uninstall UI & flight animations can be tested repeatedly
-    // without deleting any real application or touching the filesystem.
-    nonisolated static let virtualTestAppPath = "/__tessera_virtual_demo__/方寸动效测试.app"
-    nonisolated static let virtualTestCachePath = "/__tessera_virtual_demo__/Library/Caches/com.b1mango.tessera.uninstall-demo"
-    nonisolated static let virtualTestPrefsPath = "/__tessera_virtual_demo__/Library/Preferences/com.b1mango.tessera.uninstall-demo.plist"
-
-    nonisolated static var isTestAppBundle: Bool {
-        Bundle.main.bundleURL.lastPathComponent.contains("测试")
-    }
-
-    nonisolated static func isVirtualTestPath(_ path: String) -> Bool {
-        path == virtualTestAppPath
-            || path == virtualTestCachePath
-            || path == virtualTestPrefsPath
-    }
-
-    nonisolated static func makeVirtualTestRecord() -> AppRecord {
-        AppRecord(
-            path: virtualTestAppPath,
-            name: "方寸 · 动效测试项（临时）",
-            sizeBytes: 1_280_000_000,
-            version: "1.0 (Test)",
-            bundleID: "com.b1mango.tessera.uninstall-demo",
-            minOS: "14.0",
-            publisher: "方寸测试（安全模拟，不删真实文件）",
-            certificate: "Tessera Virtual Demo",
-            signingKind: .developerID,
-            teamID: "TESSERADEMO",
-            installDate: Date(),
-            modifiedDate: Date(),
-            lastUsedDate: Date(),
-            installSource: .manual,
-            architecture: .appleSilicon,
-            isSystemLocation: false,
-            associatedBytes: 252_000_000,
-            associatedCount: 2
-        )
-    }
-
-    nonisolated static func makeVirtualTestPlan(for app: AppRecord) -> AppUninstallPlan {
-        let leftovers = [
-            AppLeftoverItem(
-                path: virtualTestCachePath,
-                name: "com.b1mango.tessera.uninstall-demo",
-                sizeBytes: 240_000_000,
-                confidence: .high,
-                kind: .caches,
-                reasonKey: "leftover.reason.bundleID",
-                reasonDetail: app.bundleID,
-                requiresAdmin: false
-            ),
-            AppLeftoverItem(
-                path: virtualTestPrefsPath,
-                name: "com.b1mango.tessera.uninstall-demo.plist",
-                sizeBytes: 12_000_000,
-                confidence: .high,
-                kind: .preferences,
-                reasonKey: "leftover.reason.bundleID",
-                reasonDetail: app.bundleID,
-                requiresAdmin: false
-            ),
-        ]
-        return AppUninstallPlan(
-            app: app,
-            leftovers: leftovers,
-            pkgReceiptIDs: [],
-            caskToken: nil,
-            caskPrefix: nil,
-            bundledUninstallerPath: nil,
-            matchedZapRule: false
-        )
-    }
-
-    @ObservationIgnored private let includeVirtualTestApp: Bool
-
     init(
         defaults: UserDefaults = .standard,
         inventoryRoots: [URL]? = nil,
@@ -209,8 +132,7 @@ final class AppsModel {
         tccResetService: TCCResetService? = nil,
         registeredApplicationURLsProvider: @escaping @Sendable (String) -> [URL] = AppOrphanService.registeredApplicationURLs,
         mountedVolumeRootsProvider: @escaping @Sendable () -> Set<String>? = TCCAuditService.currentMountedVolumeRoots,
-        fullDiskAccess: Bool? = nil,
-        includeVirtualTestApp: Bool = AppsModel.isTestAppBundle
+        fullDiskAccess: Bool? = nil
     ) {
         self.defaults = defaults
         self.inventoryRoots = inventoryRoots
@@ -222,7 +144,6 @@ final class AppsModel {
         self.registeredApplicationURLsProvider = registeredApplicationURLsProvider
         self.mountedVolumeRootsProvider = mountedVolumeRootsProvider
         self.fullDiskAccess = fullDiskAccess
-        self.includeVirtualTestApp = includeVirtualTestApp
         self.columns = AppColumnSettings.load(from: defaults)
         self.includeSystemApps = defaults.bool(forKey: Self.includeSystemKey)
     }
@@ -421,7 +342,7 @@ final class AppsModel {
     /// stays fast while converging to real disk footprint.
     private func enrichFootprints(for snapshot: [AppRecord]) {
         footprintTask?.cancel()
-        let targets = snapshot.filter { !$0.isSystemLocation && !Self.isVirtualTestPath($0.path) }
+        let targets = snapshot.filter { !$0.isSystemLocation }
         guard !targets.isEmpty else {
             isEnrichingFootprint = false
             onFootprintsUpdated?()
@@ -486,11 +407,7 @@ final class AppsModel {
     }
 
     /// Replaces the inventory; checks of vanished apps are dropped.
-    func install(_ incomingRecords: [AppRecord]) {
-        var records = incomingRecords
-        if includeVirtualTestApp && !records.contains(where: { $0.path == Self.virtualTestAppPath }) {
-            records.insert(Self.makeVirtualTestRecord(), at: 0)
-        }
+    func install(_ records: [AppRecord]) {
         let previous = Dictionary(self.records.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
         let unchanged = Set(records.compactMap { record -> String? in
             guard let old = previous[record.path], old.version == record.version,
@@ -523,14 +440,7 @@ final class AppsModel {
     /// Cache one eager Retina bitmap per app so the original icon representations can be released.
     func icon(for record: AppRecord) -> NSImage {
         if let icon = icons[record.path] { return icon }
-        let source: NSImage
-        if Self.isVirtualTestPath(record.path) {
-            source = NSApp?.applicationIconImage
-                ?? NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
-                ?? NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
-        } else {
-            source = NSWorkspace.shared.icon(forFile: record.path)
-        }
+        let source = NSWorkspace.shared.icon(forFile: record.path)
         let size = NSSize(width: 48, height: 48)
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 96, pixelsHigh: 96,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -550,15 +460,7 @@ final class AppsModel {
     }
 
     private func refilter() {
-        var filtered = query.apply(records)
-        if includeVirtualTestApp,
-            let demoIdx = filtered.firstIndex(where: { $0.path == Self.virtualTestAppPath }),
-            demoIdx > 0
-        {
-            let demo = filtered.remove(at: demoIdx)
-            filtered.insert(demo, at: 0)
-        }
-        visibleRecords = filtered
+        visibleRecords = query.apply(records)
         visibleSummary = AppInventorySummary(visibleRecords)
         listVersion &+= 1
     }
@@ -567,8 +469,7 @@ final class AppsModel {
 
     /// Apple system apps, protected paths and Tessera itself cannot be ticked.
     func canCheck(_ record: AppRecord) -> Bool {
-        if Self.isVirtualTestPath(record.path) { return true }
-        return !record.isSystemLocation && !record.path.hasPrefix("/System/")
+        !record.isSystemLocation && !record.path.hasPrefix("/System/")
             && trashService.rejection(for: record.url, resolveLinks: false) == nil
     }
 
@@ -657,9 +558,7 @@ final class AppsModel {
         lastTCCResetResults = []
         lastCaskResults = []
         lastPkgForgetResults = []
-        runningCandidatePaths = TrashService.runningPaths(
-            of: candidates.filter { !Self.isVirtualTestPath($0.path) }.map { TrashTarget($0) }
-        )
+        runningCandidatePaths = TrashService.runningPaths(of: candidates.map { TrashTarget($0) })
         trashPhase = .review
         rebuildPlansForCurrentCandidates()
     }
@@ -677,10 +576,6 @@ final class AppsModel {
         isScanningPlans = true
 
         let candidates = trashCandidates
-        if candidates.allSatisfy({ Self.isVirtualTestPath($0.path) }) {
-            applyUninstallPlans(candidates.map { Self.makeVirtualTestPlan(for: $0) })
-            return
-        }
         let symlinkPaths = Set(
             candidates.filter { trashCandidateIdentities[$0.path]?.isSymlink == true }.map(\.path)
         )
@@ -693,9 +588,6 @@ final class AppsModel {
                 for (index, app) in candidates.enumerated() {
                     group.addTask(priority: .userInitiated) {
                         guard !Task.isCancelled else { return nil }
-                        if AppsModel.isVirtualTestPath(app.path) {
-                            return (index, AppsModel.makeVirtualTestPlan(for: app))
-                        }
                         if symlinkPaths.contains(app.path) {
                             return (
                                 index,
@@ -1016,19 +908,17 @@ final class AppsModel {
     }
 
     func isCandidateUnverified(_ record: AppRecord) -> Bool {
-        if Self.isVirtualTestPath(record.path) { return false }
-        return trashCandidateIdentities[record.path] == nil
+        trashCandidateIdentities[record.path] == nil
     }
 
     func isLeftoverUnverified(_ item: AppLeftoverItem) -> Bool {
-        if Self.isVirtualTestPath(item.path) { return false }
-        return leftoverIdentities[item.path] == nil
+        leftoverIdentities[item.path] == nil
     }
 
     /// Every executable candidate (whether Finder Trash or Homebrew Cask) MUST
     /// have a verified frozen identity.
     var hasVerifiedTrashCandidates: Bool {
-        trashCandidates.contains { Self.isVirtualTestPath($0.path) || trashCandidateIdentities[$0.path] != nil }
+        trashCandidates.contains { trashCandidateIdentities[$0.path] != nil }
     }
 
     var runningCandidateNames: [String] {
@@ -1116,27 +1006,6 @@ final class AppsModel {
         }
         trashPhase = .running
 
-        // Temporary test-app virtual fixture: simulate the complete progress ->
-        // result -> flying light beam flow without ever touching the filesystem.
-        if trashCandidates.allSatisfy({ Self.isVirtualTestPath($0.path) }) {
-            let demoApps = trashCandidates
-            let demoLeftovers = planLeftovers.filter {
-                Self.isVirtualTestPath($0.path) && selectedLeftoverPaths.contains($0.path)
-            }
-            try? await Task.sleep(nanoseconds: 520_000_000)
-            guard self.fdaEpoch == batchEpoch, self.trashPhase == .running else { return }
-            let items: [TrashItemResult] =
-                demoApps.map { TrashItemResult(path: $0.path, name: $0.name, bytes: $0.sizeBytes, error: nil) }
-                + demoLeftovers.map { TrashItemResult(path: $0.path, name: $0.name, bytes: $0.sizeBytes, error: nil) }
-            let demoReport = TrashBatchReport(items: items, auditLogError: nil)
-            checkedPaths.subtract(demoApps.map(\.path))
-            trashPhase = .finished(demoReport)
-            if demoReport.freedBytes > 0 {
-                onSpaceReclaimed?(demoReport.freedBytes, false)
-            }
-            return
-        }
-
         let symlinkPaths = Set(
             trashCandidates.filter { trashCandidateIdentities[$0.path]?.isSymlink == true }.map(\.path)
         )
@@ -1165,18 +1034,18 @@ final class AppsModel {
             batchEpoch: batchEpoch,
             resetTCCBatches: tccResetBatches,
             brewApps: trashCandidates.compactMap { app in
-                guard !Self.isVirtualTestPath(app.path), brewPaths.contains(app.path), let token = app.caskToken, let prefix = app.caskPrefix else {
+                guard brewPaths.contains(app.path), let token = app.caskToken, let prefix = app.caskPrefix else {
                     return nil
                 }
                 return (app, token, prefix, trashCandidateIdentities[app.path])
             },
             trashAppTargets: trashCandidates
-                .filter { !Self.isVirtualTestPath($0.path) && !brewPaths.contains($0.path) }
+                .filter { !brewPaths.contains($0.path) }
                 .map { record in
                     TrashTarget(record, expectedIdentity: trashCandidateIdentities[record.path])
                 },
             symlinkAppPaths: symlinkPaths,
-            allPlanLeftovers: planLeftovers.filter { !Self.isVirtualTestPath($0.path) }.map { item in
+            allPlanLeftovers: planLeftovers.map { item in
                 (
                     item,
                     leftoverIdentities[item.path],

@@ -324,7 +324,7 @@ final class AppModel {
         guard updateStatus != .checking else { return }
         let version = currentVersion
             ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
-            ?? "0.0.1"
+            ?? "0.0.2"
         updateCheckTask?.cancel()
         updateStatus = .checking
         let service = updateCheckService
