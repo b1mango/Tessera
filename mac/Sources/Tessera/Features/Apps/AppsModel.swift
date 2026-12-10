@@ -66,7 +66,7 @@ final class AppsModel {
     /// instead of `@State` for CLT toolchain compatibility).
     var leftoverDetailsExpanded = false
     var maybeRelatedExpanded = false
-    var advancedOptionsExpanded = false
+    var advancedOptionsExpanded = true
     var resultDetailsExpanded = false
 
     /// Additional command results from the most recent uninstall execution.
@@ -552,7 +552,7 @@ final class AppsModel {
         bundledUninstallerResult = nil
         leftoverDetailsExpanded = false
         maybeRelatedExpanded = false
-        advancedOptionsExpanded = false
+        advancedOptionsExpanded = true
         resultDetailsExpanded = false
         lastTCCResetResults = []
         lastCaskResults = []
@@ -1376,7 +1376,7 @@ final class AppsModel {
         bundledUninstallerResult = nil
         leftoverDetailsExpanded = false
         maybeRelatedExpanded = false
-        advancedOptionsExpanded = false
+        advancedOptionsExpanded = true
         resultDetailsExpanded = false
         lastTCCResetResults = []
         lastCaskResults = []

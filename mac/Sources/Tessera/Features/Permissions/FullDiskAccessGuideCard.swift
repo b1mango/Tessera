@@ -210,12 +210,42 @@ struct AppDragChip: View {
                 .strokeBorder(Color.primary.opacity(0.15), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
         )
         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .onDrag { NSItemProvider(object: SystemStatusService.applicationBundleURL as NSURL) }
+        .overlay { BundleDragSource().accessibilityHidden(true) }
         .help(L10n.string("fda.guide.dragHelp"))
         .accessibilityLabel(L10n.string("fda.guide.dragHelp"))
     }
 
+    // Supply the original URL eagerly. SwiftUI's file drag can stage a second
+    // application bundle under Library/Caches/com.apple.SwiftUI.Drag-*.
+    static func pasteboardItem(for url: URL) -> NSPasteboardItem {
+        let item = NSPasteboardItem()
+        item.setString(url.absoluteString, forType: .fileURL)
+        return item
+    }
+
     @MainActor private static var icon: NSImage {
         NSApp?.applicationIconImage ?? NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+    }
+}
+
+private struct BundleDragSource: NSViewRepresentable {
+    func makeNSView(context: Context) -> DragView { DragView() }
+    func updateNSView(_ nsView: DragView, context: Context) {}
+
+    final class DragView: NSView, NSDraggingSource {
+        override func mouseDown(with event: NSEvent) {}
+
+        override func mouseDragged(with event: NSEvent) {
+            let url = SystemStatusService.applicationBundleURL
+            let item = NSDraggingItem(pasteboardWriter: AppDragChip.pasteboardItem(for: url))
+            let point = convert(event.locationInWindow, from: nil)
+            let frame = NSRect(x: point.x - 16, y: point.y - 16, width: 32, height: 32)
+            item.setDraggingFrame(frame, contents: NSWorkspace.shared.icon(forFile: url.path))
+            beginDraggingSession(with: [item], event: event, source: self)
+        }
+
+        func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+            .copy
+        }
     }
 }
